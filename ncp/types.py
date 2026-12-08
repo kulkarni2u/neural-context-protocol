@@ -19,7 +19,7 @@ ChunkSource = Literal[
     "subcon_retrieved",
     # CAP-C9: static third-party skill/reference content a host cached onto
     # the bus (not generated, inferred, or executed by any agent). See
-    # docs/archive/NCP_SKILL_CACHING_DESIGN.md.
+    # docs/NCP_SKILL_CACHING_DESIGN.md.
     "skill_ref",
 ]
 ChunkType = Literal["prose", "json", "code", "table", "auto"]
@@ -86,6 +86,27 @@ class NCPModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+# Item-count and item-length caps for the free-text history lists of the
+# conscious block. ``owns`` / ``must_not`` are safety constraints and are never
+# truncated, dropped or reordered.
+CONSCIOUS_LIST_CAPS: dict[str, int] = {
+    "recent": 8,
+    "tried": 8,
+    "failed": 8,
+}
+CONSCIOUS_ITEM_MAX_CHARS = 160
+CONSCIOUS_MAX_SKILLS = 8
+TRUNCATION_MARK = "\u2026"
+
+
+def _cap_item(item: str, name: str) -> str:
+    if len(item) <= CONSCIOUS_ITEM_MAX_CHARS:
+        return item
+    if name == "recent":
+        return item[:CONSCIOUS_ITEM_MAX_CHARS]
+    return item[: CONSCIOUS_ITEM_MAX_CHARS - 1] + TRUNCATION_MARK
+
+
 class ConsciousBlock(NCPModel):
     """Per-turn conscious state injected into the working context."""
 
@@ -119,17 +140,48 @@ class ConsciousBlock(NCPModel):
     calibration_id: str | None = None
     pipeline_id: str | None = None
 
+    # "<skill_id>@<hash12>" references resolved by ncp_get_context; never text.
+    skills: list[str] = Field(default_factory=list)
+
     @field_validator("agent_id", "role", "task", "slot", "intent", "ncp_v")
     @classmethod
     def _no_spaces(cls, value: str, info: object) -> str:
         field_name = getattr(info, "field_name", "field")
         return _validate_no_spaces(value, field_name)
 
-    @field_validator("owns", "must_not", "recent", "tried", "failed")
+    @field_validator("owns", "must_not", "recent", "tried", "failed", "skills")
     @classmethod
     def _no_spaces_in_lists(cls, values: list[str], info: object) -> list[str]:
         field_name = getattr(info, "field_name", "field")
         return _validate_no_spaces_list(values, field_name)
+
+    @field_validator("skills")
+    @classmethod
+    def _bounded_skills(cls, values: list[str]) -> list[str]:
+        if len(values) > CONSCIOUS_MAX_SKILLS:
+            raise ValueError(f"skills must have at most {CONSCIOUS_MAX_SKILLS} entries (got {len(values)})")
+        return values
+
+    def capped_report(self) -> tuple[Self, bool]:
+        """Copy with ``recent`` / ``tried`` / ``failed`` bounded, plus a flag.
+
+        Keeps the most recent (last) entries up to the item cap and cuts long
+        items (``tried`` / ``failed`` items end with an ellipsis). ``owns`` and
+        ``must_not`` are never touched. The flag is True when any cap fired.
+        """
+
+        updates: dict[str, list[str]] = {}
+        for name, limit in CONSCIOUS_LIST_CAPS.items():
+            values: list[str] = getattr(self, name)
+            trimmed = [_cap_item(item, name) for item in values[-limit:]]
+            if trimmed != values:
+                updates[name] = trimmed
+        if not updates:
+            return self, False
+        return self.model_copy(update=updates), True
+
+    def capped(self) -> Self:
+        return self.capped_report()[0]
 
     @field_validator("ncp_v")
     @classmethod
@@ -582,8 +634,8 @@ class Whisper(NCPModel):
     dissent_target: str | None = None
     # CAP-T1/WI-013: authorship verification status (see SubconsciousChunk).
     verified: bool = False
-    # Coordination primitives A: request/reply linkage. Unsigned routing
-    # metadata -- authorship signatures still cover only the payload.
+    # Coordination primitives A: request/reply linkage. Legacy version-1
+    # signatures do not bind routing; version-2 MCP signatures do.
     in_reply_to: str | None = None
     thread_id: str | None = None
     # Coordination primitives C: the ledger task this whisper reports on.
@@ -1023,6 +1075,68 @@ class OutcomeRecord(NCPModel):
     note: str | None = None
     created_at: float = Field(default_factory=time.time)
     consumed: bool = False
+    # v1.9.7 outcome context (all optional; old rows read back as None).
+    pipeline_id: str | None = None
+    task: str | None = None
+    slot: str | None = None
+    model: str | None = None
+    benchmark: str | None = None
+    split: str | None = Field(default=None, max_length=32)  # "train" | "holdout" | free tag
+    eval_source: Literal["self_report", "verifier", "human"] = "self_report"
+    output_tokens: int | None = Field(default=None, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    turns: int | None = Field(default=None, ge=0)
+
+
+class ImprovementProblem(NCPModel):
+    """A root-cause hypothesis that improvement attempts are filed under."""
+
+    problem_id: str
+    pipeline_id: str | None = None
+    scope: str
+    name: str
+    opened_at: float
+    alias_of: str | None = None
+
+
+class ImprovementAttempt(NCPModel):
+    """One attempted change (repair/prune/manual) filed under a problem."""
+
+    attempt_id: str
+    problem_id: str
+    kind: Literal["repair", "prune", "manual"]
+    status: Literal["proposed", "applied", "rejected", "rolled_back"] = "proposed"
+    accepted: bool = False
+    what: str
+    rationale: str | None = None
+    files: list[str] = Field(default_factory=list)
+    candidate_chunk_id: str | None = None
+    predicted: list[str] = Field(default_factory=list)
+    fixed: list[str] = Field(default_factory=list)
+    missed: list[str] = Field(default_factory=list)
+    passed: float | None = None
+    total: float | None = None
+    mean_output_tokens: float | None = None
+    anchor_rate: float | None = None
+    anchor_output_tokens: float | None = None
+    model: str | None = None
+    benchmark: str | None = None
+    note: str | None = None
+    created_at: float
+    resolved_at: float | None = None
+
+
+class OutcomeStats(NCPModel):
+    """Aggregate of outcomes over a set of chunks (optionally one model)."""
+
+    n: int
+    total_weight: float
+    success_weight: float
+    success_rate: float | None
+    mean_output_tokens: float | None
+    mean_turns: float | None
+    tasks_succeeded: list[str] = Field(default_factory=list)
+    tasks_failed: list[str] = Field(default_factory=list)
 
 
 # ── Decision contract (spec §4h) ──────────────────────────────────────────────
