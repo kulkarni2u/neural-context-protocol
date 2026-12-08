@@ -306,6 +306,7 @@ class PostgresOntologyStore:
         connection_source: ConnectionSource | None = None,
         lock_timeout: float = 5.0,
         max_pool_connections: int = 4,
+        parent: Any = None,
     ) -> None:
         self.dsn = dsn
         self.registry = registry
@@ -313,6 +314,9 @@ class PostgresOntologyStore:
         self.table_prefix = _identifier(table_prefix, field="table_prefix")
         self._lock_timeout_ms = max(1, int(lock_timeout * 1000))
         self._owned_pool: Any = None
+        # Strong ref to an inherited parent store: its pool closes when the
+        # PgvectorStore is garbage collected, so we must keep it alive.
+        self._parent: Any = parent
         if connection_source is None:
             connection_source = self._private_source(dsn, max_pool_connections)
         self._source = connection_source
@@ -336,9 +340,11 @@ class PostgresOntologyStore:
     def inherit(cls, store: PgvectorStore, registry: SchemaRegistry) -> PostgresOntologyStore:
         """``store = "inherit"``: the NCP pgvector store's database, schema,
         table prefix and connection pool."""
+        # The pool is closed when the PgvectorStore is garbage collected, so
+        # hold the store for this ontology store's lifetime.
         return cls(
             store.dsn, registry, schema=store.schema, table_prefix=store.table_prefix,
-            connection_source=_source_for(store),
+            connection_source=_source_for(store), parent=store,
         )
 
     def close(self) -> None:
@@ -1027,6 +1033,27 @@ class PostgresOntologyStore:
                 f"SELECT * FROM {self._t('relations')} WHERE tenant_id = %s AND namespace = %s"
                 " AND asserted_by = %s ORDER BY created_at, relation_id",
                 (auth.scope.tenant_id, auth.scope.namespace, principal_id),
+            )
+            return [self._relation_from_row(tx, row) for row in rows]
+
+    def list_relations(
+        self, *, auth: AuthContext, status: str | None = None, limit: int = 1000,
+    ) -> list[Relation]:
+        """Active relations in exactly the caller's scope, optionally only those with
+        ``status``; see ``SQLiteOntologyStore.list_relations``."""
+        _require(auth, "read")
+        extra, params = "", {
+            "tenant": auth.scope.tenant_id, "namespace": auth.scope.namespace,
+            "now": datetime.now(timezone.utc), "limit": max(1, int(limit)),
+        }
+        if status is not None:
+            extra, params["status"] = " AND r.status = %(status)s", status
+        with self._transaction(write=False) as tx:
+            rows = tx.rows(
+                f"SELECT r.* FROM {self._t('relations')} r WHERE r.tenant_id = %(tenant)s"
+                f" AND r.namespace = %(namespace)s AND {_ACTIVE}{extra}"
+                " ORDER BY r.created_at, r.relation_id LIMIT %(limit)s",
+                params,
             )
             return [self._relation_from_row(tx, row) for row in rows]
 

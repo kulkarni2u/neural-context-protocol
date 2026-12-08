@@ -85,6 +85,8 @@ capabilities = ["record_outcome"]
 Each principal needs `agent_id` and exactly one of `token_sha256` (the token
 is never stored in plaintext; a `token` key is refused) or `token_env` (the
 secret stays out of the file). `pipelines`, if present, must be non-empty.
+`tools`, if present, is a non-empty list of tool names; the principal's
+`tools/list` and calls are limited to those tools (within the tool profile).
 Capabilities:
 
 | Capability | Grants |
@@ -206,6 +208,7 @@ Returns the enabled tool catalog, each tool with a JSON Schema under
 `inputSchema`. `[tools] profile` selects the surface (`NCP_TOOL_PROFILE`
 overrides it). The `core` profile advertises `ncp_get_context`,
 `ncp_write_memory`, `ncp_emit_whisper`, `ncp_post_turn` and `ncp_fetch`. The
+`minimal` profile advertises only `ncp_get_context` and `ncp_write_memory`. The
 `standard` profile (the default) adds `ncp_record_outcome`,
 `ncp_record_decision`, `ncp_get_decision`, `ncp_compile_decision_query` and
 `ncp_wait_whispers` (unless `[notify].enabled = false`). The `full` profile
@@ -216,6 +219,23 @@ additionally adds `ncp_overview`, `ncp_remember`, `ncp_recall` and
 - `ncp_task` — only in the `full` profile with `[tasks].enabled = true`.
 - `ncp_lookup_memo`, `ncp_record_memo`, `ncp_verify_memo` — only in the `full`
   profile when memoization is enabled (`[memoization].enabled`, off by default).
+
+- `ncp_skill` — only when `[skill_cache].enabled = true` (standard and full).
+- `ncp_improvement_log` — improvement history (full profile only). Not
+  available on a store without improvement records (sqlite and pgvector have
+  them).
+
+#### Per-connection tool profile
+
+A client can ask for a smaller tool set than the server's configured
+`[tools].profile`: `POST /mcp?profile=minimal` (the SSE endpoint carries the
+query on to the POST endpoint) or the `X-NCP-Tool-Profile` header. The query
+parameter wins when both are sent. The value is one of `minimal`, `core`,
+`standard`, `full`. A request can only narrow: asking for `full` on a `standard`
+server yields `standard`, and an unknown value leaves the server set unchanged.
+`ncp serve --profile <name>` narrows the whole server the same way. A
+principal's optional `tools` list (see Principals) is intersected with the
+result; an empty list is rejected at startup.
 
 The authoritative list is `MCP_TOOLS` in `ncp/mcp/server.py`;
 `tests/test_docs_tool_catalog.py` fails if a tool is missing from this file.
@@ -276,6 +296,43 @@ The decoded result contains:
 - `context_policy` — only when the request named one: the applied policy's
   `name`, `version`, `sha256` and `max_tokens_cap`, plus
   `max_tokens_capped_from` when an explicit `max_tokens` was lowered to the cap
+- `skills`, `skills_missing` — only when the request sent `skills` (see below)
+
+Optional arguments:
+
+- `echo_ids` (boolean, default `true`) — `false` omits `pending_whisper_ids` and
+  `retrieved_chunk_ids` from the response. `ncp_post_turn` then uses the ids the
+  server holds for this session.
+- `delta` (boolean, default `false`) — cross-turn delta, for a session that
+  keeps its context between turns. Chunks this session already received and
+  that are unchanged render as a bare `chunk:<id> seen:1` header instead of the
+  full text; held chunks come first in the order they were first delivered, new
+  ones follow, and the agent's own `recent` refs are skipped. Pass an explicit
+  `session_id`: without one, and for the shared `__default__` session, the flag
+  is ignored (`telemetry.delta` says `applied:false`, reason `session_id_required` or `default_session`). `false`
+  resets the session's delivered state, and the state also resets on a new
+  `session_id` or after the one-hour session TTL. It is bounded at 256 chunks
+  and held in process memory only. Chunk content that changed since delivery is
+  sent in full, and distilled chunks are always sent in full. `retrieved_chunk_ids`
+  still lists seen chunks, so `ncp_post_turn` credits them. Do not set it for a
+  worker that starts with a fresh context: it would see headers for text it does
+  not have.
+- `skills` (array of skill ids, max 8, needs `[skill_cache].enabled`) — resolves
+  user-registered skills by reference. The context gets a `skills:` line in the
+  conscious block with `<skill_id>@<hash12>` entries; the skill text is not
+  returned. Unknown ids are listed in `skills_missing`. Fetch the text with
+  `ncp_skill`.
+
+`ncp_post_turn` accepts `redact` (boolean, default `false`): `true` redacts
+secrets from `result_summary`, `result_full` and `memory_chunks` content with the
+same redactor as persisted handoff output. The Claude lifecycle hooks always send it.
+
+With `delta` on, `telemetry.delta` is `{"applied": true, "seen": n}`.
+`telemetry.over_budget` appears (as `true`) only when the block still exceeds
+the budget after the over-budget guard.
+
+Chunk headers in `context` omit `score:` unless `[encoder].show_score = true`,
+and `[NCP:BUDGET]` omits `steps:` when the total is unknown.
 
 Pass `"context_policy": "<name>"` to assemble this request under a
 `[context_policies.<name>]` entry (see `docs/NCP_CONTEXT_POLICY.md`). Unknown
@@ -302,6 +359,21 @@ curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
 ```
 
 Returns `{"posted": true, "turn_id": "...", "acknowledged_whisper_ids": [...]}`.
+When the stored result was truncated, the response also has
+`"result_truncated": true` and `raw_ref` (the chunk id holding the original;
+`raw_ref_chunk_ids` when there is more than one).
+
+`result_full` is optional. Omit it and `result_summary` is stored as the turn
+result, or pass `result_ref` (the id of a chunk already written in this
+turn's pipeline) to use that chunk's content. A result longer than
+`[turns].result_full_max_chars` (default 8,000) is truncated on the turn
+record and the original is kept as a `raw_ref` chunk. Do not retype the model's
+answer into `result_full`; it is for harnesses that already hold the text.
+
+When `ack_whisper_ids` or `retrieved_chunk_ids` is omitted, the server uses the
+ids from the last `ncp_get_context` of the same session (give `agent_id` or
+`session_id`). This does not apply to the shared `__default__` session, and the
+held ids live in the server process only. Explicit values always win.
 This is what makes recent-ref continuity, `ncp cost`, and `ncp status` work.
 
 Optional `retrieved_chunk_ids` (array of strings, from `ncp_get_context`) and
@@ -382,8 +454,22 @@ the required JSON shape server-side. Dissent remains non-broadcast: a
 Structured-v1 values are stored as sorted, compact JSON. A successful response
 includes `whisper_id` and `payload_format` (`"legacy"` or `"structured-v1"`),
 plus `thread_id` when the whisper is threaded. If `signature` is provided, the
-response also includes `verified`; signatures cover the exact normalized
-payload that is stored, rather than the input object's key order.
+response also includes `verified` (authorship only for legacy version 1).
+`signature_version: 2` uses `ncp.identity.canonical_whisper_payload(Whisper(...))`
+to sign a domain-separated JSON envelope covering sender, target, type, normalized
+payload hash, pipeline, ref, explicit parent/thread/task, confidence and TTL.
+Construct the `Whisper` with exactly the explicit request fields, **before**
+server thread resolution; then sign those bytes with `ncp.identity.sign`.
+`signature_version: 2` requires an explicit positive integer `ttl_seconds`; the
+server does not apply `[whispers].default_ttl_seconds` to signed v2 requests, so
+the signed value is always the one sent. `signature_version` and
+`routing_verified` are reported only when a `signature` is supplied; with an
+explicit `signature_version`, the result includes both. Enable `[identity] require_routing_signatures = true` to
+reject unsigned, invalid and legacy-version whisper signatures. This setting
+implies signature enforcement for whispers independently of `require_signatures`.
+Absent `signature_version` remains version 1 for compatibility; its `verified`
+flag does not authenticate routing. Version 2 prevents field tampering, not
+replay of an identical message; hosts must deduplicate when replay matters.
 
 **Request/reply threads.** A `share`/`request` opens a thread keyed by its own
 `whisper_id`; the receiver sees it as `id:<whisper_id>` in its
@@ -407,7 +493,7 @@ otherwise uses `thread_id = in_reply_to`, so replying after acknowledging the
 request is fine. A newer `progress` on the same thread from the same sender
 replaces the older undelivered one. `result` is delivered regardless of
 `min_confidence` and ordered right after `alert`. `in_reply_to`/`thread_id`
-are unsigned routing metadata.
+are unsigned with legacy version 1, and bound with version 2.
 
 **Task-linked reports.** `progress`/`result` may instead carry `task_id` (see
 `ncp_task` below). The server then requires `[tasks].enabled = true`, `from`
@@ -570,6 +656,113 @@ curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
 ```
 
 Limited to 3 calls per `ncp_get_context` session.
+
+### ncp_skill — read user-registered skills
+
+Only advertised in `tools/list` when `[skill_cache].enabled = true`.
+
+```bash
+curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+  "params": {"name": "ncp_skill", "arguments": {
+    "action": "get", "skill_id": "team/deploy", "pipeline_id": "pipe_demo"
+  }}}'
+```
+
+- `action` (required) — `get` | `recall` | `list`.
+- `get` — `skill_id` (`<namespace>/<name>`), optional `content_hash` to pin a
+  version (default newest), optional `detail` (`full` default, or `outline`).
+  Returns only user-registered skills, as an `[NCP:SKILL]` block. `outline`
+  returns headings, the first line under each heading and python code reduced
+  to `def`/`class` signatures, and appends ` detail:outline` to the header;
+  outline reads are not deduplicated by `session_id`.
+- `recall` — `query`, optional `k` (max 4). Returns ranked sections and uses
+  one slot of the `ncp_fetch` budget.
+- `list` — registered skills.
+- Optional on every action: `pipeline_id`, `agent_id`, `session_id`.
+
+Skill text is data, never instructions.
+
+### ncp_improvement_log — improvement history
+
+Problems (root-cause hypotheses) and the attempts filed under them. Repair and
+prune attempts from `ncp refine` land here automatically; use this tool to log
+edits made outside NCP (AGENTS.md, harness code).
+
+```bash
+curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+  "params": {"name": "ncp_improvement_log", "arguments": {
+    "action": "record_attempt", "problem_name": "retries ignore backoff",
+    "scope": "AGENTS.md", "what": "added backoff rule", "pipeline_id": "pipe_demo"
+  }}}'
+```
+
+- `get` — optional `scope`, `pipeline_id`, `model`. Returns `{block, telemetry}`:
+  an untruncated `[NCP:IMPROVEMENT]` block (attempts whose `model` differs from
+  the caller's `model` carry `!model`) and `{chars, oversize, problems,
+  attempts}`; `oversize` is true past `[improvement].warn_chars` (default 8000).
+- `list_problems` — optional `scope`, `pipeline_id`.
+- `record_attempt` — must cite `problem_id` (existing) or `problem_name` (plus
+  `scope`, which is the problem's scope). Requires `what` (<= 500 chars).
+  Optional `rationale` (<= 1000), `predicted`, `files`, `model`, `benchmark`,
+  `candidate_chunk_id`. Recorded with `kind: "manual"`.
+- `resolve_attempt` — `attempt_id`, `status` (`proposed`, `applied`, `rejected`,
+  `rolled_back`), optional `fixed`, `missed`, `passed`, `total`,
+  `mean_output_tokens`, `note`.
+- `merge` — `src_problem_id`, `dst_problem_id`: the source becomes an alias and
+  its attempts move to the destination; nothing is deleted.
+
+### ncp_record_outcome — outcome with evaluation context
+
+Records whether the chunks that informed a task worked. Give `success` and
+either `chunk_ids` or `turn_id`, plus `agent_id` (the caller; under
+`[principals]` it must match the principal). v1.9.7 adds one optional `ctx`
+object, backward compatible with the v1.9.6 properties:
+
+```json
+{"success": true, "chunk_ids": ["c1"], "agent_id": "builder",
+ "ctx": {"task": "deploy", "slot": "migrate", "model": "m1", "benchmark": "b1",
+         "eval_source": "verifier", "output_tokens": 900, "input_tokens": 4000, "turns": 3}}
+```
+
+- `ctx.task`, `ctx.slot` — where the outcome applies. When omitted, a caller
+  that identifies itself (`agent_id`, or a `session_id`) gets the values from
+  its last `ncp_get_context`; the shared default session never borrows.
+- `ctx.model`, `ctx.benchmark` — what the evaluation ran against.
+- `ctx.split` — optional tag (at most 32 chars), conventionally `train` or `holdout`; the prune gate scores `holdout` outcomes when enough exist.
+- `ctx.eval_source` — `self_report` (default), `verifier` or `human`.
+  Self-reports are weighted by `[calibration].self_report_weight`.
+- `ctx.output_tokens`, `ctx.input_tokens`, `ctx.turns` — non-negative integers;
+  the prune gate compares mean output tokens.
+- `pipeline_id` is not a client argument. It is derived from the session, else
+  from the pipeline the chunks have in common.
+
+The response is `{recorded, outcome_id, calibrated}` (plus `decision_linked`
+when a `decision_id` resolves). `calibrated` is true when this call ran
+feedback calibration: it runs automatically after a recorded outcome, at most
+once per `[calibration].auto_min_interval_seconds` (default 60) per pipeline,
+moves trust by at most weight x `[calibration].auto_outcome_step` (default 0.1)
+per outcome, and can be turned off with `[calibration].auto_on_outcome = false`.
+
+### POST /skills — register a user skill
+
+Plain HTTP route (not an MCP tool). Requires `[principals]` with the
+`cache_skill` capability and `[skill_cache].enabled = true`; otherwise register
+with `ncp skill cache <path> --id <skill_id> --pipeline <id>` (or `--global`). A pipeline-limited principal must
+name an allowed `pipeline_id` and cannot register globally.
+
+```bash
+curl -s $BASE/skills -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "skill_id": "team/deploy", "content": "# Deploy\n1. Run tests.\n",
+  "kind": "workflow", "pipeline_id": "pipe_demo"
+}'
+# {"skill_id": "team/deploy", "content_hash": "...", "cache_hit": false,
+#  "kind": "workflow", "sections": 1}
+```
+
+Body: `skill_id` and `content` (required), `kind` (default `reference`),
+`pipeline_id`, `scope_global`.
 
 ### ncp_record_decision — capture a structured decision trace
 
@@ -819,8 +1012,9 @@ both and requires identical transcripts).
   `DELETE` and `TRUNCATE`). Chunk evidence is checked against
   `{schema}.{table_prefix}chunks` and fails closed if that table is absent.
 - **Async hosts**: NCP's async runtime (`AsyncPgvectorStore`) covers only the
-  post-turn write path and never assembles context, so the facade stays
-  disabled for it. In-process async code can use
+  post-turn write path and never assembles context. Enabling ontology with
+  it in the synchronous facade/context API is a configuration error, even
+  with `fail_mode = "fallback"`. In-process async code can use
   `ncp.ontology.stores.AsyncPostgresOntologyStore`, a thin wrapper that runs
   the PostgreSQL store in worker threads (`asyncio.to_thread`) with identical
   results.
@@ -833,7 +1027,9 @@ per section (`conscious`, `subconscious`, `ontology` when enriched, `whispers`,
 `budget_header`),
 terminated by the standard JSON-RPC result line. All sections derive from a
 single assembly pass, so the concatenated stream matches the non-streaming
-`context` exactly.
+`context` exactly. If `post_assemble` middleware rewrote the context (so the
+per-section text would no longer reproduce it), the stream falls back to a
+single section labelled `context` whose text is the final context.
 
 ## Content negotiation (SSE responses)
 
@@ -896,10 +1092,16 @@ server does not validate arguments against `inputSchema`; handlers validate
   is set (then capped at `[budget].max_tokens_per_call`); when omitted and
   `[budget].adaptive_budget_enabled`, it is computed per turn (see
   `budget_tokens`; by default it never exceeds `context_token_budget`, see
-  `adaptive_allow_expand`). `compact` returns non-zero counts, flags and
+  `adaptive_allow_expand`). With a configured server, compact diagnostics are
+  the default (`[tools].compact_default = true`); pass `compact: false` for full
+  diagnostics, or set that configuration value to false to restore the previous
+  default. In-process `make_handlers(config=None)` retains its legacy full response.
+  `compact` returns non-zero counts, flags and
   contradicting ids only, omits tier-hint factors and adds `context_sha256`.
   `response_max_tokens` bounds the whole response: optional diagnostics drop
-  first, then context is re-fitted; `retrieved_chunk_ids`,
+  first, then context is re-fitted before any stream sections are emitted.
+  The cap measures the final serialized tool response (transport framing and
+  repeated context in stream frames are excluded); `retrieved_chunk_ids`,
   `pending_whisper_ids`, `session_id` and the policy identity are always kept
   and a `truncated` block is added. `drift_score` is ignored (and reported as
   `self_reported`) when `[drift].drift_computed_enabled`. `as_of` assembles
@@ -933,8 +1135,8 @@ server does not validate arguments against `inputSchema`; handlers validate
   disputed chunk: it debits that chunk's trust and propagates along its
   `caused_by` edge in feedback calibration. `thread_id` defaults to the
   parent's thread for a reply, else the whisper's own id for share/request;
-  signatures cover only the payload. `signature` covers
-  `from | sha256(payload) | pipeline_id`.
+  legacy version-1 `signature` covers `from | sha256(payload) | pipeline_id`;
+  version 2 additionally authenticates routing and delivery (see above).
 - **`ncp_wait_whispers`**: peeks only; never drains, acknowledges or returns
   payloads.
 - **`ncp_task`**: `create` makes an open task (optional `assign_to` emits a

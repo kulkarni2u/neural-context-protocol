@@ -4,6 +4,456 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ## [Unreleased]
 
+## [1.9.7] - 2026-11-17
+
+### Release scope
+
+Self-improvement loop for procedures, skills and harness edits, from two
+papers: SIM, "Self-Improvement Memory Enables Continual Recursive
+Self-Improvement" (arXiv 2611.18856), whose improvement history (problems ->
+attempts, with rationale, predicted vs. observed results and evaluation
+context) is what makes continued improvement work; and EfficientSkill,
+"Learning Skills for Token-Efficient Multi-Turn Agents" (arXiv 2611.19823),
+which prunes only after a working anchor exists, under an accuracy gate. See
+`docs/NCP_SELF_IMPROVEMENT.md` and
+`docs/specs/2026-11-17-ncp-197-self-improvement-design.md`.
+
+### Upgrade notes (behavior changes)
+
+- Auto-calibration on outcome is on by default. After `ncp_record_outcome`,
+  feedback calibration runs (debounced, at most once per
+  `[calibration].auto_min_interval_seconds`, default 60, per pipeline) and
+  `ncp_record_outcome` returns `calibrated`. Each outcome moves trust by at most
+  weight x `[calibration].auto_outcome_step` (default 0.1); manual
+  `ncp calibrate` is unchanged. Set
+  `[calibration].auto_on_outcome = false` to restore operator-only calibration.
+  It never runs the batch generation-0 decay.
+- The adaptive budget no longer shrinks an unproven task/slot, but only when
+  the pipeline has recorded at least one outcome, the task/slot has no
+  successful outcome, and `slot_age` is below `[budget].unproven_max_turns`
+  (default 5). Pipelines that never record outcomes get exactly the 1.9.6
+  budget. Set `[budget].protect_unproven_slots = false` to disable. The
+  `budget` block gains `budget_unproven_protected`.
+- Chunk-header `trust:` is pinned per fetch session (the value at first render
+  in that session; ranking still uses live trust), so outcomes do not rewrite
+  the cached prefix. `[encoder].pin_trust_per_session = true`.
+- User-registered skills are no longer decayed by batch `ncp calibrate`.
+- `ncp refine apply` (and `apply_refinement`) refuses a stale candidate whose
+  predecessor is no longer the procedure head, even with `--force`. Propose
+  again from the current head.
+- `ncp_record_outcome` accepts `agent_id` and one `ctx` object (`task`, `slot`,
+  `model`, `benchmark`, `eval_source`, `output_tokens`, `input_tokens`,
+  `turns`). `pipeline_id` is no longer a client argument: it is derived from
+  the session, else from the chunks' common pipeline. Under `[principals]` it
+  checks `agent_id` against the principal.
+- `ncp_improvement_log` is in the `full` tool profile only (not `standard`).
+  It enforces pipeline ownership for `record_attempt`, `resolve_attempt` and
+  `merge`; a merge needs both problems in the same pipeline, and
+  `record_attempt` refuses a `candidate_chunk_id` already owned by a repair or
+  prune attempt.
+- `apply_refinement` also refuses a candidate whose attempt is not `proposed`
+  (already applied, rejected or rolled back) and a candidate with no
+  `source_refs`. At apply time the prune anchor is recomputed from the
+  predecessor's current outcomes, and outcomes that reference both the head and
+  the candidate are excluded from both sides (`outcome_stats` gains
+  `exclude_chunk_ids`).
+- `eval_source` is an honor-system field: any client allowed to call
+  `ncp_record_outcome` can claim `verifier` or `human`. `has_success_outcome`
+  (used by the unproven-slot budget protection) counts any success outcome
+  regardless of weight or `eval_source`.
+- `RefineError` now subclasses `ValueError`, so callers catching `ValueError`
+  also catch refine errors.
+- Prune candidates (`ncp refine prune`) are applied only through the gate:
+  success rate >= `[refine].gate_ratio` x anchor rate over at least
+  `[refine].min_trial_outcomes` outcomes, with lower mean output tokens.
+  `--force` bypasses the gate (never the stale-head check).
+
+### Kept from 1.9.6
+
+`benchmarks/harness_overhead` now gates `release_invariants` (ANDed into
+`summary.pass`): chunk header lines are identical across a
+`ncp_get_context` / 3 x `ncp_record_outcome` / `ncp_get_context` sequence; a
+pipeline with no outcomes gets the unprotected adaptive budget; the `standard`
+catalog is at most 16,000 compact-JSON chars; `AGENTS.md` is at most 9,000
+chars.
+
+### Added
+
+- Improvement records: problems (root-cause hypotheses) and the attempts filed
+  under them, in their own tables so they are never decayed or consolidated;
+  merging problems leaves aliases. SQLite and pgvector (migration 020);
+  `pgvector_async` follows. Redis has none.
+- `ncp_record_outcome` `ctx` object: `task`, `slot`, `model`, `benchmark`,
+  `eval_source` (`self_report`, `verifier`, `human`), `output_tokens`,
+  `input_tokens`, `turns`. Omitted `task`/`slot` default from the caller's last
+  `ncp_get_context`.
+- `[calibration].self_report_weight` scales outcomes whose `eval_source` is
+  `self_report` during feedback calibration.
+- `ncp refine propose` / `prune` take `--problem-id`, `--problem`,
+  `--rationale`, `--predict` and `--model`. New: `ncp refine prune KEY --file`,
+  `ncp refine reject`, `--gate-ratio` / `--min-trial-outcomes` /
+  `--force` on `apply`, and a rollback that marks the attempt `rolled_back`.
+- `ncp_improvement_log` MCP tool (full profile; `get`, `list_problems`, `record_attempt`,
+  `resolve_attempt`, `merge`), `ncp improvements show|merge`, and the
+  `[NCP:IMPROVEMENT]` block, never truncated (`[improvement].warn_chars`
+  reports oversize) and flagging attempts evaluated on another model.
+- `ncp_skill get` with `detail: "outline"`: headings, first line and python
+  signatures only.
+- `ncp.eval.paired_comparison`: mean difference, 95% t-interval, wins/losses
+  and an exact sign test, without scipy.
+- `benchmarks/refine_loop/` (CI gate; `docs/NCP_BENCHMARK_REFINE_LOOP.md`):
+  deterministic ten-check simulation of the repair -> prune loop.
+- `[refine].gate_ratio`, `min_trial_outcomes`, `min_anchor_outcomes`,
+  `[calibration].auto_on_outcome`, `auto_min_interval_seconds`,
+  `self_report_weight`, `[budget].protect_unproven_slots`,
+  `[improvement].warn_chars`.
+- `docs/NCP_SELF_IMPROVEMENT.md` user guide and an "Improvement records"
+  section in `AGENTS.md`.
+- Holdout gate: `ctx.split` tags an outcome (`train`/`holdout`, free string up
+  to 32 chars; migration 020). `[refine].gate_split` (`auto` default, `holdout`,
+  `all`; `ncp refine apply --gate-split`) makes the prune gate score
+  `split="holdout"` outcomes when both sides have enough, so the proposer can
+  learn from train outcomes while selection uses data it never saw.
+  `outcome_stats` gains `split`; the attempt note records `gate split: ...`.
+  Two new `refine_loop` checks.
+- `ncp refine compare KEY [--json]` (library: `compare_candidates`): read-only
+  ranking of the proposed repair/prune candidates, with stale ones last and the
+  exact `ncp refine apply` command for the best. No new MCP tool or output.
+
+### Changed
+
+- Refine repair candidates are recorded as improvement attempts with predicted,
+  fixed and missed task ids.
+- Version bumped to 1.9.7 in the package, plugin manifests and release checklist.
+
+### Fixed
+
+- `apply_refinement` adopted a candidate even when another version had become
+  the head since it was proposed (stale-head apply).
+- Batch calibrate decayed user-registered skills as if they were ordinary
+  generation-0 chunks.
+
+## [1.9.6] - 2026-11-17
+
+### Release scope
+
+Token-efficiency work from `docs/NCP_TOKEN_EFFICIENCY_PLAN.md`: smaller handoff
+returns and turn posts, server-held ids, per-connection tool profiles, a user
+skill cache wired into MCP/CLI/handoff, tighter budget accounting, retrieval
+defaults tuned against the benchmark gates, one lifecycle hook script,
+`ncp run-turn`, and a single source for the generated turn loop.
+
+### Upgrade notes (behavior changes)
+
+- `ncp handoff` prints a bounded summary by default (`--return summary`, at most
+  `--max-return-chars`, default 2,000) plus the chunk id of the full output.
+  `--return full` prints the whole provider output as before.
+- Chunk headers no longer carry `score:` by default. The score includes
+  wall-clock recency and made the cacheable prefix drift. Set
+  `[encoder] show_score = true` to restore it. Parsers that required `score:`
+  must treat it as optional.
+- The budget is stricter. With the `chars_div4` unit, dense text (code, JSON,
+  non-ASCII) is counted at a higher rate, and an over-budget guard drops
+  low-ranked chunks until the block fits. Blocks that used to fit just under
+  `max_tokens` may now lose a chunk. `[budget].estimate_margin` (divides the
+  chars/4 estimate; 0.9 reserves 10%) is opt-in, default 1.0: at 0.9 the
+  HotpotQA-style benchmark lost recall at budget 300 (1.00 -> 0.93).
+- `[NCP:BUDGET]` omits `steps:` when the total is unknown (`steps:0/?` is gone).
+- Retrieval defaults: fan-in reduction now also runs when candidates come from
+  at least `reduce_fanin_auto_min_writers` (3) distinct writers; a fit-swap
+  pass (`fit_swap_enabled`, on) can swap a dropped chunk with relevance >= 0.5
+  for a lower-ranked admitted one when that fits the budget. Set
+  `reduce_fanin_auto_min_writers = 0` and `fit_swap_enabled = false` to restore
+  the old behavior. `[retrieval].diversity_lambda` stays 1.0 (MMR off); 0.7 is
+  opt-in because as a default it dropped needed chunks (HotpotQA-style recall
+  at budget 300 fell to 0.93 with it alone, 0.87 together with the margin).
+- The `[chunking].max_chunk_tokens` key is removed (it was never read). It is
+  still accepted in existing configs but reported as unknown by `ncp doctor`.
+- `ncp skill cache` requires exactly one of `--pipeline <id>` or `--global`.
+- Conscious-block lists `recent`, `tried` and `failed` are capped (most recent
+  entries kept, long items cut with a visible ellipsis) so they cannot crowd
+  out chunks. `owns` and `must-not` are never truncated, dropped or reordered;
+  if they alone exceed the budget the block is returned with
+  `telemetry.over_budget` set and no chunks.
+
+### Added
+
+- `ncp_post_turn`: `result_full` is optional (omitted -> `result_summary` is
+  stored); new `result_ref` (a chunk id written this turn); new
+  `[turns].result_full_max_chars` (8,000), with longer input truncated on the
+  turn record and the original kept as `raw_ref` chunks (`result_truncated`,
+  `raw_ref` in the response).
+- `ncp handoff --return summary|full` and `--max-return-chars`; the full output
+  is stored as chained `raw_ref` part chunks.
+- Server-held ids: `ncp_post_turn` defaults omitted `ack_whisper_ids` and
+  `retrieved_chunk_ids` to those of the session's last `ncp_get_context`.
+  `ncp_get_context` takes `echo_ids` (default true) to omit them from the
+  response. Never applied to the shared `__default__` session; held in process
+  memory only, so it is not shared across server processes.
+- Cross-turn delta (opt-in): `ncp_get_context` takes `delta` (default false).
+  With an explicit `session_id`, chunks the session already received unchanged
+  render as `chunk:<id> seen:1` headers, held chunks come first in delivery
+  order, and the agent's own `recent` refs are skipped. Never applied to the
+  shared `__default__` session; `delta: false` resets the state; the state is
+  in process memory, capped at 256 chunks and expires with the session entry.
+  Changed and distilled chunks are re-sent in full. A worker with a fresh
+  context must not set it. Telemetry reports `delta`; `over_budget` appears
+  only when true. On a static 6-chunk store over 10 turns it resends about 87%
+  fewer chunk characters than `delta: false` (see the benchmark below).
+- `benchmarks/harness_overhead/` (CI gate; `docs/NCP_BENCHMARK_HARNESS_OVERHEAD.md`):
+  deterministic structural character counts for tool catalogs per profile,
+  protocol-call characters per turn, handoff returns, delta resends, prefix
+  stability, budget accuracy and skill dispatch. Each "before" is the new code
+  with the old behavior switched on. Not provider tokens or dollars.
+- Per-connection tool profile: `?profile=` query or `X-NCP-Tool-Profile` header
+  on the MCP endpoint, and `ncp serve --profile`. A connection can only narrow
+  the configured `[tools].profile`. New `minimal` profile
+  (`ncp_get_context`, `ncp_write_memory`). Per-principal `tools` allowlist.
+- Skill cache (opt-in, `[skill_cache].enabled`): `ncp skill cache|list|show`
+  (`--kind workflow|reference`, ids `<namespace>/<name>`); MCP tool `ncp_skill`
+  (`get`, `recall`, `list`); `skills` argument on `ncp_get_context` (returns
+  `skills` / `skills_missing`, a `skills:` conscious line, never the text);
+  `--skill` on `ncp handoff` and `ncp run-turn`; `POST /skills` for principals
+  with the `cache_skill` capability. `[NCP:SKILL]` blocks are user-authored
+  instructions, still bounded by `owns`/`must-not`. Agent write paths reject
+  writes that target skill chunks (poisoning guard).
+- `ncp run-turn --host claude|codex|opencode|mock`: one fresh-context turn.
+- `ncp-lifecycle-hook.sh` (Claude plugin and `ncp setup` hooks):
+  SessionStart(compact|clear), SubagentStart, SubagentStop and Stop. Disable
+  with `NCP_HOOKS_DISABLE=1` or `NCP_HOOK_<EVENT>_DISABLE=1`; `NCP_TASK`,
+  `NCP_SLOT` and `NCP_AGENT_ID` set the identity.
+- `[encoder].show_score`, `[budget].estimate_margin`,
+  `[retrieval].reduce_fanin_auto_min_writers`, `[retrieval].fit_swap_enabled`.
+
+### Changed
+
+- The Anthropic adapter splits the cached prefix by encoded-block offsets
+  instead of re-parsing the text.
+- The generated `CLAUDE.md` and root `AGENTS.md` turn loop comes from
+  `ncp/templates/turn_loop.md.example`; provider templates are only
+  drift-checked against it.
+
+### Removed
+
+- `[chunking].max_chunk_tokens` (see upgrade notes).
+
+## [1.9.5] - 2026-11-16
+
+### Release scope
+
+Restores `ncp.skill_cache` (removed in 1.9.2 but still used by library-mode
+harnesses) and acts on field feedback: `ncp ontology scan` resolves more Spring
+destinations (SpEL ternaries and literals, external property overlays,
+`@ConfigurationProperties` getters), matches more JMS / SQS call shapes, keys
+unresolved destinations stably and reports consistent counts; the CLI gains a
+global `--cwd`, a stale-config `ncp doctor` check and a quieter embeddings
+fallback warning.
+
+### Upgrade notes
+
+- `ncp ontology scan` keys SpEL and JS template-literal unresolved destinations
+  as `unresolved:spel:<sha1[:12]>` / `unresolved:tpl:<sha1[:12]>` instead of the
+  raw expression. Re-run the scan; manifests seeded from an older scan keep their
+  old `unresolved:#{...}` / ``unresolved:`...` `` entities.
+- The scan summary's `services` is now the number of `Service` entities in the
+  manifest; the attribution line no longer reads "edges from: N service(s)".
+
+### Added
+
+- Restored the `ncp.skill_cache` module (`cache_skill`, `ensure_cached`,
+  `fetch_skill`, `recall_skills`, signatures unchanged) and the `[skill_cache]`
+  config keys (`default_trust`, `default_expiry_days`, `window_chars`) removed in
+  1.9.2. Library-mode subagent harnesses still use it. The design doc is back at
+  `docs/NCP_SKILL_CACHING_DESIGN.md`.
+- `ncp ontology scan`: `--properties-file` / `--env-file` (repeatable) and
+  `scan_repository(extra_properties=...)` supply deploy-time property values that
+  override the repo's (`KAFKA_TOPIC_ORDERS` satisfies `kafka.topic.orders`).
+- Scan SpEL: parentheses, double-quoted literals, `==` / `!=` ternaries and literal
+  folding; an undecidable ternary emits both branches as candidate topics.
+- Scan resolves `@ConfigurationProperties(prefix)` getters (`config.getTopic()`,
+  `props.getOrders().getTopic()`, Kotlin `config.topic`) to `<prefix>.<field>`.
+- Scan coverage (`summary["kafka"]`, `summary["messaging"][broker]`, text tables)
+  reports `unresolved_unique_keys`, e.g. `3 sites -> 2 unique keys`, and
+  `summary["services_with_edges"]`.
+- `ncp --cwd PATH <subcommand>`: a group-level project directory that every
+  subcommand (including nested groups) uses unless given its own `--cwd`.
+- `ncp doctor` reports stale configuration: unknown tables/keys in
+  `.ncp/config.toml` that NCP ignores, and entries in the new
+  `ncp/deprecations.py` registry (`REMOVED` / `DEPRECATED`). The module provides
+  `warn_deprecated(name, *, since, removal, replacement)`, which emits a
+  `DeprecationWarning` once per process; the one-release-of-warnings policy for
+  removing public surface is documented in `CONTRIBUTING.md`.
+
+### Changed
+
+- Scan: SpEL / complex unresolved destinations are keyed
+  `unresolved:spel:<sha1[:12]>` and unresolved JS template literals
+  `unresolved:tpl:<sha1[:12]>` (the expression stays in `attributes.expression`),
+  so one expression is one entity across files. `${key}` and `env:` keys are
+  unchanged.
+
+### Fixed
+
+- `ncp ontology scan` matches JMS sends with a lambda or anonymous `MessageCreator`
+  (`template.send(queue, s -> ...)`); the no-destination form is recorded as a
+  matched site without a destination. Such sends are no longer misread as Kafka topics.
+- `ncp ontology scan` matches AWS SDK v2 SQS Consumer-builder calls
+  (`sendMessage(r -> r.queueUrl(u))`, `receiveMessage(r -> r.queueUrl(u))`) and
+  `queueName(...)` in request builders.
+- `ncp ontology scan`: the service count is one number everywhere (distinct
+  `Service` entities in the manifest). The `edges from: N service(s)` line counted
+  edges, not services; it now reads `... ; X of Y services have a messaging edge`.
+- The "Semantic retrieval disabled ... embedding adapter" warning (for example
+  `fastembed` not installed) is logged once per process and provider instead of
+  on every `create_store()` call.
+
+## [1.9.4] - 2026-11-15
+
+### Release scope
+
+Security and reliability fixes on top of 1.9.3: routing-bound whisper
+signatures, response budgets enforced on streamed context, explicit
+configuration errors for unsupported ontology backends, and a PostgreSQL
+connection leak fix.
+
+### Upgrade notes
+
+- **Configured MCP servers now return compact telemetry by default.** Clients
+  that read full diagnostics (for example `telemetry.active_features`) must pass
+  `compact: false` or set `[tools].compact_default = false`.
+- **Enabled ontology on an unsupported backend is now a startup error** for
+  `ncp serve` (every tool profile) and `ncp.api.get_context`, instead of a
+  silently disabled facade. Set `[ontology] enabled = false` on such backends.
+- **Version-2 whisper signatures require an explicit `ttl_seconds`.** Legacy
+  (version 1) signatures are unchanged and remain the default.
+
+### Security and reliability
+
+- Add version-2 whisper signatures binding sender, target, type, normalized
+  payload, pipeline, reference, parent/thread/task, confidence and TTL. Sign with
+  `ncp.identity.canonical_whisper_payload` and send `signature_version: 2` with
+  an explicit positive integer `ttl_seconds` (v2 never uses the configured default).
+  Enable `[identity].require_routing_signatures = true` after migrating clients
+  to reject legacy/unsigned whisper submissions. Legacy signatures remain
+  accepted by default and authenticate payload authorship only.
+- Apply `ncp_get_context.response_max_tokens` before emitting stream sections,
+  using the same context refit, evidence attribution and diagnostic trimming as
+  buffered responses. The cap covers the final response object, not transport
+  framing or the repeated context in section notifications.
+- Reject enabled ontology on unsupported synchronous host backends explicitly,
+  with guidance to the existing async ontology adapter. The check runs at
+  server (`make_handlers`, any tool profile) and `ncp.api.get_context`
+  construction, so it applies regardless of `fail_mode` and per-request
+  `ontology` mode (including `off`). Disabled ontology and transient backend
+  fallback behavior are unchanged.
+- `ncp_emit_whisper` rejects a non-string `pipeline_id` with a clear error
+  instead of a validation failure. Streamed `ncp_get_context` responses fall
+  back to a single `context` section when `post_assemble` middleware rewrote
+  the context, so the joined sections always equal the final `context`.
+- Make configured MCP servers return compact telemetry by default. Request
+  `compact: false` for full diagnostics, or set `[tools].compact_default = false`
+  to restore the previous default. Evidence IDs remain available.
+- `PgvectorStore` no longer pins every instance through `atexit`. Its
+  connection pool is closed on `close()`, garbage collection or interpreter
+  exit, so long-lived processes that create stores no longer leak PostgreSQL
+  connections until `too many clients`. Inherited ontology stores keep their
+  parent store alive so a shared pool is never closed underneath them.
+- `ncp ontology seed`, `promote` and `demote` report an unsupported ontology
+  backend as a clean CLI error instead of a traceback.
+- Require the import and PostgreSQL/Redis jobs as well as every Python matrix
+  job for the stable CI `test` check. Include ontology parity in the database
+  integration job and support merge queues and manual workflow dispatch.
+
+## [1.9.3] - 2026-11-11
+
+### Release scope
+
+Turns `ncp ontology scan` from a Spring/Kafka reader into a language-agnostic
+messaging scanner (Kafka, SQS, SNS, RabbitMQ, JMS in JS/TS, Python, Go and
+JVM), attributes edges to the deployable service, and adds the review loop
+around it: a wiki of the scan, promotion of reviewed candidates, custom schema
+packs and an accuracy eval.
+
+### Upgrade notes
+
+- **`ncp ontology scan` now defaults to `--schema-version 3`** (Queue,
+  Exchange, `ROUTES_TO`). Pin `[ontology] pack_versions = { infrastructure = 3 }`
+  for the namespace you seed into, or pass `--schema-version 2` to keep the
+  old output (Queue / Exchange sites are then counted as `skipped_schema`).
+  `ncp ontology eval --scan` uses the same default (it was 2).
+- **Dockerfile-only services now take `spring.application.name`** instead of
+  the directory name. Re-seeding can leave the old directory-named `Service`
+  behind, so seed with `ncp ontology seed --prune`.
+- RabbitMQ destinations of every AMQP 0-9-1 client (amqplib, pika, amqp091,
+  Spring AMQP) are keyed `Queue:rabbitmq:<name>` / `Exchange:rabbitmq:<name>`;
+  the `amqp` broker key and `summary["messaging"]["amqp"]` are gone.
+- `ncp ontology promote` / `demote` refuse `--pipeline-id global` unless
+  `--allow-global` is passed.
+
+### Added
+
+- **Kafka producer coverage** on the JVM: `<kafka|producer|template|sender>.send` /
+  `sendDefault` / `produce`, `ProducerRecord`, reactor `SenderRecord`,
+  `@SendTo`, `streamBridge.send`, with the destination resolved like consumers.
+- **SpEL resolution** (bounded evaluator, no `eval`): `#{'${a.b}'}`,
+  `.split(',')`, `+` concatenation, `T(pkg.Class).CONST`,
+  `environment['x']` / `getProperty(..)`, `systemProperties[..]`,
+  `@bean.field` / `@bean.getX()` / `__listener.topic`.
+- **Service attribution**: deployable detection (Spring Boot / `application`
+  plugin, `@SpringBootApplication`, `main`, `package.json` `start` / `bin`,
+  Go `package main`, Python scripts, `Procfile`); edges start at the service,
+  else at every depending service with relation attribute `via_module`, else
+  at the `Module`.
+- **SQS, SNS, RabbitMQ and JMS** scanning and **schema pack `infrastructure`
+  v3** (`Queue`, `Exchange`, `ROUTES_TO`; SNS topics are `Exchange` nodes).
+- **Language-agnostic rule table** (`ncp/ontology/scan_messaging.py`) for
+  JS/TS, Python, Go and JVM; a generic constant index (JS/TS objects and enums,
+  Python module / class constants, Go `const` blocks); environment defaults
+  (`process.env.X ?? "d"`, `os.getenv("X", "d")`); and **per-module
+  gating**: a client rule applies when the owning module's files or build
+  manifest dependencies (`package.json`, `pyproject.toml`, `requirements*.txt`,
+  `go.mod`, Gradle / Maven) mention the client, so `producer.send({ topic })`
+  in a file that never imports `kafkajs` is still found.
+- **Node, Python and Go repos with no build file** get a synthetic root module
+  named after the repo; a `package.json` without `name` and a lone
+  `requirements.txt` form modules.
+- **`ncp ontology promote` / `demote`** (selectors, `--from-checklist`,
+  `--auto`, `--dry-run`, `--limit`) and **`[ontology.promotion]`**
+  auto-promotion at `seed` (`--auto-promote` / `--no-auto-promote`).
+- **`ncp ontology wiki`**: per-service, per-module and per-destination pages
+  with a producers-vs-consumers table, a messaging matrix, coverage, a
+  `candidates.md` checklist and `--compare` against an earlier scan; scan
+  `--summary-out` writes the summary JSON the wiki reads.
+- **Custom schema packs**: `[ontology] pack_paths`, `extends`, env
+  `NCP_ONTOLOGY_PACK_PATHS`, and `ncp ontology pack list|validate|show`.
+- **`ncp ontology eval`**: precision / recall / F1 of a scan against a golden
+  manifest, with CI thresholds.
+- Store `list_relations` (used by promote / demote).
+- Scan summary keys `messaging` (per broker), `attribution` and
+  `destinations`.
+
+### Changed
+
+- Scan defaults to schema 3 (one shared `DEFAULT_SCAN_SCHEMA_VERSION` used by
+  scan and eval).
+- One shared `is_unresolved_key` / `is_pattern_key` predicate (matching
+  `<broker>:unresolved:` / `<broker>:pattern:` keys) in the eval, wiki and
+  promotion code.
+
+### Fixed
+
+- Node, Python and Go services whose producer / channel calls live in files
+  that never import the client no longer produce nothing.
+- The wiki no longer compiles repo-supplied topic regexes (a pattern such as
+  `(a+)+$` could hang it); only globs and simple regexes (`.`, `.*`, `.+`,
+  `\.`, at most 200 characters) are evaluated, others render as
+  "pattern (not evaluated)".
+- `eval` skips unresolved `Queue` / `Exchange` entities
+  (`<broker>:unresolved:...`), not only keys starting with `unresolved:`.
+- `promote` / `demote` warn on stderr when the 10,000-relation load limit is
+  reached (`--limit` raises it).
+- Pack extensions reject a bare string for a relation's `from` / `to`.
+
 ## [1.9.2] - 2026-11-11
 
 ### Release scope

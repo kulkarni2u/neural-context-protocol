@@ -40,6 +40,7 @@ FULL_NON_MEMO_TOOL_NAMES = [
     "ncp_recall",
     "ncp_improve",
     "ncp_fetch",
+    "ncp_improvement_log",
     "ncp_record_decision",
     "ncp_get_decision",
     "ncp_compile_decision_query",
@@ -279,6 +280,8 @@ class TestToolsList:
             "ncp_recall",
             "ncp_improve",
             "ncp_fetch",
+            "ncp_skill",
+            "ncp_improvement_log",
             "ncp_record_decision",
             "ncp_get_decision",
             "ncp_compile_decision_query",
@@ -341,7 +344,7 @@ class TestToolsList:
         config = load_config(cwd=tmp_path)
         config.values["tools"]["profile"] = "full"
         size = len(json.dumps(tools_for_config(config)))
-        assert size < 19_600, f"full-profile tools/list grew to {size} chars"
+        assert size < 20_800, f"full-profile tools/list grew to {size} chars"
 
     def test_tool_profile_core_tools_list_advertises_only_context_lifecycle(self, tmp_path: Path) -> None:
         project = tmp_path / "repo"
@@ -417,7 +420,10 @@ class TestToolsList:
 
         response = _read_message(io.BytesIO(output_stream.getvalue()))
         assert response is not None
-        assert [tool["name"] for tool in response["result"]["tools"]] == [tool["name"] for tool in MCP_TOOLS]
+        # ncp_skill stays hidden until [skill_cache].enabled = true.
+        assert [tool["name"] for tool in response["result"]["tools"]] == [
+            tool["name"] for tool in MCP_TOOLS if tool["name"] != "ncp_skill"
+        ]
 
     def test_disabled_memo_tools_are_not_callable(self, tmp_path: Path) -> None:
         project = tmp_path / "repo"
@@ -2400,7 +2406,7 @@ class TestAdaptiveBudget:
 
         assert "budget_tokens" in result
         block = result["budget_tokens"]
-        assert set(block) == {"requested", "adjusted", "reason_factors"}
+        assert set(block) == {"requested", "adjusted", "reason_factors", "budget_unproven_protected"}
         assert block["requested"] == config.context_token_budget
         assert config.adaptive_budget_floor_tokens <= block["adjusted"] <= config.adaptive_budget_ceiling_tokens
         assert estimate_tokens(result["context"]) <= block["adjusted"]
@@ -2435,6 +2441,7 @@ class TestAdaptiveBudget:
             "requested": 200,
             "adjusted": 200,
             "reason_factors": {"explicit_override": True},
+            "budget_unproven_protected": False,
         }
         assert estimate_tokens(result["context"]) <= 200
 
@@ -2651,6 +2658,7 @@ class TestComputedDrift:
         result = _content(_handle_request(
             _call("ncp_get_context", self._args(
                 pipeline_id="pipe_drift_wired",
+                compact=False,
                 task="astronomy",
                 slot="telescope",
                 drift_score=0.0,
@@ -3133,6 +3141,7 @@ class TestActiveFeaturesTelemetry:
                 "slot": "reviewing",
                 "intent": "find_relevant_facts",
                 "pipeline_id": "pipe_features_with_config",
+                "compact": False,
             }),
             handlers,
         ))
@@ -3235,6 +3244,7 @@ class TestRetrievalFallbackTelemetry:
                 "slot": "investigating",
                 "intent": "find_info",
                 "pipeline_id": "pipe_disabled",
+                "compact": False,
             }),
             handlers,
         ))

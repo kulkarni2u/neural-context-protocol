@@ -47,6 +47,11 @@ DEFAULT_CONFIG = {
         "whisper_cap_default": 3,
         "whisper_cap_high": 2,
         "whisper_cap_critical": 1,
+        # Budget enforcement counts chars/4 tokens divided by this margin
+        # (e.g. 0.9 reserves 10%) when the unit is chars_div4; ignored for
+        # tiktoken. Default 1.0 (no reserve): 0.9 dropped needed chunks at tight
+        # budgets (benchmarks/hotpotqa_style 300: 1.00 -> 0.93), so it is opt-in.
+        "estimate_margin": 1.0,
         # CAP-E2: per-pipeline $ budget governance over real (CAP-E1) cost
         # accounting. None (default) disables the governor entirely.
         "pipeline_budget_usd": None,
@@ -63,9 +68,23 @@ DEFAULT_CONFIG = {
         # adjusted value never exceeds context_token_budget. true restores
         # the 0.5x-1.5x scaling up to adaptive_budget_ceiling_tokens.
         "adaptive_allow_expand": False,
+        # R7: never shrink the adaptive budget for a task/slot that has no
+        # recorded success outcome yet (floor scale at 1.0x).
+        "protect_unproven_slots": True,
+        # Protection only applies while the slot is younger than this many turns
+        # and its pipeline already has outcomes but none successful for the slot.
+        "unproven_max_turns": 5,
+    },
+    "encoder": {
+        # Print ``score:`` in each chunk header. Off by default: the score
+        # includes wall-clock recency, so it makes the cacheable prefix drift.
+        "show_score": False,
+        # Print each chunk's trust as first rendered in the fetch session, so
+        # calibration between turns does not change already-sent headers
+        # (ranking still uses live trust).
+        "pin_trust_per_session": True,
     },
     "chunking": {
-        "max_chunk_tokens": 200,
         "default_type": "auto",
     },
     "whispers": {
@@ -144,6 +163,12 @@ DEFAULT_CONFIG = {
         # that wider pool and the existing chunk_cap/MMR/budget-fit steps
         # still trim the *reduced* result down to budget, same as always.
         "reduce_fanin_overfetch": 8,
+        # Auto fan-in: when reduce_fanin_enabled is false, still reduce if the
+        # candidates come from at least this many distinct writers (0 = never).
+        "reduce_fanin_auto_min_writers": 3,
+        # Second fitting pass: swap a dropped chunk with relevance >= 0.5 in
+        # for a lower-ranked admitted one when that fits the budget.
+        "fit_swap_enabled": True,
     },
     "reputation": {
         "gain": 4.0,
@@ -200,8 +225,47 @@ DEFAULT_CONFIG = {
         "allow_unverified": False,
         "similarity_threshold": 0.95,
     },
+    "skill_cache": {
+        # CAP-C9 v1 (docs/NCP_SKILL_CACHING_DESIGN.md): content-addressed
+        # caching of third-party skill/reference content, for library-API
+        # consumers with no host-level progressive disclosure of their own
+        # (e.g. a custom subagent harness). base_trust seeded for
+        # src="skill_ref" writes that don't pass an explicit base_trust --
+        # same posture as agent_inferred (cross-boundary, unverified
+        # content) but a separate, independently tunable key.
+        "default_trust": 0.60,
+        # Safety-net expiry (days) for the zone="proven" chunks cache_skill()
+        # writes, independent of the caller's own content-hash staleness
+        # check.
+        "default_expiry_days": 30,
+        # Character budget per window before ncp.skill_cache splits skill
+        # content -- headroom under SubconsciousChunk's 2000-char cap.
+        "window_chars": 1800,
+        # Gates the agent-facing surfaces (MCP/CLI) only; the library
+        # functions in ncp.skill_cache work regardless.
+        "enabled": False,
+    },
+    "calibration": {
+        # Weight applied to outcomes whose eval_source is "self_report" during
+        # feedback calibration (1.0 = unchanged; lower to favor verifier/human).
+        "self_report_weight": 1.0,
+        # Run feedback calibration automatically after ncp_record_outcome,
+        # at most once per auto_min_interval_seconds per pipeline.
+        "auto_on_outcome": True,
+        "auto_min_interval_seconds": 60,
+        # Per-outcome trust step used by the automatic calibration (manual
+        # `ncp calibrate` keeps 1.0). Clamped to (0, 1].
+        "auto_outcome_step": 0.1,
+    },
     "tools": {
         "profile": "standard",
+        "compact_default": True,
+    },
+    "turns": {
+        # Cap (characters) on the result_full stored on a turn record by
+        # ncp_post_turn. Longer input is truncated for the record and the
+        # original kept as a raw_ref chunk.
+        "result_full_max_chars": 8000,
     },
     "decisions": {
         # Typed decision contract (spec 4h). `enabled` gates the typed path:
@@ -253,6 +317,8 @@ DEFAULT_CONFIG = {
         # authorship cannot be verified (missing/bad signature or revoked identity)
         # is rejected.
         "require_signatures": False,
+        # Require version-2 whisper signatures that bind routing and delivery.
+        "require_routing_signatures": False,
         # CAP-T2: OPT-IN grounded claims. When false (default) a chunk's
         # base_trust is derived purely from the self-declared `src` string (or
         # a caller-supplied base_trust), exactly as before. When true, a write
@@ -303,6 +369,19 @@ DEFAULT_CONFIG = {
         "min_failed_outcomes": 3,
         "max_bullets": 5,
         "promote_trust": 0.80,
+        # v1.9.7 prune gate: a prune candidate is applied only when its success
+        # rate >= gate_ratio x the anchor rate over >= min_trial_outcomes, and a
+        # prune needs >= min_anchor_outcomes on the current head.
+        "gate_ratio": 0.9,
+        "min_trial_outcomes": 5,
+        "min_anchor_outcomes": 5,
+        # Outcomes the gate scores: auto (holdout when enough, else all) | holdout | all.
+        "gate_split": "auto",
+    },
+    "improvement": {
+        # [NCP:IMPROVEMENT] blocks are never truncated; over this many chars the
+        # telemetry reports oversize=true.
+        "warn_chars": 8000,
     },
     "providers": {
         # ``cache_write`` (Anthropic-only): the premium for tokens written
@@ -462,6 +541,26 @@ class NCPConfig:
         return float(self.values.get("retrieval", {}).get("dissent_weight", 0.2))
 
     @property
+    def encoder_show_score(self) -> bool:
+        return bool(self.values.get("encoder", {}).get("show_score", False))
+
+    @property
+    def encoder_pin_trust_per_session(self) -> bool:
+        return bool(self.values.get("encoder", {}).get("pin_trust_per_session", True))
+
+    @property
+    def estimate_margin(self) -> float:
+        return min(1.0, max(0.1, float(self.values.get("budget", {}).get("estimate_margin", 1.0))))
+
+    @property
+    def reduce_fanin_auto_min_writers(self) -> int:
+        return max(0, int(self.values.get("retrieval", {}).get("reduce_fanin_auto_min_writers", 3)))
+
+    @property
+    def fit_swap_enabled(self) -> bool:
+        return bool(self.values.get("retrieval", {}).get("fit_swap_enabled", True))
+
+    @property
     def diversity_lambda(self) -> float:
         return float(self.values.get("retrieval", {}).get("diversity_lambda", 1.0))
 
@@ -589,6 +688,19 @@ class NCPConfig:
     @property
     def adaptive_budget_ceiling_tokens(self) -> int:
         return int(self.values.get("budget", {}).get("adaptive_budget_ceiling_tokens", 2000))
+
+    @property
+    def protect_unproven_slots(self) -> bool:
+        """R7: adaptive budget never shrinks slots without a success outcome."""
+        return bool(self.values.get("budget", {}).get("protect_unproven_slots", True))
+
+    @property
+    def unproven_max_turns(self) -> int:
+        """Slot age (turns) after which unproven-slot protection stops applying."""
+        try:
+            return max(0, int(self.values.get("budget", {}).get("unproven_max_turns", 5)))
+        except (TypeError, ValueError):
+            return 5
 
     @property
     def adaptive_allow_expand(self) -> bool:
@@ -783,13 +895,80 @@ class NCPConfig:
         return dict(raw) if isinstance(raw, dict) else {}
 
     @property
+    def calibration_self_report_weight(self) -> float:
+        """``[calibration].self_report_weight`` clamped to [0, 1]; invalid -> 1.0."""
+        raw = self.values.get("calibration", {}).get("self_report_weight", 1.0)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 1.0
+        return min(1.0, max(0.0, float(raw)))
+
+    @property
+    def calibration_auto_on_outcome(self) -> bool:
+        return bool(self.values.get("calibration", {}).get("auto_on_outcome", True))
+
+    @property
+    def calibration_auto_outcome_step(self) -> float:
+        """``[calibration].auto_outcome_step`` clamped to (0, 1]; invalid -> 0.1."""
+        raw = self.values.get("calibration", {}).get("auto_outcome_step", 0.1)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not raw > 0:
+            return 0.1
+        return min(1.0, float(raw))
+
+    @property
+    def calibration_auto_min_interval_seconds(self) -> float:
+        raw = self.values.get("calibration", {}).get("auto_min_interval_seconds", 60)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+            return 60.0
+        return float(raw)
+
+    @property
+    def skill_cache_default_trust(self) -> float:
+        return float(self.values.get("skill_cache", {}).get("default_trust", 0.60))
+
+    @property
+    def skill_cache_default_expiry_days(self) -> int:
+        return int(self.values.get("skill_cache", {}).get("default_expiry_days", 30))
+
+    @property
+    def skill_cache_window_chars(self) -> int:
+        return int(self.values.get("skill_cache", {}).get("window_chars", 1800))
+
+    @property
+    def skill_cache_enabled(self) -> bool:
+        return bool(self.values.get("skill_cache", {}).get("enabled", False))
+
+    @property
     def tool_profile(self) -> str:
         profile = str(self.values.get("tools", {}).get("profile", "standard")).lower()
-        return profile if profile in {"core", "standard", "full"} else "standard"
+        return profile if profile in {"minimal", "core", "standard", "full"} else "standard"
+
+    @property
+    def turn_result_full_max_chars(self) -> int:
+        """``[turns].result_full_max_chars``: cap on a stored turn's result_full."""
+        value = self.values.get("turns", {}).get("result_full_max_chars", 8000)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("[turns].result_full_max_chars must be a positive integer")
+        return value
+
+    @property
+    def tool_compact_default(self) -> bool:
+        """Default model-facing diagnostics; callers may request full detail."""
+        value = self.values.get("tools", {}).get("compact_default", True)
+        if not isinstance(value, bool):
+            raise ValueError("[tools].compact_default must be a boolean")
+        return value
 
     @property
     def require_signatures(self) -> bool:
         return bool(self.values.get("identity", {}).get("require_signatures", False))
+
+    @property
+    def require_routing_signatures(self) -> bool:
+        """Require valid v2 signatures for all MCP whisper emissions."""
+        value = self.values.get("identity", {}).get("require_routing_signatures", False)
+        if not isinstance(value, bool):
+            raise ValueError("[identity].require_routing_signatures must be a boolean")
+        return value
 
     @property
     def require_grounded_high_trust(self) -> bool:
@@ -829,6 +1008,29 @@ class NCPConfig:
     def refine_promote_trust(self) -> float:
         return float(self.values.get("refine", {}).get("promote_trust", 0.80))
 
+    @property
+    def refine_gate_ratio(self) -> float:
+        return float(self.values.get("refine", {}).get("gate_ratio", 0.9))
+
+    @property
+    def refine_min_trial_outcomes(self) -> int:
+        return max(1, int(self.values.get("refine", {}).get("min_trial_outcomes", 5)))
+
+    @property
+    def refine_min_anchor_outcomes(self) -> int:
+        return max(1, int(self.values.get("refine", {}).get("min_anchor_outcomes", 5)))
+
+    @property
+    def refine_gate_split(self) -> str:
+        value = str(self.values.get("refine", {}).get("gate_split", "auto")).strip().lower()
+        if value not in ("auto", "holdout", "all"):
+            raise ValueError(f"[refine].gate_split must be auto, holdout or all; got {value!r}")
+        return value
+
+    @property
+    def improvement_warn_chars(self) -> int:
+        return max(1, int(self.values.get("improvement", {}).get("warn_chars", 8000)))
+
 
 def load_config(
     path: str | Path | None = None,
@@ -861,6 +1063,13 @@ def load_config(
     if not Path(str(values["store"]["path"])).is_absolute():
         values["store"]["path"] = str(project_root / str(values["store"]["path"]))
 
+    ontology_values = values.get("ontology")
+    if isinstance(ontology_values, dict) and isinstance(ontology_values.get("pack_paths"), list):
+        ontology_values["pack_paths"] = [
+            str(item) if Path(str(item)).is_absolute() else str(project_root / str(item))
+            for item in ontology_values["pack_paths"]
+        ]
+
     config = NCPConfig(values=values, project_root=project_root)
     if "ontology" in values:
         config.ontology  # Validate an explicitly configured ontology section at startup.
@@ -880,6 +1089,10 @@ def find_project_root(start: str | Path) -> Path:
 def _apply_env_overrides(values: dict[str, Any], env: dict[str, str]) -> None:
     if "NCP_STORE_PATH" in env:
         values["store"]["path"] = env["NCP_STORE_PATH"]
+    if env.get("NCP_ONTOLOGY_PACK_PATHS"):
+        values.setdefault("ontology", {})["pack_paths"] = [
+            item for item in env["NCP_ONTOLOGY_PACK_PATHS"].split(os.pathsep) if item
+        ]
     if "NCP_LOG_LEVEL" in env:
         values["observability"]["log_level"] = env["NCP_LOG_LEVEL"]
     if "NCP_STORE_TYPE" in env:

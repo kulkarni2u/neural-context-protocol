@@ -46,9 +46,24 @@ adaptive_budget_enabled = true
 # By default adaptation may only shrink: the adjusted budget never exceeds
 # context_token_budget. Set true to allow scaling up (to the ceiling above).
 # adaptive_allow_expand = false
+# R7: a task/slot with no recorded success outcome is never shrunk by adaptation
+# (scale floored at 1.0x before the $ cut). Set false for the old behavior.
+# protect_unproven_slots = true
+
+# Token estimate margin when the unit is chars_div4 (default 1.0, no reserve;
+# 0.9 reserves 10% but lowered recall at tight budgets in benchmarks/hotpotqa_style).
+# estimate_margin = 1.0
+
+[encoder]
+# Print "score:" in chunk headers. Off keeps the cacheable prefix stable.
+# show_score = false
+
+[turns]
+# Cap (characters) on result_full stored by ncp_post_turn; longer input is
+# truncated and the original kept as a raw_ref chunk.
+# result_full_max_chars = 8000
 
 [chunking]
-max_chunk_tokens = 200
 default_type = "auto"
 
 [whispers]
@@ -77,7 +92,9 @@ confidence_k = 20
 
 # [retrieval]
 # Redundancy-aware MMR selection before context budget fitting.
-# 1.0 preserves pure relevance ordering; 0.7 is a recommended starting point.
+# 1.0 preserves pure relevance ordering; the default. 0.7 trades recall for diversity (it lowered
+# benchmarks/hotpotqa_style recall at budget 300) so enable it only if your pool is
+# full of near-duplicates.
 # diversity_lambda = 1.0
 # Blend each author's reputation confidence into chunk trust at query time
 # (CAP-T4): blended = (1-w)*base_trust + w*confidence. 0.0 (default) disables.
@@ -106,12 +123,41 @@ confidence_k = 20
 # signature match is what ships today).
 # similarity_threshold = 0.95
 
+# [calibration]
+# Trust calibration knobs (see `ncp calibrate`).
+# self_report_weight = 1.0        # [0,1] scale for outcomes with eval_source="self_report"
+# auto_on_outcome = true          # run feedback calibrate after ncp_record_outcome
+# auto_min_interval_seconds = 60  # debounce per pipeline
+
+# [refine]
+# `ncp refine` tuning. Prune candidates apply only when their success rate is
+# >= gate_ratio x the anchor rate over >= min_trial_outcomes outcomes.
+# min_failed_outcomes = 3
+# max_bullets = 5
+# promote_trust = 0.80
+# gate_ratio = 0.9
+# min_trial_outcomes = 5
+# min_anchor_outcomes = 5         # outcomes the head needs before a prune
+# gate_split = "auto"             # auto | holdout | all: outcomes the gate scores (ctx.split = "holdout")
+
+# [improvement]
+# warn_chars = 8000               # [NCP:IMPROVEMENT] is never truncated; over this it reports oversize
+
+# [skill_cache]
+# Library-mode skill/reference caching (ncp.skill_cache; CAP-C9).
+# default_trust = 0.60       # base_trust for src="skill_ref" writes
+# default_expiry_days = 30   # safety-net TTL for cached skill chunks
+# window_chars = 1800        # per-chunk window (under the 2000-char cap)
+
 # [tools]
 # MCP tool surface: "standard" (default) = per-turn lifecycle plus outcome,
 # decision and wait_whispers tools; "core" = only the bounded per-turn
 # lifecycle; "full" adds ncp_overview/remember/recall/improve/task and memo
 # tools (subject to their own flags).
 # profile = "standard"
+# Compact model-facing diagnostics by default; false restores full telemetry.
+# Each ncp_get_context call may override this with compact = false.
+# compact_default = true
 
 [embedding]
 # CAP-C4: local semantic embeddings for SQLite/pgvector hybrid lexical+vector
@@ -173,6 +219,7 @@ model = "BAAI/bge-small-en-v1.5"
 # and recorded but never required. Set to true to REJECT any write/emit whose
 # authorship cannot be verified (missing/bad signature or revoked identity).
 # require_signatures = false
+# require_routing_signatures = false  # Require v2 signatures for MCP whispers.
 
 # [tiering]
 # CAP-E3: advisory model-tiering signal (tier_hint/complexity_signal/factors)
