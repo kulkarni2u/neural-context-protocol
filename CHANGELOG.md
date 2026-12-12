@@ -4,6 +4,25 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `ncp/task_watch.py`: `watch_tasks(store, notifier, agent_id, pipeline_id,
+  task_ids, timeout, poll_interval)` blocks until a watched ledger task has
+  progress or has ended. It reads `progress`/`result` whispers by `task_id`,
+  checks the ledger on every wake and at the timeout, runs lazy lease expiry,
+  polls so writes from other processes are seen, and acknowledges the whispers
+  it returns. A task that fails by lease expiry, by a release with no attempts
+  left, or by cancel writes no whisper, so a whisper-only wait would hang on it.
+- `ncp/async_tools.py`: `AsyncTaskLoop`, a reference Claude Messages API loop
+  (injected client) that runs ledger tasks as async tool calls. It declares
+  `wait_20261101` on the first request. `ncp_delegate` creates the task with
+  `assign_to` and `dedupe_key = tool_use_id` and answers with a running result.
+  Progress becomes running late results, `done` the final result, and
+  `failed`/`cancelled` a `failed` result.
+- `ncp.api.watch_tasks` and `ncp.api.async_task_loop`; the `async-tools` extra
+  (`anthropic>=2.19.0`); `docs/NCP_ASYNC_TOOLS.md`;
+  `examples/14_async_tools.py`.
+
 ## [1.9.7] - 2026-11-17
 
 ### Release scope
