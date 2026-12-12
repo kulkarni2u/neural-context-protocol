@@ -47,7 +47,6 @@ WAIT_TOOL_TYPE = "wait_20261101"
 WAIT_TOOL_NAME = "wait"
 DELEGATE_TOOL_NAME = "ncp_delegate"
 CANCEL_TOOL_NAME = "ncp_cancel_task"
-DEFAULT_MODEL = "claude-opus-5-5"
 
 # Wording Anthropic recommends for the answer to a wait call.
 WAIT_RESULT_ARRIVED = "A result arrived."
@@ -146,7 +145,9 @@ def update_block(tool_use_id: str, update: TaskUpdate) -> dict[str, Any]:
 class AsyncTaskLoop:
     """One conversation in which Claude delegates NCP tasks as async tool calls.
 
-    ``agent_id`` is the creator of the tasks (the agent this loop speaks for);
+    ``model`` is required: the loop has no default model. It must support
+    async tools (on the Claude API, ``capabilities.async_tools.supported`` in
+    the Models API). ``agent_id`` is the creator of the tasks (the agent this loop speaks for);
     progress and results are addressed to it. ``max_wait_seconds`` is sent to
     Claude and enforced here. ``max_idle_seconds`` bounds how long the loop
     waits after Claude ends its turn with calls still running; when it passes,
@@ -164,7 +165,7 @@ class AsyncTaskLoop:
         pipeline_id: str,
         default_worker: str,
         settings: TaskSettings,
-        model: str = DEFAULT_MODEL,
+        model: str,
         system: str | None = None,
         max_tokens: int = 16000,
         default_slot: str = "delegated",

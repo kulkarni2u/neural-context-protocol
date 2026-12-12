@@ -27,6 +27,7 @@ PIPE = "pipe_async"
 BRAIN = "brain"
 WORKER = "worker"
 SETTINGS = TaskSettings(enabled=True)
+MODEL = "model-under-test"
 
 
 @pytest.fixture
@@ -218,7 +219,7 @@ class FakeClient:
 def _loop(client: FakeClient, store: SQLiteStore, notifier: Any, **kw: Any) -> AsyncTaskLoop:
     return AsyncTaskLoop(
         client, store=store, notifier=notifier, agent_id=BRAIN, pipeline_id=PIPE,
-        default_worker=WORKER, settings=SETTINGS, poll_interval=0.25, max_wait_seconds=10, **kw,
+        default_worker=WORKER, settings=SETTINGS, model=MODEL, poll_interval=0.25, max_wait_seconds=10, **kw,
     )
 
 
@@ -231,7 +232,7 @@ class TestAsyncTaskLoop:
         with pytest.raises(ValueError, match="disabled"):
             AsyncTaskLoop(
                 FakeClient([]), store=store, notifier=None, agent_id=BRAIN, pipeline_id=PIPE,
-                default_worker=WORKER, settings=TaskSettings(enabled=False),
+                default_worker=WORKER, settings=TaskSettings(enabled=False), model=MODEL,
             )
 
     def test_running_result_and_no_duplicate_on_retry(self, store: SQLiteStore) -> None:
@@ -245,6 +246,16 @@ class TestAsyncTaskLoop:
         assert task.dedupe_key == "toolu_1" and task.created_by == BRAIN
         [request] = store.drain_whispers(agent_id=WORKER, pipeline_id=PIPE)
         assert request.whisper_type == "request" and request.task_id == task.task_id
+
+    def test_model_is_required_and_sent_as_given(self, store: SQLiteStore) -> None:
+        with pytest.raises(TypeError, match="model"):
+            AsyncTaskLoop(  # type: ignore[call-arg]
+                FakeClient([]), store=store, notifier=None, agent_id=BRAIN, pipeline_id=PIPE,
+                default_worker=WORKER, settings=SETTINGS,
+            )
+        client = FakeClient([lambda r: _resp("end_turn", _text("hi"))])
+        _loop(client, store, None).run("hello")
+        assert client.requests[0]["model"] == MODEL
 
     def test_wait_tool_declared_on_first_request(self, store: SQLiteStore) -> None:
         client = FakeClient([lambda r: _resp("end_turn", _text("hi"))])
@@ -347,7 +358,7 @@ class TestAsyncTaskLoop:
         ])
         loop = AsyncTaskLoop(
             client, store=store, notifier=None, agent_id=BRAIN, pipeline_id=PIPE, default_worker=WORKER,
-            settings=TaskSettings(enabled=True, default_max_attempts=1), poll_interval=0.25, max_wait_seconds=10,
+            model=MODEL, settings=TaskSettings(enabled=True, default_max_attempts=1), poll_interval=0.25, max_wait_seconds=10,
         )
         assert loop.run("x").final_text == "The worker timed out."
 
@@ -400,10 +411,16 @@ class TestApiWrappers:
         )
         assert update.status == "completed"
         loop = api.async_task_loop(
-            FakeClient([]), agent_id=BRAIN, pipeline_id=PIPE, default_worker=WORKER,
+            FakeClient([]), agent_id=BRAIN, pipeline_id=PIPE, default_worker=WORKER, model=MODEL,
             store=store, config=config, max_wait_seconds=30,
         )
         assert loop.tools[-1]["max_wait_seconds"] == 30 and loop.poll_interval > 0
+        assert loop.model == MODEL
+        with pytest.raises(TypeError, match="model"):
+            api.async_task_loop(  # type: ignore[call-arg]
+                FakeClient([]), agent_id=BRAIN, pipeline_id=PIPE, default_worker=WORKER,
+                store=store, config=config,
+            )
 
     def test_api_refuses_when_tasks_disabled(self, tmp_path: Path, store: SQLiteStore) -> None:
         config = load_config(cwd=tmp_path)

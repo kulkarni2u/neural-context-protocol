@@ -110,6 +110,7 @@ def main() -> None:
             pipeline_id=PIPELINE,
             default_worker="reviewer",
             settings=SETTINGS,
+            model="claude-opus-5-5",
             system="Delegate slow work with ncp_delegate, then wait for it and report the outcome.",
             max_wait_seconds=60,
             poll_interval=0.5,

@@ -65,6 +65,7 @@ loop = api.async_task_loop(
     agent_id="router",
     pipeline_id="release-42",
     default_worker="reviewer",
+    model="claude-opus-5-5",  # required: no default; any model that supports async tools
     system="Delegate slow work with ncp_delegate; keep the user informed.",
     max_wait_seconds=600,
 )
@@ -97,6 +98,9 @@ What the loop does:
    the next update and sends it as its own `user` message. After
    `max_idle_seconds` it ends the remaining calls with a `failed` result and
    cancels their tasks (`LoopResult.abandoned_task_ids`).
+
+`model` is required. The loop has no default model, so the caller chooses
+one that supports async tools.
 
 `create_kwargs` is passed through to `messages.create`. Use it for
 `thinking`, `output_config` (effort) or `metadata`. Server-side fallbacks

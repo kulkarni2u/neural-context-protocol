@@ -539,6 +539,7 @@ def async_task_loop(
     agent_id: str,
     pipeline_id: str,
     default_worker: str,
+    model: str,
     store: BaseStore | None = None,
     config: NCPConfig | None = None,
     **options: Any,
@@ -547,8 +548,8 @@ def async_task_loop(
 
     ``client`` is anything with ``client.messages.create(**kwargs)``, normally
     ``anthropic.Anthropic()`` (``anthropic>=2.19.0``, the
-    ``[async-tools]`` extra). ``options`` go to ``AsyncTaskLoop`` (``model``,
-    ``system``, ``max_wait_seconds``, ``create_kwargs`` ...). Raises
+    ``[async-tools]`` extra). ``model`` is required (no default) and must
+    support async tools. ``options`` go to ``AsyncTaskLoop`` (``system``, ``max_wait_seconds``, ``create_kwargs`` ...). Raises
     ``ValueError`` when ``[tasks].enabled`` is false.
     """
 
@@ -563,6 +564,7 @@ def async_task_loop(
         pipeline_id=pipeline_id,
         default_worker=default_worker,
         settings=service.settings,
+        model=model,
         **options,
     )
 
