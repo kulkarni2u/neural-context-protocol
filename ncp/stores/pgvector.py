@@ -2621,6 +2621,8 @@ class PgvectorStore(BaseStore):
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         if self.coordination is None:
             raise NCPStoreUnavailableError(
@@ -2631,6 +2633,8 @@ class PgvectorStore(BaseStore):
             pipeline_id=pipeline_id,
             max_items=max_items,
             min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
         )
 
     def get_whisper(self, whisper_id: str) -> Whisper | None:

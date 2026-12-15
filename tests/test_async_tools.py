@@ -99,6 +99,26 @@ class TestWatchTasks:
         assert update.progress == []  # superseded by the outcome
         assert _no_whispers_for(store, task_id)
 
+    def test_result_is_not_hidden_by_unrelated_inbox_entries(self, store: SQLiteStore) -> None:
+        unrelated = _create(store)
+        token = _claim(store, unrelated)
+        _complete(store, unrelated, token)
+        [result] = store.peek_whispers(agent_id=BRAIN, pipeline_id=PIPE)
+        for index in range(200):
+            store.emit_whisper(result.model_copy(update={"whisper_id": f"backlog_{index}"}))
+        task_id = _create(store)
+        _complete(store, task_id, _claim(store, task_id))
+        [update] = watch_tasks(store, None, BRAIN, PIPE, [task_id], 0.0)
+        assert update.result is not None and update.result["summary"] == "all 12 tests pass"
+        assert len(store.peek_whispers(agent_id=BRAIN, pipeline_id=PIPE, max_items=300)) == 201
+
+    def test_watcher_ignores_other_creator_and_pipeline(self, store: SQLiteStore) -> None:
+        task_id = _create(store)
+        _complete(store, task_id, _claim(store, task_id))
+        assert watch_tasks(store, None, "wrong_agent", PIPE, [task_id], 0.0) == []
+        assert watch_tasks(store, None, BRAIN, "wrong_pipeline", [task_id], 0.0) == []
+        assert not _no_whispers_for(store, task_id)
+
     def test_complete_failed_is_failed(self, store: SQLiteStore) -> None:
         task_id = _create(store)
         _complete(store, task_id, _claim(store, task_id), status="failed")
@@ -394,6 +414,35 @@ class TestAsyncTaskLoop:
         assert task.status == "cancelled"
         [late] = _blocks(client.requests[-1])
         assert late["status"] == "failed"
+
+    def test_cancel_cannot_target_an_unrelated_task(self, store: SQLiteStore) -> None:
+        unrelated = _create(store)
+        client = FakeClient([
+            lambda r: _resp("tool_use", _tool_use("toolu_c", "ncp_cancel_task", task_id=unrelated)),
+            lambda r: _resp("end_turn"),
+        ])
+        _loop(client, store, None).run("x")
+        [result] = _blocks(client.requests[-1])
+        assert result["status"] == "failed"
+        assert store.get_task(unrelated).status == "open"
+
+    def test_api_error_after_delegation_cancels_task(self, store: SQLiteStore) -> None:
+        error = RuntimeError("Messages API unavailable")
+
+        def fail(_request: dict[str, Any]) -> Any:
+            raise error
+
+        client = FakeClient([
+            lambda r: _resp("tool_use", _tool_use("toolu_d", "ncp_delegate", title="t")),
+            fail,
+        ])
+        loop = _loop(client, store, None)
+        with pytest.raises(RuntimeError) as exc:
+            loop.run("x")
+        assert exc.value is error
+        [task] = store.list_tasks(pipeline_id=PIPE)
+        assert task.status == "cancelled"
+        assert loop.running == {}
 
     def test_reserved_tool_names_rejected(self, store: SQLiteStore) -> None:
         with pytest.raises(ValueError, match="reserved"):

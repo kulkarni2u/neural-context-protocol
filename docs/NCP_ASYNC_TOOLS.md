@@ -24,7 +24,9 @@ first release with the wait tool and `status` types.
 
 ## The watcher
 
-`watch_tasks` returns one `TaskUpdate` per task that changed:
+`watch_tasks` returns one `TaskUpdate` per task that changed. It only watches
+ledger tasks created by the given agent in the given pipeline, and filters
+whispers to each task before applying the inbox limit:
 
 | Ledger state | Linked whispers | `TaskUpdate.status` |
 |---|---|---|
@@ -42,7 +44,7 @@ watcher also runs lazy lease expiry itself and polls every `poll_interval`
 seconds, so a change made by another process is seen within about one
 interval. A same-process doorbell wakes it sooner.
 
-A `done` task whose `result` whisper isn't visible yet (`complete` writes the
+A `done` or `failed` task whose `result` whisper isn't visible yet (`complete` writes the
 ledger first, then the whisper) gets one poll interval for the whisper to
 land. After that it is reported from the ledger alone.
 
@@ -78,7 +80,8 @@ What the loop does:
 1. **Declares the wait tool on the first request** and keeps it on every
    request. Adding it later would change `tools` and lose the prompt cache.
    It also declares `ncp_delegate` and `ncp_cancel_task`, plus any
-   `extra_tools` you pass with `tool_handlers`.
+   `extra_tools` you pass with `tool_handlers`. Cancellation is limited to
+   tasks that this loop is currently tracking.
 2. **`ncp_delegate`** calls `create` with `assign_to` (a `request` whisper goes
    to the worker) and `dedupe_key = tool_use_id`, so a retried request returns
    the same task and never a second one. It answers with a running result
@@ -98,6 +101,10 @@ What the loop does:
    the next update and sends it as its own `user` message. After
    `max_idle_seconds` it ends the remaining calls with a `failed` result and
    cancels their tasks (`LoopResult.abandoned_task_ids`).
+
+If a Messages API request raises an exception, the loop attempts to cancel its
+outstanding tasks and re-raises the original error. Any task IDs that still
+need recovery are attached to that error as a note.
 
 `model` is required. The loop has no default model, so the caller chooses
 one that supports async tools.

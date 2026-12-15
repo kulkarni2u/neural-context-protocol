@@ -158,23 +158,22 @@ def collect_task_updates(
     if not wanted:
         return []
     _expire(store, notifier, pipeline_id)
-    queued = store.peek_whispers(
-        agent_id=agent_id,
-        pipeline_id=pipeline_id,
-        max_items=_PEEK_LIMIT,
-        min_confidence=WHISPER_MIN_CONFIDENCE,
-    )
-    by_task: dict[str, list[Whisper]] = {}
-    for whisper in queued:
-        if whisper.task_id in wanted and whisper.whisper_type in _WATCHED_WHISPER_TYPES:
-            by_task.setdefault(str(whisper.task_id), []).append(whisper)
-
     updates: list[TaskUpdate] = []
     for task_id in wanted:
         task = store.get_task(task_id)
-        if task is None:
+        if task is None or task.created_by != agent_id or task.pipeline_id != pipeline_id:
             continue
-        whispers = sorted(by_task.get(task_id, []), key=lambda w: w.created_at)
+        whispers = sorted(
+            store.peek_whispers(
+                agent_id=agent_id,
+                pipeline_id=pipeline_id,
+                max_items=_PEEK_LIMIT,
+                min_confidence=WHISPER_MIN_CONFIDENCE,
+                task_ids=(task_id,),
+                whisper_types=tuple(_WATCHED_WHISPER_TYPES),
+            ),
+            key=lambda w: w.created_at,
+        )
         results = [w for w in whispers if w.whisper_type == "result"]
         status = _update_status(task)
         if status == "running" and not whispers:
@@ -184,8 +183,11 @@ def collect_task_updates(
         progress = [_payload(w) for w in whispers if w.whisper_type == "progress"]
         result = _payload(results[-1]) if results else None
         if status == "running" and result is not None:
-            # A result whisper is only written after the ledger moves; trust the ledger.
+            # Do not consume a final result until the terminal ledger state is visible.
             result = None
+            whispers = [w for w in whispers if w.whisper_type == "progress"]
+            if not whispers:
+                continue
         if status != "running":
             # The call is ending: older progress is noise next to the outcome.
             progress = [] if result is not None else progress[-1:]
@@ -230,9 +232,9 @@ def watch_tasks(
         return []
     interval = max(MIN_POLL_INTERVAL, poll_interval) if poll_interval > 0 else 0.0
     deadline = time.monotonic() + max(0.0, timeout)
-    # A done task with no visible result whisper gets this long for it to land.
+    # A completed task with no visible result whisper gets this long for it to land.
     grace = max(MIN_POLL_INTERVAL, interval or MIN_POLL_INTERVAL)
-    done_seen: dict[str, float] = {}
+    terminal_seen: dict[str, float] = {}
 
     subscription: ContextManager[Subscription | None]
     if notifier is not None and timeout > 0:
@@ -249,23 +251,24 @@ def watch_tasks(
                 agent_id=agent_id,
                 pipeline_id=pipeline_id,
                 task_ids=task_ids,
-                allow_missing_result=False,
                 ack=False,
             )
-            held = _done_without_result(store, task_ids, pending)
-            for task_id in held:
-                done_seen.setdefault(task_id, now)
-            expired_hold = [t for t in held if remaining <= 0 or now - done_seen[t] >= grace]
-            if pending or expired_hold:
-                return collect_task_updates(
-                    store,
-                    notifier,
-                    agent_id=agent_id,
-                    pipeline_id=pipeline_id,
-                    task_ids=task_ids,
-                    allow_missing_result=bool(expired_hold),
-                    ack=ack,
-                )
+            ready: list[TaskUpdate] = []
+            held = False
+            for update in pending:
+                # A normal completion may publish its whisper just after committing
+                # the ledger. Hold this update, not other tasks' ready updates.
+                if update.task.get("status") in ("done", "failed") and update.result is None:
+                    first_seen = terminal_seen.setdefault(update.task_id, now)
+                    if remaining > 0 and now - first_seen < grace:
+                        held = True
+                        continue
+                ready.append(update)
+            if ready:
+                ids = [wid for update in ready for wid in update.whisper_ids]
+                if ack and ids:
+                    store.acknowledge_whispers(ids, agent_id=agent_id)
+                return ready
             if remaining <= 0:
                 return []
             step = remaining
@@ -277,18 +280,6 @@ def watch_tasks(
                 sub.poll(step)
             else:
                 time.sleep(step)
-
-
-def _done_without_result(store: BaseStore, task_ids: Sequence[str], pending: list[TaskUpdate]) -> list[str]:
-    reported = {u.task_id for u in pending}
-    held: list[str] = []
-    for task_id in dict.fromkeys(task_ids):
-        if task_id in reported:
-            continue
-        task = store.get_task(task_id)
-        if task is not None and task.status == "done":
-            held.append(task_id)
-    return held
 
 
 __all__ = [

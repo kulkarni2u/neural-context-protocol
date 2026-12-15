@@ -250,6 +250,9 @@ class AsyncTaskLoop:
 
     def _cancel(self, tool_use_id: str, args: Mapping[str, Any]) -> dict[str, Any]:
         task_id = str(args.get("task_id") or "")
+        if task_id not in self.running:
+            return {"type": "tool_result", "tool_use_id": tool_use_id, "status": "failed",
+                    "content": "That NCP task is not running in this conversation."}
         outcome = self.service.cancel(
             agent_id=self.agent_id, task_id=task_id, reason=args.get("reason"), pipeline_id=self.pipeline_id,
         )
@@ -332,7 +335,23 @@ class AsyncTaskLoop:
         stop_reason: str | None = None
         abandoned: list[str] = []
         while self.requests < self.max_requests:
-            response = self._create()
+            try:
+                response = self._create()
+            except Exception as exc:
+                # Preserve the API exception; independently attempt every cleanup.
+                for task_id in list(self.running):
+                    try:
+                        outcome = self.service.cancel(
+                            agent_id=self.agent_id, task_id=task_id,
+                            reason="Messages API request failed", pipeline_id=self.pipeline_id,
+                        )
+                        if outcome.get("ok") or outcome.get("reason") in ("terminal", "not_found"):
+                            del self.running[task_id]
+                    except Exception as cleanup_error:
+                        exc.add_note(f"Could not cancel NCP task {task_id}: {cleanup_error}")
+                if self.running:
+                    exc.add_note("NCP tasks still needing recovery: " + ", ".join(self.running))
+                raise
             stop_reason = _get(response, "stop_reason")
             content = list(_get(response, "content", []) or [])
             if stop_reason in ("refusal", "max_tokens", "model_context_window_exceeded"):
