@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import inspect
 import json
 import time
 from typing import Any, ContextManager, Literal
@@ -45,6 +46,7 @@ UpdateStatus = Literal["running", "completed", "failed"]
 TERMINAL_TASK_STATUSES = frozenset({"done", "failed", "cancelled"})
 _WATCHED_WHISPER_TYPES = frozenset({"progress", "result"})
 _PEEK_LIMIT = 200
+_FILTER_SUPPORT: dict[type, bool] = {}
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,49 @@ def _expire(store: BaseStore, notifier: Notifier | None, pipeline_id: str) -> No
             notify_task(notifier, expired, target=expired.created_by)
 
 
+def _accepts_task_filters(store: BaseStore) -> bool:
+    """True when ``store.peek_whispers`` takes ``task_ids``/``whisper_types``.
+
+    Stores written before those filters existed still work: the watcher then
+    peeks the old way and filters in Python (the inbox limit applies first).
+    """
+
+    cls = type(store)
+    cached = _FILTER_SUPPORT.get(cls)
+    if cached is None:
+        try:
+            params = inspect.signature(store.peek_whispers).parameters
+        except (TypeError, ValueError):
+            cached = False
+        else:
+            cached = all(name in params for name in ("task_ids", "whisper_types")) or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        _FILTER_SUPPORT[cls] = cached
+    return cached
+
+
+def _peek_task_whispers(store: BaseStore, *, agent_id: str, pipeline_id: str, task_id: str) -> list[Whisper]:
+    """Queued ``progress``/``result`` whispers for one task (peek only)."""
+
+    if _accepts_task_filters(store):
+        return store.peek_whispers(
+            agent_id=agent_id,
+            pipeline_id=pipeline_id,
+            max_items=_PEEK_LIMIT,
+            min_confidence=WHISPER_MIN_CONFIDENCE,
+            task_ids=(task_id,),
+            whisper_types=tuple(_WATCHED_WHISPER_TYPES),
+        )
+    found = store.peek_whispers(
+        agent_id=agent_id,
+        pipeline_id=pipeline_id,
+        max_items=_PEEK_LIMIT,
+        min_confidence=WHISPER_MIN_CONFIDENCE,
+    )
+    return [w for w in found if w.task_id == task_id and w.whisper_type in _WATCHED_WHISPER_TYPES]
+
+
 def collect_task_updates(
     store: BaseStore,
     notifier: Notifier | None,
@@ -164,14 +209,7 @@ def collect_task_updates(
         if task is None or task.created_by != agent_id or task.pipeline_id != pipeline_id:
             continue
         whispers = sorted(
-            store.peek_whispers(
-                agent_id=agent_id,
-                pipeline_id=pipeline_id,
-                max_items=_PEEK_LIMIT,
-                min_confidence=WHISPER_MIN_CONFIDENCE,
-                task_ids=(task_id,),
-                whisper_types=tuple(_WATCHED_WHISPER_TYPES),
-            ),
+            _peek_task_whispers(store, agent_id=agent_id, pipeline_id=pipeline_id, task_id=task_id),
             key=lambda w: w.created_at,
         )
         results = [w for w in whispers if w.whisper_type == "result"]

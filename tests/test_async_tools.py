@@ -112,6 +112,27 @@ class TestWatchTasks:
         assert update.result is not None and update.result["summary"] == "all 12 tests pass"
         assert len(store.peek_whispers(agent_id=BRAIN, pipeline_id=PIPE, max_items=300)) == 201
 
+    def test_store_with_pre_filter_peek_signature_still_works(self, tmp_path: Path) -> None:
+        class OldSignatureStore(SQLiteStore):
+            def peek_whispers(  # type: ignore[override]
+                self, *, agent_id: str, pipeline_id: str | None = None,
+                max_items: int = 3, min_confidence: float = 0.60,
+            ) -> list[Any]:
+                return super().peek_whispers(
+                    agent_id=agent_id, pipeline_id=pipeline_id,
+                    max_items=max_items, min_confidence=min_confidence,
+                )
+
+        old = OldSignatureStore(tmp_path / "old.db")
+        other = _create(old)
+        _progress(old, other, _claim(old, other), note="other task")
+        task_id = _create(old)
+        _complete(old, task_id, _claim(old, task_id))
+        [update] = watch_tasks(old, None, BRAIN, PIPE, [task_id], 1.0, 0.25)
+        assert update.status == "completed"
+        assert update.result is not None and update.result["summary"] == "all 12 tests pass"
+        assert not _no_whispers_for(old, other)  # another task's whisper is left queued
+
     def test_watcher_ignores_other_creator_and_pipeline(self, store: SQLiteStore) -> None:
         task_id = _create(store)
         _complete(store, task_id, _claim(store, task_id))

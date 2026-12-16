@@ -26,7 +26,12 @@ first release with the wait tool and `status` types.
 
 `watch_tasks` returns one `TaskUpdate` per task that changed. It only watches
 ledger tasks created by the given agent in the given pipeline, and filters
-whispers to each task before applying the inbox limit:
+whispers to each task before applying the inbox limit. A custom store whose
+`peek_whispers` predates the `task_ids`/`whisper_types` filters still works:
+the watcher peeks without them and filters in Python, so there the inbox limit
+applies first.
+
+What it reports:
 
 | Ledger state | Linked whispers | `TaskUpdate.status` |
 |---|---|---|
