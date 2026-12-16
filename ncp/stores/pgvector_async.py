@@ -236,6 +236,12 @@ class AsyncPgvectorStore(BaseStore):
                 await conn.rollback()
                 raise
 
+    @staticmethod
+    @asynccontextmanager
+    async def _ashared(conn: Any) -> AsyncIterator[Any]:
+        """Yield an already-open connection; its owner commits or rolls back."""
+        yield conn
+
     # ------------------------------------------------------------------
     # Schema init
     # ------------------------------------------------------------------
@@ -1706,40 +1712,54 @@ class AsyncPgvectorStore(BaseStore):
         unique_ids = [cid for cid in dict.fromkeys(chunk_ids) if cid]
         if not unique_ids:
             return []
+        async with self._aconnect() as conn:
+            return await self._aquery_chunk_edges(
+                conn, unique_ids, edge_types=edge_types, direction=direction, limit=limit
+            )
+
+    async def _aquery_chunk_edges(
+        self,
+        conn: Any,
+        unique_ids: Sequence[str],
+        *,
+        edge_types: Sequence[str] | None,
+        direction: str,
+        limit: int | None,
+    ) -> list[ChunkEdge]:
+        """``async_get_chunk_edges`` on an open connection (inside its transaction)."""
         capped_limit = None if limit is None else max(0, int(limit))
         edge_type_list = list(edge_types) if edge_types else []
         collected: dict[str, dict[str, Any]] = {}
-        async with self._aconnect() as conn:
-            for start in range(0, len(unique_ids), _IN_BATCH):
-                batch = unique_ids[start:start + _IN_BATCH]
-                placeholders = ", ".join(["%s"] * len(batch))
-                params: list[object] = []
-                if direction == "out":
-                    where = f"src_chunk_id IN ({placeholders})"
-                    params.extend(batch)
-                elif direction == "in":
-                    where = f"dst_chunk_id IN ({placeholders})"
-                    params.extend(batch)
-                else:
-                    where = f"(src_chunk_id IN ({placeholders}) OR dst_chunk_id IN ({placeholders}))"
-                    params.extend(batch)
-                    params.extend(batch)
-                if edge_type_list:
-                    type_placeholders = ", ".join(["%s"] * len(edge_type_list))
-                    where += f" AND edge_type IN ({type_placeholders})"
-                    params.extend(edge_type_list)
-                sql = (
-                    f"SELECT * FROM {{schema}}.{{prefix}}chunk_edges WHERE {where}"
-                    " ORDER BY created_at DESC"
-                )
-                if capped_limit is not None:
-                    sql += " LIMIT %s"
-                    params.append(capped_limit)
-                async with conn.cursor() as cur:
-                    await cur.execute(self._sql(sql), tuple(params))
-                    rows = await self._afetchall(cur)
-                for row in rows:
-                    collected.setdefault(str(row["edge_id"]), row)
+        for start in range(0, len(unique_ids), _IN_BATCH):
+            batch = unique_ids[start:start + _IN_BATCH]
+            placeholders = ", ".join(["%s"] * len(batch))
+            params: list[object] = []
+            if direction == "out":
+                where = f"src_chunk_id IN ({placeholders})"
+                params.extend(batch)
+            elif direction == "in":
+                where = f"dst_chunk_id IN ({placeholders})"
+                params.extend(batch)
+            else:
+                where = f"(src_chunk_id IN ({placeholders}) OR dst_chunk_id IN ({placeholders}))"
+                params.extend(batch)
+                params.extend(batch)
+            if edge_type_list:
+                type_placeholders = ", ".join(["%s"] * len(edge_type_list))
+                where += f" AND edge_type IN ({type_placeholders})"
+                params.extend(edge_type_list)
+            sql = (
+                f"SELECT * FROM {{schema}}.{{prefix}}chunk_edges WHERE {where}"
+                " ORDER BY created_at DESC"
+            )
+            if capped_limit is not None:
+                sql += " LIMIT %s"
+                params.append(capped_limit)
+            async with conn.cursor() as cur:
+                await cur.execute(self._sql(sql), tuple(params))
+                rows = await self._afetchall(cur)
+            for row in rows:
+                collected.setdefault(str(row["edge_id"]), row)
         merged = sorted(collected.values(), key=lambda r: float(r["created_at"]), reverse=True)
         if capped_limit is not None:
             merged = merged[:capped_limit]
@@ -3387,227 +3407,237 @@ class AsyncPgvectorStore(BaseStore):
             return report
 
         cutoff_age = recency_half_life_seconds
-        async with self._aconnect() as conn:
-            async with conn.cursor() as cur:
-                if not dry_run:
-                    # Same lock as PgvectorStore.calibrate: serializes writing
-                    # passes (sync or async) so outcomes and retrieval counts
-                    # are never double-counted into reputation.
-                    await cur.execute(
-                        "SELECT pg_advisory_xact_lock(%s)",
-                        (calibration_lock_key(self.schema, self.table_prefix),),
-                    )
-                if pipeline_id is not None:
-                    await cur.execute(
-                        self._sql(
-                            "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                            " retrieval_count, caused_by, dissent_count,"
-                            " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
-                            " FROM {schema}.{prefix}chunks"
-                            " WHERE chunk_id NOT IN"
-                            " (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
-                            " AND pipeline_id = %s"
-                        ),
-                        (pipeline_id,),
-                    )
-                else:
-                    await cur.execute(
-                        self._sql(
-                            "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                            " retrieval_count, caused_by, dissent_count,"
-                            " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
-                            " FROM {schema}.{prefix}chunks"
-                            " WHERE chunk_id NOT IN"
-                            " (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
+        # One connection, so one transaction, for the whole writing pass: the
+        # advisory lock below is transaction-scoped and must cover every read and
+        # write, as in PgvectorStore.calibrate. Separate transactions released it
+        # after the first read, so a concurrent sync pass could interleave and
+        # double-count outcomes and retrieval counts into reputation.
+        async with self._aconnect() as pass_conn:
+            async with self._ashared(pass_conn) as conn:
+                async with conn.cursor() as cur:
+                    if not dry_run:
+                        # Same lock as PgvectorStore.calibrate: serializes writing
+                        # passes (sync or async) so outcomes and retrieval counts
+                        # are never double-counted into reputation.
+                        await cur.execute(
+                            "SELECT pg_advisory_xact_lock(%s)",
+                            (calibration_lock_key(self.schema, self.table_prefix),),
                         )
-                    )
-                rows = await cur.fetchall()
-                desc = cur.description
+                    if pipeline_id is not None:
+                        await cur.execute(
+                            self._sql(
+                                "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
+                                " retrieval_count, caused_by, dissent_count,"
+                                " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
+                                " FROM {schema}.{prefix}chunks"
+                                " WHERE chunk_id NOT IN"
+                                " (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
+                                " AND pipeline_id = %s"
+                            ),
+                            (pipeline_id,),
+                        )
+                    else:
+                        await cur.execute(
+                            self._sql(
+                                "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
+                                " retrieval_count, caused_by, dissent_count,"
+                                " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
+                                " FROM {schema}.{prefix}chunks"
+                                " WHERE chunk_id NOT IN"
+                                " (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
+                            )
+                        )
+                    rows = await cur.fetchall()
+                    desc = cur.description
 
-        updates: list[tuple[float, str]] = []
-        feedback_rows: list[FeedbackRow] = []
-        chunk_author: dict[str, str] = {}
-        consumed_feedback_ids: list[str] = []
-        now = time.time()
-        normalized_rows = [self._normalize_row(row, desc) for row in rows]
-        # R9: user-registered skills are never batch-decayed.
-        exempt_skill_ids = registered_skill_chunk_ids(
-            (str(r["chunk_id"]), r["skill_conditions"])
-            for r in normalized_rows
-            if r.get("skill_conditions")
-        )
-        for r in normalized_rows:
-            cid = str(r["chunk_id"])
-            bt = float(r.get("base_trust", 0.7))
-            src = str(r.get("src") or "")
-            generation = int(r.get("generation") or 0)
-            created_at = float(r.get("created_at") or now)
-            rc = int(r.get("retrieval_count") or 0)
-            age_seconds = max(0.0, now - created_at)
+            updates: list[tuple[float, str]] = []
+            feedback_rows: list[FeedbackRow] = []
+            chunk_author: dict[str, str] = {}
+            consumed_feedback_ids: list[str] = []
+            now = time.time()
+            normalized_rows = [self._normalize_row(row, desc) for row in rows]
+            # R9: user-registered skills are never batch-decayed.
+            exempt_skill_ids = registered_skill_chunk_ids(
+                (str(r["chunk_id"]), r["skill_conditions"])
+                for r in normalized_rows
+                if r.get("skill_conditions")
+            )
+            for r in normalized_rows:
+                cid = str(r["chunk_id"])
+                bt = float(r.get("base_trust", 0.7))
+                src = str(r.get("src") or "")
+                generation = int(r.get("generation") or 0)
+                created_at = float(r.get("created_at") or now)
+                rc = int(r.get("retrieval_count") or 0)
+                age_seconds = max(0.0, now - created_at)
 
-            if src == "user_verified":
-                report.protected += 1
-                continue
-
-            if not feedback_mode:
-                if cid in exempt_skill_ids:
+                if src == "user_verified":
                     report.protected += 1
-                elif age_seconds > cutoff_age and bt > 0.5 and generation == 0:
-                    new_trust = max(0.0, bt * decay_factor)
-                    report.change_log.append({
-                        "chunk_id": cid,
-                        "old_trust": bt,
-                        "new_trust": new_trust,
-                        "reason": "batch_decay",
-                    })
-                    updates.append((new_trust, cid))
-                    report.adjusted += 1
+                    continue
+
+                if not feedback_mode:
+                    if cid in exempt_skill_ids:
+                        report.protected += 1
+                    elif age_seconds > cutoff_age and bt > 0.5 and generation == 0:
+                        new_trust = max(0.0, bt * decay_factor)
+                        report.change_log.append({
+                            "chunk_id": cid,
+                            "old_trust": bt,
+                            "new_trust": new_trust,
+                            "reason": "batch_decay",
+                        })
+                        updates.append((new_trust, cid))
+                        report.adjusted += 1
+                    else:
+                        report.skipped += 1
                 else:
-                    report.skipped += 1
-            else:
-                written_by = str(r.get("written_by") or "system")
-                chunk_author[cid] = self.resolve_identity(written_by, pipeline_id=pipeline_id)
-                feedback_rows.append(
-                    FeedbackRow(
-                        chunk_id=cid,
-                        base_trust=bt,
-                        retrieval_count=rc,
-                        caused_by=r.get("caused_by"),
-                        dissent_count=int(r.get("dissent_count") or 0),
-                    )
-                )
-
-        # CAP-T3: initialize outcome tracking
-        consumed_outcome_ids: list[str] = []
-        applied_now: list[tuple[str, str]] = []
-        if feedback_mode and feedback_rows:
-            # WI-G3: chunks without a caused_by scalar (e.g. edges added via
-            # the MCP edges arg only) still get an ancestor via a caused_by
-            # edge row, so multi-hop propagation can walk them.
-            missing_parent_ids = [row.chunk_id for row in feedback_rows if not row.caused_by]
-            if missing_parent_ids and propagation_factor > 0.0 and propagation_max_hops > 0:
-                fallback_edges = await self.async_get_chunk_edges(
-                    missing_parent_ids, edge_types=["caused_by"], direction="out", limit=None
-                )
-                fallback_parent = resolve_caused_by_fallback(fallback_edges)
-                if fallback_parent:
-                    feedback_rows = [
-                        dataclass_replace(row, caused_by=fallback_parent[row.chunk_id])
-                        if row.chunk_id in fallback_parent
-                        else row
-                        for row in feedback_rows
-                    ]
-
-            outcome_evidence = None
-            async with self._aconnect() as conn:
-                outcomes = await self._aload_unconsumed_outcomes(conn)
-                if outcomes:
-                    from ncp.stores.calibration import (
-                        apply_outcome_aliases,
-                        compute_outcome_evidence,
-                        scope_outcomes_to_rows,
-                        settled_outcome_ids,
-                    )
-                    prior_pairs = await self._aload_outcome_applications(
-                        conn, [o.outcome_id for o in outcomes]
-                    )
-                    outcomes, prior_pairs, alias_audit = apply_outcome_aliases(
-                        outcomes,
-                        await self._aload_chunk_aliases(conn, [cid for o in outcomes for cid in o.chunk_ids]),
-                        prior_pairs,
-                    )
-                    report.change_log.extend(alias_audit)
-                    scoped = scope_outcomes_to_rows(
-                        outcomes, {r.chunk_id for r in feedback_rows}, prior_pairs
-                    )
-                    if scoped:
-                        outcome_evidence = compute_outcome_evidence(
-                            scoped,
-                            self_report_weight=self.config.calibration_self_report_weight if self.config is not None else 1.0,
-                            outcome_step=outcome_step,
+                    written_by = str(r.get("written_by") or "system")
+                    chunk_author[cid] = self.resolve_identity(written_by, pipeline_id=pipeline_id)
+                    feedback_rows.append(
+                        FeedbackRow(
+                            chunk_id=cid,
+                            base_trust=bt,
+                            retrieval_count=rc,
+                            caused_by=r.get("caused_by"),
+                            dissent_count=int(r.get("dissent_count") or 0),
                         )
-                    applied_now = [
-                        (o.outcome_id, cid) for o in scoped for cid in o.chunk_ids
-                    ]
-                    calibratable = await self._acalibratable_chunk_ids(
-                        conn, [cid for o in outcomes for cid in o.chunk_ids]
-                    )
-                    consumed_outcome_ids = settled_outcome_ids(
-                        outcomes, prior_pairs | set(applied_now), calibratable
                     )
 
-            fb = compute_feedback_updates(
-                feedback_rows,
-                feedback_weight=feedback_weight,
-                propagation_factor=propagation_factor,
-                dissent_weight=dissent_weight,
-                usage_prior_weight=self.config.usage_prior_weight if self.config is not None else 1.0,
-                outcome_evidence=outcome_evidence,
-                propagation_max_hops=propagation_max_hops,
-            )
-            updates.extend(fb.updates)
-            report.change_log.extend(fb.change_log)
-            report.feedback_adjusted += fb.adjusted
-            report.outcome_propagated += fb.outcome_propagated
-            report.skipped += fb.skipped
-            consumed_feedback_ids = fb.consumed_chunk_ids
-            async with self._aconnect() as conn:
-                prior = await self._aload_reputation(
-                    conn,
-                    {chunk_author[cid] for cid in chunk_author},
+            # CAP-T3: initialize outcome tracking
+            consumed_outcome_ids: list[str] = []
+            applied_now: list[tuple[str, str]] = []
+            if feedback_mode and feedback_rows:
+                # WI-G3: chunks without a caused_by scalar (e.g. edges added via
+                # the MCP edges arg only) still get an ancestor via a caused_by
+                # edge row, so multi-hop propagation can walk them.
+                missing_parent_ids = [row.chunk_id for row in feedback_rows if not row.caused_by]
+                if missing_parent_ids and propagation_factor > 0.0 and propagation_max_hops > 0:
+                    fallback_edges = await self._aquery_chunk_edges(
+                        pass_conn,
+                        [cid for cid in dict.fromkeys(missing_parent_ids) if cid],
+                        edge_types=["caused_by"],
+                        direction="out",
+                        limit=None,
+                    )
+                    fallback_parent = resolve_caused_by_fallback(fallback_edges)
+                    if fallback_parent:
+                        feedback_rows = [
+                            dataclass_replace(row, caused_by=fallback_parent[row.chunk_id])
+                            if row.chunk_id in fallback_parent
+                            else row
+                            for row in feedback_rows
+                        ]
+
+                outcome_evidence = None
+                async with self._ashared(pass_conn) as conn:
+                    outcomes = await self._aload_unconsumed_outcomes(conn)
+                    if outcomes:
+                        from ncp.stores.calibration import (
+                            apply_outcome_aliases,
+                            compute_outcome_evidence,
+                            scope_outcomes_to_rows,
+                            settled_outcome_ids,
+                        )
+                        prior_pairs = await self._aload_outcome_applications(
+                            conn, [o.outcome_id for o in outcomes]
+                        )
+                        outcomes, prior_pairs, alias_audit = apply_outcome_aliases(
+                            outcomes,
+                            await self._aload_chunk_aliases(conn, [cid for o in outcomes for cid in o.chunk_ids]),
+                            prior_pairs,
+                        )
+                        report.change_log.extend(alias_audit)
+                        scoped = scope_outcomes_to_rows(
+                            outcomes, {r.chunk_id for r in feedback_rows}, prior_pairs
+                        )
+                        if scoped:
+                            outcome_evidence = compute_outcome_evidence(
+                                scoped,
+                                self_report_weight=self.config.calibration_self_report_weight if self.config is not None else 1.0,
+                                outcome_step=outcome_step,
+                            )
+                        applied_now = [
+                            (o.outcome_id, cid) for o in scoped for cid in o.chunk_ids
+                        ]
+                        calibratable = await self._acalibratable_chunk_ids(
+                            conn, [cid for o in outcomes for cid in o.chunk_ids]
+                        )
+                        consumed_outcome_ids = settled_outcome_ids(
+                            outcomes, prior_pairs | set(applied_now), calibratable
+                        )
+
+                fb = compute_feedback_updates(
+                    feedback_rows,
+                    feedback_weight=feedback_weight,
+                    propagation_factor=propagation_factor,
+                    dissent_weight=dissent_weight,
+                    usage_prior_weight=self.config.usage_prior_weight if self.config is not None else 1.0,
+                    outcome_evidence=outcome_evidence,
+                    propagation_max_hops=propagation_max_hops,
                 )
-            rep_updates = rollup_reputation(
-                fb.change_log,
-                chunk_author,
-                prior,
-                gain=self.reputation_gain,
-                forget=self.reputation_forget,
-                K_CONF=self.reputation_confidence_k,
-                outcome_evidence=outcome_evidence,
-            )
-            report.change_log.extend(
-                {
-                    "identity_id": update.identity_id,
-                    "reason": "reputation_rollup",
-                    "alpha": update.new_alpha,
-                    "beta": update.new_beta,
-                    "obs_delta": update.obs_delta,
-                }
-                for update in rep_updates
-            )
-        else:
-            rep_updates = ()
+                updates.extend(fb.updates)
+                report.change_log.extend(fb.change_log)
+                report.feedback_adjusted += fb.adjusted
+                report.outcome_propagated += fb.outcome_propagated
+                report.skipped += fb.skipped
+                consumed_feedback_ids = fb.consumed_chunk_ids
+                async with self._ashared(pass_conn) as conn:
+                    prior = await self._aload_reputation(
+                        conn,
+                        {chunk_author[cid] for cid in chunk_author},
+                    )
+                rep_updates = rollup_reputation(
+                    fb.change_log,
+                    chunk_author,
+                    prior,
+                    gain=self.reputation_gain,
+                    forget=self.reputation_forget,
+                    K_CONF=self.reputation_confidence_k,
+                    outcome_evidence=outcome_evidence,
+                )
+                report.change_log.extend(
+                    {
+                        "identity_id": update.identity_id,
+                        "reason": "reputation_rollup",
+                        "alpha": update.new_alpha,
+                        "beta": update.new_beta,
+                        "obs_delta": update.obs_delta,
+                    }
+                    for update in rep_updates
+                )
+            else:
+                rep_updates = ()
 
-        if not dry_run and (
-            updates or (feedback_mode and (rep_updates or consumed_feedback_ids or consumed_outcome_ids or applied_now))
-        ):
-            async with self._aconnect() as conn:
-                if updates:
-                    async with conn.cursor() as cur:
-                        for new_trust, cid in updates:
-                            await cur.execute(
-                                self._sql(
-                                    "UPDATE {schema}.{prefix}chunks"
-                                    " SET base_trust = %s WHERE chunk_id = %s"
-                                ),
-                                (new_trust, cid),
-                            )
-                if feedback_mode:
-                    await self._aupsert_reputation_updates(conn, rep_updates, now=now)
-                    if consumed_feedback_ids:
+            if not dry_run and (
+                updates or (feedback_mode and (rep_updates or consumed_feedback_ids or consumed_outcome_ids or applied_now))
+            ):
+                async with self._ashared(pass_conn) as conn:
+                    if updates:
                         async with conn.cursor() as cur:
-                            placeholders = ",".join(["%s"] * len(consumed_feedback_ids))
-                            await cur.execute(
-                                self._sql(
-                                    "UPDATE {schema}.{prefix}chunks"
-                                    " SET retrieval_count = 0, dissent_count = 0"
-                                    f" WHERE chunk_id IN ({placeholders})"
-                                ),
-                                tuple(consumed_feedback_ids),
-                            )
-                    await self._arecord_outcome_applications(conn, applied_now, now=now)
-                    if consumed_outcome_ids:
-                        await self._amark_outcomes_consumed(conn, consumed_outcome_ids)
+                            for new_trust, cid in updates:
+                                await cur.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks"
+                                        " SET base_trust = %s WHERE chunk_id = %s"
+                                    ),
+                                    (new_trust, cid),
+                                )
+                    if feedback_mode:
+                        await self._aupsert_reputation_updates(conn, rep_updates, now=now)
+                        if consumed_feedback_ids:
+                            async with conn.cursor() as cur:
+                                placeholders = ",".join(["%s"] * len(consumed_feedback_ids))
+                                await cur.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks"
+                                        " SET retrieval_count = 0, dissent_count = 0"
+                                        f" WHERE chunk_id IN ({placeholders})"
+                                    ),
+                                    tuple(consumed_feedback_ids),
+                                )
+                        await self._arecord_outcome_applications(conn, applied_now, now=now)
+                        if consumed_outcome_ids:
+                            await self._amark_outcomes_consumed(conn, consumed_outcome_ids)
 
         report.duration_seconds = time.monotonic() - started
         return report

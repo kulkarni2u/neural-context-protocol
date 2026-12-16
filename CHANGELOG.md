@@ -4,6 +4,18 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `AsyncPgvectorStore.async_calibrate` now runs a writing pass in one
+  transaction. Its advisory lock is transaction-scoped, and the pass used to
+  read outcomes and reputation and write updates in separate transactions,
+  after the lock was released. So a concurrent sync or async pass could
+  double-count outcomes and retrieval counts into reputation. The
+  `caused_by` edge fallback now uses the pass's connection too.
+- `tests/test_calibration_concurrency.py` opens the async store before the
+  concurrent passes. Lazy schema setup during live updates could make
+  Postgres report a deadlock.
+
 ### Added
 
 - `ncp/task_watch.py`: `watch_tasks(store, notifier, agent_id, pipeline_id,
