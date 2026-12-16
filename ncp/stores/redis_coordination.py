@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import time
 from typing import Any
 
@@ -167,8 +167,14 @@ class RedisCoordination:
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         client = self._client_or_raise()
+        wanted_tasks = None if task_ids is None else set(task_ids)
+        wanted_types = None if whisper_types is None else set(whisper_types)
+        if (wanted_tasks is not None and not wanted_tasks) or (wanted_types is not None and not wanted_types):
+            return []
         loaded: dict[str, Whisper] = {}
         for target in (agent_id, "*"):
             indexed_ids = list(client.zrange(self._target_index_key(target), 0, -1))
@@ -193,6 +199,10 @@ class RedisCoordination:
                 elif whisper.pipeline_id != pipeline_id:
                     continue
                 if whisper.whisper_type not in CONFIDENCE_EXEMPT_WHISPER_TYPES and whisper.confidence < min_confidence:
+                    continue
+                if wanted_tasks is not None and whisper.task_id not in wanted_tasks:
+                    continue
+                if wanted_types is not None and whisper.whisper_type not in wanted_types:
                     continue
                 loaded[whisper_id] = whisper
 

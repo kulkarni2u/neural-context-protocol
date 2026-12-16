@@ -2308,6 +2308,8 @@ class SQLiteStore(BaseStore):
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         """Return eligible whispers without consuming them."""
 
@@ -2320,6 +2322,8 @@ class SQLiteStore(BaseStore):
                 pipeline_id=pipeline_id,
                 max_items=max_items,
                 min_confidence=min_confidence,
+                task_ids=task_ids,
+                whisper_types=whisper_types,
             )
 
     def acknowledge_whispers(self, whisper_ids: Sequence[str], *, agent_id: str | None = None) -> int:
@@ -4818,6 +4822,8 @@ class SQLiteStore(BaseStore):
         pipeline_id: str | None,
         max_items: int,
         min_confidence: float,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         clauses = [
             "expires_at > ?",
@@ -4830,6 +4836,13 @@ class SQLiteStore(BaseStore):
         else:
             clauses.append("pipeline_id = ?")
             params.append(pipeline_id)
+        for column, values in (("task_id", task_ids), ("whisper_type", whisper_types)):
+            if values is not None:
+                if not values:
+                    return []
+                placeholders = ",".join("?" for _ in values)
+                clauses.append(f"{column} IN ({placeholders})")
+                params.extend(values)
         rows = connection.execute(
             f"""
             SELECT * FROM whispers

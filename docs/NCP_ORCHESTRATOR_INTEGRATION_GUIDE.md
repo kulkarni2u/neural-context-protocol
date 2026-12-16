@@ -121,6 +121,10 @@ return the same dicts as `ncp_task`. `ncp.api.emit` enforces the same
 task-owner check as `ncp_emit_whisper`, so a `progress`/`result` whisper
 carrying a `task_id` is rejected unless it comes from the claiming owner.
 These functions need a synchronous store (not `AsyncPgvectorStore`).
+`ncp.api.watch_tasks` waits for progress or an outcome on tasks a router
+created (it also catches lease-expiry and cancel failures, which write no
+whisper), and `ncp.api.async_task_loop` runs ledger tasks as Claude Messages
+API async tool calls: see `docs/NCP_ASYNC_TOOLS.md`.
 
 ---
 

@@ -88,6 +88,12 @@ async def test_concurrent_async_and_sync_calibrations_match_serial() -> None:
     sync_store = _seeded_sync_store()
     async_store = AsyncPgvectorStore(_DSN, schema=sync_store.schema, table_prefix="it_", max_pool_connections=_PASSES)
     try:
+        # Open (and run the idempotent schema DDL) before the passes start. Left
+        # lazy, the first async pass runs that DDL while sync passes are already
+        # updating the same tables, and Postgres can report a deadlock between the
+        # DDL's AccessExclusiveLock and a pass's UPDATE. This test is about
+        # concurrent calibration, not concurrent schema init.
+        await async_store.open()
         async with anyio.create_task_group() as tg:
             for _ in range(_PASSES // 2):
                 tg.start_soon(lambda: async_store.async_calibrate(pipeline_id="P", feedback_mode=True))

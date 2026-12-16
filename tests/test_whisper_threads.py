@@ -456,6 +456,23 @@ class TestRedisThreads:
         assert json.loads(queued[1].payload)["pct"] == 70
 
 
+    def test_peek_task_filters_precede_limit(self) -> None:
+        coordination = self._coordination()
+        older = _result("wsp_old", created_at=time.time() - 1)
+        older = older.model_copy(update={"task_id": "task_other"})
+        chosen = _result("wsp_current").model_copy(update={"task_id": "task_wanted"})
+        coordination.emit_whisper(older)
+        coordination.emit_whisper(chosen)
+        [found] = coordination.peek_whispers(
+            agent_id="router", pipeline_id=PIPE, max_items=1,
+            task_ids=("task_wanted",), whisper_types=("result",),
+        )
+        assert found.whisper_id == chosen.whisper_id
+        assert coordination.peek_whispers(
+            agent_id="router", pipeline_id=PIPE, task_ids=("task_wanted",), whisper_types=("progress",),
+        ) == []
+
+
 @pytest.mark.anyio
 async def test_async_redis_thread_resolution_and_coalescing() -> None:
     client = _AsyncFakeRedis()

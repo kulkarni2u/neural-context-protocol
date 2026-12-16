@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 pytest.importorskip("anthropic", reason="anthropic provider extra not installed")
@@ -462,7 +463,7 @@ class TestErrorSemantics:
         with patch.object(adapter._client.chat.completions, "create") as mock_create:
             import openai
 
-            mock_create.side_effect = openai.APITimeoutError("timed out")
+            mock_create.side_effect = openai.APITimeoutError(request=httpx.Request("POST", "https://example.invalid"))
             with pytest.raises(NCPAdapterTimeoutError, match="OpenAI timed out"):
                 adapter.call(NCP_CTX, USER_TURN)
 
@@ -499,7 +500,7 @@ class TestErrorSemantics:
         with patch.object(adapter._client.chat.completions, "create") as mock_create:
             import openai
 
-            mock_create.side_effect = openai.APITimeoutError("timed out")
+            mock_create.side_effect = openai.APITimeoutError(request=httpx.Request("POST", "https://example.invalid"))
             with pytest.raises(NCPAdapterTimeoutError, match="Ollama timed out"):
                 adapter.call(NCP_CTX, USER_TURN)
 

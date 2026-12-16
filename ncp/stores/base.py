@@ -717,8 +717,10 @@ class BaseStore(ABC):
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
-        """Return eligible whispers without consuming them."""
+        """Return eligible whispers without consuming them; filter before the limit."""
 
     @abstractmethod
     def acknowledge_whispers(self, whisper_ids: Sequence[str], *, agent_id: str | None = None) -> int:

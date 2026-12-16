@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import time
 from collections.abc import Sequence
-from typing import ContextManager
+from typing import Any, ContextManager
 from uuid import uuid4
 
 from ncp.adapters.base import BaseAdapter
@@ -18,6 +18,7 @@ from ncp.costs import calculate_cost
 from ncp.overview import DEFAULT_MAX_PIPELINES, DEFAULT_MAX_TOKENS, DEFAULT_SINCE_SECONDS
 from ncp.overview import overview as _build_overview
 from ncp.notify import (
+    DEFAULT_POLL_INTERVAL,
     Subscription,
     effective_poll_interval,
     emit_and_notify,
@@ -28,6 +29,9 @@ from ncp.notify import (
 )
 from ncp.stores.base import BaseStore
 from ncp.stores.factory import create_store
+from ncp.async_tools import AsyncTaskLoop
+from ncp.task_watch import TaskUpdate
+from ncp.task_watch import watch_tasks as _watch_tasks
 from ncp.tasks import TaskService, TaskSettings, check_task_owner
 from ncp.stores.memo import compute_dependency_fingerprint, compute_turn_memo_signature, memo_ineligibility
 from ncp.tokens import estimate_tokens
@@ -490,6 +494,78 @@ def list_tasks(
 
     return _task_service(store, config).list(
         pipeline_id=pipeline_id, status=status, slot=slot, owner=owner, limit=limit
+    )
+
+
+def watch_tasks(
+    *,
+    agent_id: str,
+    pipeline_id: str,
+    task_ids: Sequence[str],
+    timeout: float = 30.0,
+    poll_interval: float | None = None,
+    store: BaseStore | None = None,
+    config: NCPConfig | None = None,
+) -> list[TaskUpdate]:
+    """Wait until a task ``agent_id`` created has progress or has ended.
+
+    Returns one :class:`~ncp.task_watch.TaskUpdate` per changed task and
+    acknowledges the whispers it read, so ``get_context`` will not deliver them
+    again. Checks the ledger as well as whispers: a lease expiry, an exhausted
+    release or a cancel ends a task without writing a whisper. ``timeout`` is
+    not clamped (this runs in the caller's process); ``poll_interval``
+    defaults to ``[notify].poll_interval_seconds`` and is never 0, since ledger
+    changes from other processes never ring this process's doorbell. Empty
+    list on timeout. Raises ``ValueError`` when ``[tasks].enabled`` is false.
+    """
+
+    service = _task_service(store, config)
+    resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
+    interval = poll_interval if poll_interval is not None else resolved_config.notify_poll_interval_seconds
+    return _watch_tasks(
+        service.store,
+        service.notifier,
+        agent_id,
+        pipeline_id,
+        list(task_ids),
+        timeout,
+        interval if interval > 0 else DEFAULT_POLL_INTERVAL,
+    )
+
+
+def async_task_loop(
+    client: object,
+    *,
+    agent_id: str,
+    pipeline_id: str,
+    default_worker: str,
+    model: str,
+    store: BaseStore | None = None,
+    config: NCPConfig | None = None,
+    **options: Any,
+) -> AsyncTaskLoop:
+    """Build an :class:`~ncp.async_tools.AsyncTaskLoop` on the configured store.
+
+    ``client`` is anything with ``client.messages.create(**kwargs)``, normally
+    ``anthropic.Anthropic()`` (``anthropic>=2.19.0``, the
+    ``[async-tools]`` extra). ``model`` is required (no default) and must
+    support async tools. ``options`` go to ``AsyncTaskLoop`` (``system``, ``max_wait_seconds``, ``create_kwargs`` ...). Raises
+    ``ValueError`` when ``[tasks].enabled`` is false.
+    """
+
+    service = _task_service(store, config)
+    resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
+    options.setdefault("poll_interval", resolved_config.notify_poll_interval_seconds or DEFAULT_POLL_INTERVAL)
+    return AsyncTaskLoop(
+        client,
+        store=service.store,
+        notifier=service.notifier,
+        agent_id=agent_id,
+        pipeline_id=pipeline_id,
+        default_worker=default_worker,
+        settings=service.settings,
+        model=model,
+        **options,
     )
 
 
