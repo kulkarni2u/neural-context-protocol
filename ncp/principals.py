@@ -409,6 +409,15 @@ class ToolAuthorizer:
             self._check_dissent_ref(principal, args)
         elif tool == "ncp_write_memory":
             self._require_verify_for_src(principal, args.get("src"), where=tool)
+            if (
+                not principal.is_admin
+                and principal.pipelines is not None
+                and _str_or_none(args.get("scope")) == "global"
+            ):
+                raise AuthorizationError(
+                    f"{tool}: scope='global' requires the 'admin' capability "
+                    f"(principal {principal.name!r} is pipeline-limited)"
+                )
             self._check_chunk_id_not_foreign(principal, args.get("chunk_id"), where=tool)
             self._check_supersedes(principal, args.get("supersedes"))
         elif tool == "ncp_post_turn":
@@ -607,8 +616,6 @@ class ToolAuthorizer:
                 return
             try:
                 problem = self.store.get_improvement_problem(pid)
-            except NotImplementedError:
-                return
             except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
                 raise AuthorizationError(f"{where}: cannot verify the pipeline of problem {pid!r}: {exc}") from exc
             if problem is None:
@@ -626,6 +633,22 @@ class ToolAuthorizer:
 
         if action == "record_attempt":
             _check_problem(args.get("problem_id"))
+            candidate_id = _str_or_none(args.get("candidate_chunk_id"))
+            if candidate_id is not None:
+                try:
+                    chunks = self.store.get_chunks_by_ids([candidate_id])
+                except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
+                    raise AuthorizationError(
+                        f"{where}: cannot verify candidate_chunk_id {candidate_id!r}: {exc}"
+                    ) from exc
+                for chunk in chunks:
+                    if getattr(chunk, "scope", "pipeline") == "global":
+                        continue
+                    if not principal.pipeline_allowed(chunk.pipeline_id):
+                        raise AuthorizationError(
+                            f"{where}: candidate_chunk_id {candidate_id!r} is in pipeline {chunk.pipeline_id!r}, "
+                            f"outside principal {principal.name!r}'s pipelines"
+                        )
         elif action == "merge":
             _check_problem(args.get("src_problem_id"))
             _check_problem(args.get("dst_problem_id"))
@@ -635,9 +658,7 @@ class ToolAuthorizer:
                 return
             try:
                 attempt = self.store.get_improvement_attempt(attempt_id)
-            except NotImplementedError:
-                return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
                 raise AuthorizationError(f"{where}: cannot verify attempt {attempt_id!r}: {exc}") from exc
             if attempt is not None:
                 _check_problem(attempt.problem_id)
@@ -661,6 +682,20 @@ class ToolAuthorizer:
                 "ncp_record_outcome: this principal must pass explicit chunk_ids "
                 "(turn_id-only outcomes cannot be checked for self-crediting or pipeline scope)"
             )
+        turn_id = _str_or_none(args.get("turn_id"))
+        if turn_id is not None:
+            record = self._lookup_turn(turn_id)
+            if record is not None:
+                if not principal.is_admin and record.agent_id != principal.agent_id:
+                    raise AuthorizationError(
+                        f"ncp_record_outcome: turn_id {turn_id!r} belongs to "
+                        f"{record.agent_id!r}; a principal may not record outcomes for another agent's turn"
+                    )
+                if not principal.pipeline_allowed(record.pipeline_id):
+                    raise AuthorizationError(
+                        f"ncp_record_outcome: turn_id {turn_id!r} belongs to a pipeline principal "
+                        f"{principal.name!r} may not access"
+                    )
         if chunk_ids:
             found = {chunk.chunk_id: chunk for chunk in self.store.get_chunks_by_ids(chunk_ids)}
             for chunk_id in chunk_ids:

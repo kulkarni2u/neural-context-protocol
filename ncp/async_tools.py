@@ -239,6 +239,15 @@ class AsyncTaskLoop:
             )
             if updates:
                 return update_block(tool_use_id, updates[0])
+            status_value = task.get("status")
+            return update_block(
+                tool_use_id,
+                TaskUpdate(
+                    task_id=task_id,
+                    status="completed" if status_value == "done" else "failed",
+                    task=task,
+                ),
+            )
         self.running[task_id] = RunningCall(tool_use_id=tool_use_id, task_id=task_id)
         worker = args.get("assign_to") or self.default_worker
         return {
@@ -356,6 +365,9 @@ class AsyncTaskLoop:
             content = list(_get(response, "content", []) or [])
             if stop_reason in ("refusal", "max_tokens", "model_context_window_exceeded"):
                 # Leave the response out; a caller can inspect stop_reason and retry.
+                if self.running:
+                    abandoned.extend(self.running)
+                    self._abandon(f"Messages API stopped with {stop_reason}")
                 break
             # An empty end_turn response is kept: the API accepts it, and dropping it
             # would merge the next late result into the message with the first result.

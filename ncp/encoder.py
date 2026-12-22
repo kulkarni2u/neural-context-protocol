@@ -11,7 +11,9 @@ from .types import BudgetContext, ConsciousBlock, SubconsciousChunk, Whisper
 
 
 _WIRE_LINE_RE = re.compile(
-    r"^(?:\[NCP:|chunk:|wsp(?:\s|$)|src:|trust:|from:|to:|t:|c:|age:)"
+    r"^(?:\[NCP:|chunk:|wsp(?:\s|$)|src:|trust:|from:|to:|t:|c:|age:"
+    r"|note:|verified:|distilled:|raw_ref:|owns:|must-not:|skills:"
+    r"|id:|re:|th:|task:|drift_score:|score:|layer:)"
 )
 
 
@@ -296,8 +298,12 @@ class PidginEncoder:
             return [_indent_block(payload)]
         if not isinstance(parsed, dict):
             return [_indent_block(str(parsed))]
-        return [
-            f"  {_escape_wire_line(f'{_escape_payload_value(str(key))}:{_fmt_payload_value(value)}')}"
-            for key, value in parsed.items()
-            if value not in (None, "", [])
-        ]
+        lines: list[str] = []
+        for key, value in parsed.items():
+            if value in (None, "", []):
+                continue
+            rendered = f"{_escape_payload_value(str(key))}:{_fmt_payload_value(value)}"
+            if not (str(key) == "note" and not rendered.startswith("note:contradicts")):
+                rendered = _escape_wire_line(rendered)
+            lines.append(f"  {rendered}")
+        return lines

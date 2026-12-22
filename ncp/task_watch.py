@@ -227,8 +227,12 @@ def collect_task_updates(
             if not whispers:
                 continue
         if status != "running":
-            # The call is ending: older progress is noise next to the outcome.
-            progress = [] if result is not None else progress[-1:]
+            # When a result whisper arrived it supersedes earlier progress (all
+            # queued whispers are still acked so they do not replay in
+            # ncp_get_context). When no result whisper arrived (e.g. lease
+            # expiry or cancel), preserve all queued progress updates so none
+            # are silently acked away unread.
+            progress = [] if result is not None else progress
         updates.append(
             TaskUpdate(
                 task_id=task_id,

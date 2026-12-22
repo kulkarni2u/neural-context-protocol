@@ -79,8 +79,9 @@ class TestNarrowTools:
         assert narrow_tools(core, profile="full") == core
         assert narrow_tools(core, profile="standard") == core
 
-    def test_unknown_or_empty_profile_falls_back_to_server_set(self) -> None:
-        assert narrow_tools(MCP_TOOLS, profile="bogus") == list(MCP_TOOLS)
+    def test_unknown_profile_raises_and_empty_keeps_server_set(self) -> None:
+        with pytest.raises(ValueError, match="unknown tool profile"):
+            narrow_tools(MCP_TOOLS, profile="bogus")
         assert narrow_tools(MCP_TOOLS, profile="") == list(MCP_TOOLS)
         assert narrow_tools(MCP_TOOLS, profile=None) == list(MCP_TOOLS)
 
@@ -147,11 +148,18 @@ class TestHttpProfiles:
         assert sorted(minimal_q) == sorted(minimal_h) == ["ncp_get_context", "ncp_write_memory"]
         assert len(core) == 5
 
-    def test_cannot_widen_and_unknown_falls_back(self, tmp_path: Path) -> None:
+    def test_cannot_widen_and_unknown_rejected(self, tmp_path: Path) -> None:
         with _serve(tmp_path, '[tools]\nprofile = "core"\n') as srv:
             assert len(srv.names(path="/mcp?profile=full")) == 5
-            assert len(srv.names(path="/mcp?profile=nonsense")) == 5
             assert len(srv.names(headers={"X-NCP-Tool-Profile": "full"})) == 5
+            bad = httpx.post(
+                f"http://127.0.0.1:{srv.port}/mcp?profile=nonsense",
+                content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+                headers={"Content-Type": "application/json"},
+                timeout=10,
+            )
+            assert bad.status_code == 400
+            assert bad.json()["error"] == "invalid_profile"
 
     def test_call_outside_connection_set_rejected(self, tmp_path: Path) -> None:
         with _serve(tmp_path, '[tools]\nprofile = "standard"\n') as srv:

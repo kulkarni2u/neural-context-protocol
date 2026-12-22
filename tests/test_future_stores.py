@@ -1041,7 +1041,7 @@ def test_pgvector_store_rejects_invalid_identifiers() -> None:
 
 
 def test_redis_store_placeholder_is_explicit() -> None:
-    with pytest.raises(NotImplementedError, match="planned for NCP 0.2.0"):
+    with pytest.raises(NotImplementedError, match="placeholder for a future Redis-backed"):
         RedisStore("redis://127.0.0.1:6379/0")
 
 

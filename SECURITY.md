@@ -13,7 +13,7 @@ Include the affected version, the configuration (store backend, whether
 
 ## Supported versions
 
-The current release line is 1.8.x. This repository does not define a support
+The current release line is 1.9.x. This repository does not define a support
 policy for older releases, so please reproduce an issue on the latest release
 before reporting it.
 

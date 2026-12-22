@@ -16,9 +16,9 @@ class RedisStore:
         self.url = url
         self.stream = stream
         raise NotImplementedError(
-            "RedisStore is planned for NCP 0.2.0. Use compose.yaml plus scripts/infra_up.sh "
-            "to start the local Redis dependency, but keep store.type=sqlite until the R2 "
-            "backend implementation lands."
+            "RedisStore is a placeholder for a future Redis-backed fast-path store. "
+            "Use RedisCoordination / AsyncRedisCoordination with PgvectorStore or "
+            "AsyncPgvectorStore for Redis whisper coordination, or keep store.type=sqlite."
         )
 
 

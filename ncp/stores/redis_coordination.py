@@ -592,17 +592,22 @@ class AsyncRedisCoordination:
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         """Return deliverable whispers for ``agent_id`` without acknowledging them.
 
         Async mirror of ``RedisCoordination.peek_whispers``: same target,
-        delivery, pipeline and confidence filtering and the same ordering.
+        delivery, pipeline, confidence, task_ids and whisper_types filtering
+        and the same ordering.
         """
         return await self._async_peek_whispers(
             agent_id=agent_id,
             pipeline_id=pipeline_id,
             max_items=max_items,
             min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
         )
 
     async def scan_whispers(self, *, whisper_type: str | None = None) -> list[Whisper]:
@@ -623,7 +628,13 @@ class AsyncRedisCoordination:
         pipeline_id: str | None,
         max_items: int,
         min_confidence: float,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
+        wanted_tasks = None if task_ids is None else set(task_ids)
+        wanted_types = None if whisper_types is None else set(whisper_types)
+        if (wanted_tasks is not None and not wanted_tasks) or (wanted_types is not None and not wanted_types):
+            return []
         client = await self._aclient_or_raise()
         loaded: dict[str, Whisper] = {}
         for target in (agent_id, "*"):
@@ -643,6 +654,10 @@ class AsyncRedisCoordination:
                     continue
                 if whisper.whisper_type not in CONFIDENCE_EXEMPT_WHISPER_TYPES and whisper.confidence < min_confidence:
                     continue
+                if wanted_tasks is not None and whisper.task_id not in wanted_tasks:
+                    continue
+                if wanted_types is not None and whisper.whisper_type not in wanted_types:
+                    continue
                 loaded[whisper_id] = whisper
         ordered = sorted(
             loaded.values(),
@@ -650,7 +665,7 @@ class AsyncRedisCoordination:
         )
         return ordered[:max_items]
 
-    async def _async_acknowledge_whispers(self, whisper_ids: list[str], *, agent_id: str | None = None) -> int:
+    async def acknowledge_whispers(self, whisper_ids: Sequence[str], *, agent_id: str | None = None) -> int:
         if not whisper_ids:
             return 0
         client = await self._aclient_or_raise()
@@ -676,6 +691,9 @@ class AsyncRedisCoordination:
                     await client.zrem(self._target_index_key(target), whisper_id)
             deleted += int(bool(await client.delete(self._payload_key(whisper_id))))
         return deleted
+
+    async def _async_acknowledge_whispers(self, whisper_ids: Sequence[str], *, agent_id: str | None = None) -> int:
+        return await self.acknowledge_whispers(whisper_ids, agent_id=agent_id)
 
     async def _async_coalesce_progress(self, client: Any, whisper: Whisper) -> None:
         """Async counterpart of ``RedisCoordination._coalesce_progress``."""

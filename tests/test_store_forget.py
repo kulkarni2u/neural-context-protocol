@@ -97,7 +97,9 @@ def test_forget_deletes_raw_ref_backup_edges_and_links(store: SQLiteStore) -> No
             [("e1", "atom", "backup", 1.0), ("e2", "keep", "atom", 1.0), ("e3", "keep", "keep", 1.0)],
         )
         conn.execute("INSERT INTO chunk_aliases VALUES ('old_atom', 'atom', 'equivalent_consolidation', 'pipe', 1.0)")
-        conn.execute("INSERT INTO outcome_applications VALUES ('o1', 'atom', 1.0)")
+        conn.execute(
+            "INSERT INTO outcome_applications (outcome_id, chunk_id, applied_at) VALUES ('o1', 'atom', 1.0)"
+        )
         conn.execute("INSERT INTO dissent_log VALUES ('atom', 'x', 1.0)")
         conn.execute(
             "INSERT INTO memo_entries (signature, task, chunk_ids, created_at) VALUES"

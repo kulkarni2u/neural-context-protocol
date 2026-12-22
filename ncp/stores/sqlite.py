@@ -317,6 +317,7 @@ CREATE TABLE IF NOT EXISTS outcome_applications (
     outcome_id TEXT NOT NULL,
     chunk_id TEXT NOT NULL,
     applied_at REAL NOT NULL,
+    applied_step REAL NOT NULL DEFAULT 1.0,
     PRIMARY KEY (outcome_id, chunk_id)
 );
 
@@ -613,8 +614,44 @@ class SQLiteStore(BaseStore):
         finally:
             connection.close()
 
+    _SQLITE_SCHEMA_VERSION = 2
+    _REQUIRED_SCHEMA_OBJECTS = frozenset({
+        "decisions",
+        "turn_chunks",
+        "outcome_applications",
+        "chunk_aliases",
+        "improvement_problems",
+        "improvement_attempts",
+        "idx_chunks_expiry",
+        "idx_turns_expires",
+        "idx_tombstones_expires",
+        "idx_whispers_expires",
+        "idx_outcomes_consumed",
+        "idx_chunks_superseded_by",
+    })
+
     def _init_db(self) -> None:
         with self._connect() as connection:
+            version_row = connection.execute("PRAGMA user_version").fetchone()
+            current_version = int(version_row[0]) if version_row is not None else 0
+            if current_version >= self._SQLITE_SCHEMA_VERSION:
+                existing = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+                    ).fetchall()
+                }
+                if self._REQUIRED_SCHEMA_OBJECTS <= existing:
+                    return
+                connection.executescript(SCHEMA)
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_chunks_superseded_by"
+                    " ON chunks(superseded_by) WHERE superseded_by IS NOT NULL"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_outcomes_consumed ON outcomes(consumed)"
+                )
+                return
             connection.executescript(SCHEMA)
             # Upgrade existing databases that predate retrieval tracking columns.
             for ddl in (
@@ -636,6 +673,7 @@ class SQLiteStore(BaseStore):
                 "ALTER TABLE chunks ADD COLUMN valid_from REAL",  # CAP-C5
                 "ALTER TABLE chunks ADD COLUMN valid_to REAL",  # CAP-C5
                 "ALTER TABLE chunks ADD COLUMN superseded_by TEXT",  # CAP-C5
+                "CREATE INDEX IF NOT EXISTS idx_chunks_superseded_by ON chunks(superseded_by) WHERE superseded_by IS NOT NULL",
                 "CREATE TABLE IF NOT EXISTS drift_history (session_id TEXT NOT NULL, turn INTEGER NOT NULL, drift_score REAL NOT NULL, ts REAL NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS idx_drift_session ON drift_history(session_id, turn)",
                 "CREATE TABLE IF NOT EXISTS identities (identity_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, alg TEXT NOT NULL DEFAULT 'ed25519', label TEXT, created_at REAL NOT NULL, revoked_at REAL)",
@@ -649,7 +687,8 @@ class SQLiteStore(BaseStore):
                 "CREATE INDEX IF NOT EXISTS idx_decisions_state_hash ON decisions(state_hash)",
                 "CREATE INDEX IF NOT EXISTS idx_decisions_pipeline ON decisions(pipeline_id, created_at)",
                 "CREATE TABLE IF NOT EXISTS turn_chunks (turn_id TEXT NOT NULL, chunk_id TEXT NOT NULL, relation TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (turn_id, chunk_id, relation))",
-                "CREATE TABLE IF NOT EXISTS outcome_applications (outcome_id TEXT NOT NULL, chunk_id TEXT NOT NULL, applied_at REAL NOT NULL, PRIMARY KEY (outcome_id, chunk_id))",
+                "CREATE TABLE IF NOT EXISTS outcome_applications (outcome_id TEXT NOT NULL, chunk_id TEXT NOT NULL, applied_at REAL NOT NULL, applied_step REAL NOT NULL DEFAULT 1.0, PRIMARY KEY (outcome_id, chunk_id))",
+                "ALTER TABLE outcome_applications ADD COLUMN applied_step REAL NOT NULL DEFAULT 1.0",
                 "CREATE TABLE IF NOT EXISTS chunk_aliases (alias_id TEXT PRIMARY KEY, target_id TEXT NOT NULL, reason TEXT NOT NULL, pipeline_id TEXT, created_at REAL NOT NULL)",
                 "ALTER TABLE outcomes ADD COLUMN pipeline_id TEXT",  # v1.9.7 outcome context
                 "ALTER TABLE outcomes ADD COLUMN task TEXT",
@@ -662,12 +701,18 @@ class SQLiteStore(BaseStore):
                 "ALTER TABLE outcomes ADD COLUMN input_tokens INTEGER",
                 "ALTER TABLE outcomes ADD COLUMN turns INTEGER",
                 "CREATE INDEX IF NOT EXISTS idx_outcomes_task_slot ON outcomes(task, slot)",
+                "CREATE INDEX IF NOT EXISTS idx_outcomes_consumed ON outcomes(consumed)",
                 "INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')",
             ):
-                try:
+                if ddl.startswith("ALTER TABLE "):
+                    try:
+                        connection.execute(ddl)
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+                else:
                     connection.execute(ddl)
-                except Exception:
-                    pass  # column already exists
+            connection.execute(f"PRAGMA user_version = {self._SQLITE_SCHEMA_VERSION}")
 
     def embedding_tokens_estimate(self) -> int:
         """Running estimate of tokens passed to `embedding_adapter.embed()`
@@ -1845,10 +1890,23 @@ class SQLiteStore(BaseStore):
             )
             return cursor.rowcount > 0
 
-    def _load_unconsumed_outcomes(self, connection: sqlite3.Connection) -> list[OutcomeRecord]:
-        rows = connection.execute(
-            "SELECT * FROM outcomes WHERE consumed = 0 ORDER BY created_at ASC"
-        ).fetchall()
+    def _load_unconsumed_outcomes(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        pipeline_id: str | None = None,
+    ) -> list[OutcomeRecord]:
+        if pipeline_id is not None:
+            rows = connection.execute(
+                "SELECT * FROM outcomes WHERE consumed = 0"
+                " AND (pipeline_id = ? OR pipeline_id IS NULL)"
+                " ORDER BY created_at ASC",
+                (pipeline_id,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM outcomes WHERE consumed = 0 ORDER BY created_at ASC"
+            ).fetchall()
         results: list[OutcomeRecord] = []
         for row in rows:
             results.append(self._outcome_from_row(row, json.loads(str(row["chunk_ids"]))))
@@ -1857,18 +1915,26 @@ class SQLiteStore(BaseStore):
     def _load_outcome_applications(
         self, connection: sqlite3.Connection, outcome_ids: Sequence[str]
     ) -> set[tuple[str, str]]:
-        pairs: set[tuple[str, str]] = set()
+        return set(self._load_outcome_application_steps(connection, outcome_ids).keys())
+
+    def _load_outcome_application_steps(
+        self, connection: sqlite3.Connection, outcome_ids: Sequence[str]
+    ) -> dict[tuple[str, str], float]:
+        steps: dict[tuple[str, str], float] = {}
         ids = list(dict.fromkeys(outcome_ids))
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
             placeholders = ",".join("?" * len(batch))
             for row in connection.execute(
-                "SELECT outcome_id, chunk_id FROM outcome_applications"
+                "SELECT outcome_id, chunk_id, applied_step FROM outcome_applications"
                 f" WHERE outcome_id IN ({placeholders})",
                 batch,
             ).fetchall():
-                pairs.add((str(row["outcome_id"]), str(row["chunk_id"])))
-        return pairs
+                key = (str(row["outcome_id"]), str(row["chunk_id"]))
+                raw_step = row["applied_step"]
+                step = 1.0 if raw_step is None else float(raw_step)
+                steps[key] = max(steps.get(key, 0.0), step)
+        return steps
 
     def _load_chunk_aliases(
         self, connection: sqlite3.Connection, chunk_ids: Sequence[str]
@@ -1896,7 +1962,11 @@ class SQLiteStore(BaseStore):
         return aliases
 
     def _calibratable_chunk_ids(
-        self, connection: sqlite3.Connection, chunk_ids: Sequence[str]
+        self,
+        connection: sqlite3.Connection,
+        chunk_ids: Sequence[str],
+        *,
+        pipeline_id: str | None = None,
     ) -> set[str]:
         """Chunk ids that still exist, are not tombstoned and are not user_verified."""
         found: set[str] = set()
@@ -1904,11 +1974,17 @@ class SQLiteStore(BaseStore):
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
             placeholders = ",".join("?" * len(batch))
+            params: list[object] = list(batch)
+            pipeline_clause = ""
+            if pipeline_id is not None:
+                pipeline_clause = " AND pipeline_id = ?"
+                params.append(pipeline_id)
             for row in connection.execute(
                 f"SELECT chunk_id FROM chunks WHERE chunk_id IN ({placeholders})"
                 " AND src != 'user_verified'"
+                f"{pipeline_clause}"
                 " AND chunk_id NOT IN (SELECT chunk_id FROM tombstones)",
-                batch,
+                params,
             ).fetchall():
                 found.add(str(row["chunk_id"]))
         return found
@@ -1916,16 +1992,23 @@ class SQLiteStore(BaseStore):
     def _record_outcome_applications(
         self,
         connection: sqlite3.Connection,
-        pairs: Sequence[tuple[str, str]],
+        pairs: Sequence[tuple[str, str]] | Sequence[tuple[str, str, float]],
         *,
         now: float,
     ) -> None:
         if not pairs:
             return
+        rows = [
+            (entry[0], entry[1], now, float(entry[2]) if len(entry) == 3 else 1.0)
+            for entry in pairs
+        ]
         connection.executemany(
-            "INSERT OR IGNORE INTO outcome_applications (outcome_id, chunk_id, applied_at)"
-            " VALUES (?, ?, ?)",
-            [(oid, cid, now) for oid, cid in pairs],
+            "INSERT INTO outcome_applications (outcome_id, chunk_id, applied_at, applied_step)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(outcome_id, chunk_id) DO UPDATE SET"
+            " applied_at = excluded.applied_at,"
+            " applied_step = MAX(outcome_applications.applied_step, excluded.applied_step)",
+            rows,
         )
 
     def _mark_outcomes_consumed(
@@ -2792,11 +2875,16 @@ class SQLiteStore(BaseStore):
                     "reason": "manual_override",
                 })
                 if not dry_run:
-                    connection.execute(
+                    cursor = connection.execute(
                         "UPDATE chunks SET base_trust = ? WHERE chunk_id = ?",
                         (trust, chunk_id),
                     )
-                report.adjusted += 1
+                    if cursor.rowcount > 0:
+                        report.adjusted += 1
+                    else:
+                        report.skipped += 1
+                else:
+                    report.adjusted += 1
         else:
             # --- Batch decay mode ---
             now = time.time()
@@ -2870,7 +2958,7 @@ class SQLiteStore(BaseStore):
 
                 # CAP-T3: initialize outcome tracking
                 consumed_outcome_ids: list[str] = []
-                applied_now: list[tuple[str, str]] = []
+                applied_now: list[tuple[str, str, float]] = []
                 if feedback_mode and feedback_rows:
                     # WI-G3: chunks without a caused_by scalar (e.g. edges added
                     # via the MCP edges arg only) still get an ancestor via a
@@ -2889,42 +2977,49 @@ class SQLiteStore(BaseStore):
                                 for row in feedback_rows
                             ]
 
-                    outcomes = self._load_unconsumed_outcomes(connection)
+                    outcomes = self._load_unconsumed_outcomes(connection, pipeline_id=pipeline_id)
                     outcome_evidence = None
                     if outcomes:
                         from ncp.stores.calibration import (
-                            apply_outcome_aliases,
+                            apply_outcome_step_aliases,
                             compute_outcome_evidence,
-                            scope_outcomes_to_rows,
+                            scope_outcome_steps,
                             settled_outcome_ids,
                         )
-                        prior_pairs = self._load_outcome_applications(
+                        prior_steps = self._load_outcome_application_steps(
                             connection, [o.outcome_id for o in outcomes]
                         )
-                        outcomes, prior_pairs, alias_audit = apply_outcome_aliases(
+                        outcomes, prior_steps, alias_audit = apply_outcome_step_aliases(
                             outcomes,
                             self._load_chunk_aliases(connection, [cid for o in outcomes for cid in o.chunk_ids]),
-                            prior_pairs,
+                            prior_steps,
                         )
                         report.change_log.extend(alias_audit)
-                        scoped = scope_outcomes_to_rows(
-                            outcomes, {r.chunk_id for r in feedback_rows}, prior_pairs
+                        scoped, pair_deltas, applied_now = scope_outcome_steps(
+                            outcomes,
+                            {r.chunk_id for r in feedback_rows},
+                            prior_steps,
+                            outcome_step=outcome_step,
                         )
                         if scoped:
                             outcome_evidence = compute_outcome_evidence(
                                 scoped,
                                 self_report_weight=self.config.calibration_self_report_weight if self.config is not None else 1.0,
                                 outcome_step=outcome_step,
+                                pair_steps=pair_deltas,
                             )
-                        applied_now = [
-                            (o.outcome_id, cid) for o in scoped for cid in o.chunk_ids
-                        ]
                         calibratable = self._calibratable_chunk_ids(
                             connection,
                             [cid for o in outcomes for cid in o.chunk_ids],
                         )
+                        cumulative_steps = dict(prior_steps)
+                        for oid, cid, new_step in applied_now:
+                            cumulative_steps[(oid, cid)] = max(cumulative_steps.get((oid, cid), 0.0), new_step)
+                        settled_pairs = {
+                            pair for pair, step in cumulative_steps.items() if step >= 1.0 - 1e-12
+                        }
                         consumed_outcome_ids = settled_outcome_ids(
-                            outcomes, prior_pairs | set(applied_now), calibratable
+                            outcomes, settled_pairs, calibratable
                         )
 
                     fb = compute_feedback_updates(
