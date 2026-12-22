@@ -198,10 +198,10 @@ class MigrationRunner:
 
     def apply_all(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
         """Apply all pending migrations in version order."""
-        pending = self.pending()
-        if not pending:
-            return []
         if dry_run:
+            pending = self.pending()
+            if not pending:
+                return []
             return [
                 {
                     "version": mf.version,
@@ -220,6 +220,9 @@ class MigrationRunner:
                 )
             applied: list[dict[str, Any]] = []
             try:
+                pending = self.pending()
+                if not pending:
+                    return []
                 for mf in pending:
                     up_sql, _ = self.parse_sections(mf.path.read_text())
                     if not up_sql:
@@ -255,24 +258,23 @@ class MigrationRunner:
 
     def rollback(self, version: int, *, dry_run: bool = False) -> dict[str, Any]:
         """Roll back the specified version. Must be the highest applied version."""
-        applied = self.applied_versions()
-        if version not in applied:
-            raise MigrationError(f"Version {version} is not applied")
-        max_applied = max(applied.keys())
-        if version != max_applied:
-            raise MigrationError(
-                f"Can only roll back the highest applied version ({max_applied}), not {version}"
-            )
-        all_files = {f.version: f for f in self._discover()}
-        if version not in all_files:
-            raise MigrationError(f"Migration file for version {version} not found on disk")
-        mf = all_files[version]
-        _, down_sql = self.parse_sections(mf.path.read_text())
-        if not down_sql:
-            raise MigrationError(f"Migration {version} ({mf.name}) has no DOWN section")
-        substituted = self._sub(down_sql)
         if dry_run:
-            return {"version": version, "name": mf.name, "sql": substituted}
+            applied = self.applied_versions()
+            if version not in applied:
+                raise MigrationError(f"Version {version} is not applied")
+            max_applied = max(applied.keys())
+            if version != max_applied:
+                raise MigrationError(
+                    f"Can only roll back the highest applied version ({max_applied}), not {version}"
+                )
+            all_files = {f.version: f for f in self._discover()}
+            if version not in all_files:
+                raise MigrationError(f"Migration file for version {version} not found on disk")
+            mf = all_files[version]
+            _, down_sql = self.parse_sections(mf.path.read_text())
+            if not down_sql:
+                raise MigrationError(f"Migration {version} ({mf.name}) has no DOWN section")
+            return {"version": version, "name": mf.name, "sql": self._sub(down_sql)}
         lock_key = self._lock_key()
         cur = self._conn.cursor()
         try:
@@ -282,6 +284,22 @@ class MigrationRunner:
                     "Could not acquire advisory lock — another migration may be running"
                 )
             try:
+                applied = self.applied_versions()
+                if version not in applied:
+                    raise MigrationError(f"Version {version} is not applied")
+                max_applied = max(applied.keys())
+                if version != max_applied:
+                    raise MigrationError(
+                        f"Can only roll back the highest applied version ({max_applied}), not {version}"
+                    )
+                all_files = {f.version: f for f in self._discover()}
+                if version not in all_files:
+                    raise MigrationError(f"Migration file for version {version} not found on disk")
+                mf = all_files[version]
+                _, down_sql = self.parse_sections(mf.path.read_text())
+                if not down_sql:
+                    raise MigrationError(f"Migration {version} ({mf.name}) has no DOWN section")
+                substituted = self._sub(down_sql)
                 # Delete the version row BEFORE running the DOWN SQL: a DOWN
                 # section may legitimately drop its own schema/version table
                 # (e.g. DROP SCHEMA ... CASCADE), which would make the version
@@ -291,6 +309,10 @@ class MigrationRunner:
                 cur.execute(f"DELETE FROM {self._vtable()} WHERE version = %s", (version,))
                 cur.execute(substituted)
                 self._conn.commit()
+                return {"version": version, "name": mf.name, "rolled_back": True}
+            except MigrationError:
+                self._conn.rollback()
+                raise
             except Exception as exc:
                 self._conn.rollback()
                 raise MigrationError(f"Rollback of v{version} failed: {exc}") from exc
@@ -300,6 +322,5 @@ class MigrationRunner:
                     self._conn.commit()
                 except Exception:
                     pass  # lock released automatically when connection closes
-            return {"version": version, "name": mf.name, "rolled_back": True}
         finally:
             cur.close()

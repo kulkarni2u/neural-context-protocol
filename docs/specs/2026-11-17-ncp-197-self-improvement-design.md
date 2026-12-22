@@ -156,7 +156,8 @@ Schema:
   `store.calibrate(feedback_mode=True, pipeline_id=...)`.
   - It must not run the batch gen-0 decay. If `feedback_mode=True` currently
     also decays, add a keyword (e.g. `apply_decay: bool = True`) and pass
-    `False`.
+    `False`. *(As implemented: `feedback_mode=True` already skips batch gen-0
+    decay, so no `apply_decay` parameter was added to `calibrate()`.)*
   - Failures are logged, never raised to the client.
   - The response gains `"calibrated": bool`.
   - Stores without calibrate (or with an async `NotImplementedError`) are
@@ -257,7 +258,10 @@ Actions:
 Wiring:
 - Add the tool to the standard and full tool profiles, following how other
   tools are wired (verify profile wiring; the research noted `ncp_skill` may
-  be missing from STANDARD).
+  be missing from STANDARD). *(As implemented: `ncp_improvement_log` is
+  enabled in the `full` tool profile only — it is not in
+  `STANDARD_TOOL_NAMES` in `ncp/mcp/server.py`, matching
+  `docs/NCP_SELF_IMPROVEMENT.md`.)*
 - Add it to the `docs/NCP_HTTP_API.md` catalog (test_docs_tool_catalog
   enforces this).
 

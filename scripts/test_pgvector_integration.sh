@@ -47,7 +47,13 @@ cleanup() {
 
 trap cleanup EXIT
 
-python3 - <<'PY'
+if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  PYTHON="$ROOT_DIR/.venv/bin/python"
+else
+  PYTHON="python3"
+fi
+
+"$PYTHON" - <<'PY'
 import importlib.util
 import sys
 
@@ -61,7 +67,13 @@ $COMPOSE_CMD -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
 $COMPOSE_CMD -f "$COMPOSE_FILE" up -d postgres redis
 STARTED_POSTGRES=1
 
-python3 - <<'PY'
+export NCP_RUN_PGVECTOR_INTEGRATION=1
+export NCP_PGVECTOR_DSN="$DSN"
+export NCP_REDIS_URL="${NCP_REDIS_URL:-redis://127.0.0.1:6379/0}"
+export NCP_TASKS_PG_DSN="${NCP_TASKS_PG_DSN:-$DSN}"
+export NCP_TASKS_REDIS_URL="${NCP_TASKS_REDIS_URL:-$NCP_REDIS_URL}"
+
+"$PYTHON" - <<'PY'
 import os
 import sys
 import time
@@ -75,8 +87,8 @@ deadline = time.time() + 45
 last_errors: list[str] = []
 while time.time() < deadline:
     try:
-        conn = psycopg.connect(dsn)
-        conn.close()
+        with psycopg.connect(dsn):
+            pass
         redis.from_url(redis_url, decode_responses=True).ping()
         print("pgvector + redis integration targets are ready.")
         raise SystemExit(0)
@@ -87,7 +99,44 @@ print(f"Timed out waiting for Postgres/pgvector + Redis: {last_errors[-1] if las
 raise SystemExit(1)
 PY
 
-export NCP_RUN_PGVECTOR_INTEGRATION=1
-export NCP_PGVECTOR_DSN="$DSN"
-export NCP_REDIS_URL="${NCP_REDIS_URL:-redis://127.0.0.1:6379/0}"
-python3 -m pytest tests/test_pgvector_integration.py "$@"
+if [[ "$#" -gt 0 ]]; then
+  "$PYTHON" -m pytest -p no:cacheprovider "$@"
+else
+  "$PYTHON" -m pytest -p no:cacheprovider \
+    tests/test_async_auto_embed_retrieval.py \
+    tests/test_async_calibrate.py \
+    tests/test_async_consolidate.py \
+    tests/test_async_memoization.py \
+    tests/test_async_pgvector_dedup_gc.py \
+    tests/test_async_pgvector_store.py \
+    tests/test_async_redis_coordination.py \
+    tests/test_async_reputation_weighted_retrieval.py \
+    tests/test_async_retrieval_mode_validation.py \
+    tests/test_async_vector_mode.py \
+    tests/test_calibration_concurrency.py \
+    tests/test_claim_conflict_dedup.py \
+    tests/test_consolidation_versions.py \
+    tests/test_decision_pgvector_regressions.py \
+    tests/test_dissent_feedback.py \
+    tests/test_diversity_limit.py \
+    tests/test_improvement_pgvector.py \
+    tests/test_is_duplicate_fix.py \
+    tests/test_memo_correctness.py \
+    tests/test_migrations.py \
+    tests/test_ontology_parity.py \
+    tests/test_outcome_consolidation_alias.py \
+    tests/test_outcome_turn_resolution.py \
+    tests/test_overview_postgres.py \
+    tests/test_pgvector_bitemporal.py \
+    tests/test_pgvector_integration.py \
+    tests/test_pgvector_pool.py \
+    tests/test_pgvector_recent_turns.py \
+    tests/test_psycopg3_upgrade.py \
+    tests/test_query_k_semantics.py \
+    tests/test_retrieval_feedback.py \
+    tests/test_review_stores_and_parity.py \
+    tests/test_store_forget_postgres.py \
+    tests/test_store_lifecycle_postgres.py \
+    tests/test_task_ledger.py \
+    tests/test_value_correction_dedup.py
+fi

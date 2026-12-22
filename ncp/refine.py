@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 from pathlib import Path
 import time
 from typing import Any, Sequence
@@ -221,8 +222,18 @@ def ingest_procedure(
     return chunk
 
 
+_PROCEDURE_PAGE_SIZE = 200
+_PROCEDURE_MAX_PAGES = 50
+_logger = logging.getLogger(__name__)
+
+
 def _procedure_rows(
-    store: BaseStore, *, key: str, pipeline_id: str | None, limit: int = 200
+    store: BaseStore,
+    *,
+    key: str,
+    pipeline_id: str | None,
+    limit: int = _PROCEDURE_PAGE_SIZE,
+    max_pages: int = _PROCEDURE_MAX_PAGES,
 ) -> list[dict]:
     """All non-tombstoned rows for this procedure's key, oldest generation first.
 
@@ -233,21 +244,41 @@ def _procedure_rows(
     exactly the versions a chain walk needs to see. ``list_chunks`` applies
     no such filtering.
 
-    Bounded by ``list_chunks``'s own page size (SQLite clamps ``limit`` to
-    200 server-side): a single pipeline with more than 200 live procedural
-    chunks across *all* keys could push an old version out of view. Fine for
-    the current deliberately-narrow scope (a handful of named procedures per
-    pipeline); a dedicated indexed lookup would be the fix if that stops
-    holding.
+    Paginates across ``limit``-sized pages up to ``max_pages`` (default
+    50 x 200 = 10,000 rows), logging a warning if the cap is hit.
     """
-    page = store.list_chunks(layer=PROCEDURE_LAYER, pipeline_id=pipeline_id, limit=limit)
-    rows = [
-        row
-        for row in page.get("chunks", [])
-        if not row.get("tombstoned")
-        and row.get("pipeline_id") == pipeline_id
-        and key in (row.get("source_refs") or [])
-    ]
+    rows: list[dict] = []
+    offset = 0
+    for page_idx in range(max_pages):
+        page = store.list_chunks(
+            layer=PROCEDURE_LAYER, pipeline_id=pipeline_id, limit=limit, offset=offset
+        )
+        raw_batch = page.get("chunks")
+        batch = raw_batch if isinstance(raw_batch, list) else []
+        for row in batch:
+            if (
+                not row.get("tombstoned")
+                and row.get("pipeline_id") == pipeline_id
+                and key in (row.get("source_refs") or [])
+            ):
+                rows.append(row)
+        total = page.get("total")
+        offset += len(batch)
+        if not batch or len(batch) < limit:
+            break
+        if isinstance(total, int) and offset >= total:
+            break
+        if page_idx == max_pages - 1:
+            _logger.warning(
+                "procedure_rows hit page cap (%d pages x %d = %d rows) for key=%r pipeline_id=%r; "
+                "older versions beyond offset %d were not scanned",
+                max_pages,
+                limit,
+                max_pages * limit,
+                key,
+                pipeline_id,
+                offset,
+            )
     rows.sort(key=lambda r: int(r["generation"]))
     return rows
 
@@ -563,9 +594,11 @@ def propose_prune(
     predicted: Sequence[str] | None = None,
     model: str | None = None,
     min_anchor_outcomes: int = 5,
+    gate_split: str = "auto",
     dry_run: bool = False,
 ) -> RefinementResult:
     """Propose a shorter version of the head, only once the head has a working anchor."""
+    _check_gate_split(gate_split)
     head = find_procedure_head(store, key=key, pipeline_id=pipeline_id)
     if head is None:
         raise ValueError(f"no procedure ingested for key '{key}'; run `ncp refine ingest` first")
@@ -575,12 +608,27 @@ def propose_prune(
     if len(content) > MAX_CONTENT_CHARS:
         raise RefineError(f"prune content is {len(content)} chars; max {MAX_CONTENT_CHARS}")
     try:
-        anchor = store.outcome_stats(chunk_ids=[head.chunk_id], model=model)
+        if gate_split == "all":
+            anchor = store.outcome_stats(chunk_ids=[head.chunk_id], model=model)
+        elif gate_split == HOLDOUT_SPLIT:
+            anchor = store.outcome_stats(chunk_ids=[head.chunk_id], model=model, split=HOLDOUT_SPLIT)
+        else:
+            anchor_holdout = store.outcome_stats(
+                chunk_ids=[head.chunk_id], model=model, split=HOLDOUT_SPLIT
+            )
+            if anchor_holdout.total_weight >= min_anchor_outcomes:
+                anchor = anchor_holdout
+            else:
+                anchor = store.outcome_stats(chunk_ids=[head.chunk_id], model=model)
     except NotImplementedError as exc:
         raise RefineError(f"cannot prune: {exc}") from exc
     if anchor.total_weight < min_anchor_outcomes:
         raise RefineError(
             f"no anchor: head has {anchor.n} outcomes; collect outcomes or run a repair first"
+        )
+    if anchor.success_rate is None or anchor.success_rate <= 0.0:
+        raise RefineError(
+            f"no working anchor: head success rate is {anchor.success_rate}; run a repair first"
         )
     if len(content) >= len(head.content):
         raise RefineError(
@@ -672,15 +720,16 @@ def _prune_gate_details(
             reasons.append(
                 f"candidate rate {cand_rate} < {gate_ratio} x anchor rate {attempt.anchor_rate}"
             )
-        if (
-            attempt.anchor_output_tokens is not None
-            and stats.mean_output_tokens is not None
-            and stats.mean_output_tokens >= attempt.anchor_output_tokens
-        ):
-            reasons.append(
-                f"candidate mean output tokens {stats.mean_output_tokens} >= anchor "
-                f"{attempt.anchor_output_tokens}"
-            )
+        if attempt.anchor_output_tokens is not None:
+            if stats.mean_output_tokens is None:
+                reasons.append(
+                    "candidate mean output tokens missing; record ctx.output_tokens"
+                )
+            elif stats.mean_output_tokens >= attempt.anchor_output_tokens:
+                reasons.append(
+                    f"candidate mean output tokens {stats.mean_output_tokens} >= anchor "
+                    f"{attempt.anchor_output_tokens}"
+                )
     if reasons:
         details["reasons"] = reasons
     return details
@@ -750,7 +799,11 @@ def apply_refinement(
     if key is None:
         raise RefineError(f"cannot verify head for candidate '{chunk_id}': it has no source_refs key")
     head = find_procedure_head(store, key=key, pipeline_id=candidate.pipeline_id)
-    if head is not None and head.chunk_id != candidate.supersedes:
+    if head is None:
+        raise RefineError(
+            f"cannot verify head for candidate '{chunk_id}': procedure '{key}' has no live head"
+        )
+    if head.chunk_id != candidate.supersedes:
         raise RefineError(
             f"stale candidate '{chunk_id}': it supersedes '{candidate.supersedes}' but the "
             f"current head of '{key}' is '{head.chunk_id}'; propose again"
@@ -1020,19 +1073,62 @@ def compare_candidates(
 
 
 def reject_refinement(
-    store: BaseStore, *, chunk_id: str, reason: str | None = None
+    store: BaseStore,
+    *,
+    chunk_id: str,
+    reason: str | None = None,
+    gate_split: str = "auto",
+    min_trial_outcomes: int = 5,
+    min_anchor_outcomes: int = 5,
 ) -> ImprovementAttempt:
     """Mark a candidate's attempt rejected (the candidate chunk stays in place)."""
+    _check_gate_split(gate_split)
     try:
         attempt = _find_attempt(store, chunk_id)
         if attempt is None:
             raise RefineError(f"no improvement attempt found for candidate '{chunk_id}'")
         if attempt.status != "proposed":
             raise RefineError(f"attempt '{attempt.attempt_id}' is already {attempt.status}")
-        stats = _safe_stats(store, chunk_id, attempt.model)
+        found = store.get_chunks_by_ids([chunk_id])
+        candidate = found[0] if found else None
+        split_used = "all"
+        if candidate is not None and candidate.supersedes:
+            exclude = [candidate.supersedes]
+            if gate_split == "all":
+                stats = _safe_stats(store, chunk_id, attempt.model, exclude_chunk_ids=exclude)
+            else:
+                trial_hold = _safe_stats(
+                    store, chunk_id, attempt.model, exclude_chunk_ids=exclude, split=HOLDOUT_SPLIT
+                )
+                anchor_hold = _safe_stats(
+                    store,
+                    candidate.supersedes,
+                    attempt.model,
+                    exclude_chunk_ids=[chunk_id],
+                    split=HOLDOUT_SPLIT,
+                )
+                choice = _choose_split(
+                    gate_split,
+                    trial_holdout=trial_hold,
+                    anchor_holdout=anchor_hold,
+                    trial_all=_safe_stats(
+                        store, chunk_id, attempt.model, exclude_chunk_ids=exclude
+                    ),
+                    anchor_all=_safe_stats(
+                        store, candidate.supersedes, attempt.model, exclude_chunk_ids=[chunk_id]
+                    ),
+                    min_trial_outcomes=min_trial_outcomes,
+                    min_anchor_outcomes=min_anchor_outcomes,
+                )
+                split_used = choice.split_used
+                stats = choice.stats
+        else:
+            stats = _safe_stats(store, chunk_id, attempt.model)
         fields = _observed_fields(attempt, stats)
         if reason:
             fields["note"] = reason[:500]
+        elif candidate is not None and candidate.supersedes:
+            fields["note"] = _with_split_note(attempt.note, split_used)
         return store.update_improvement_attempt(
             attempt.attempt_id, status="rejected", resolved_at=time.time(), **fields
         )

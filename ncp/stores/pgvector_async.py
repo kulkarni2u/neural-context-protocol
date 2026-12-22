@@ -13,9 +13,11 @@ Use PgvectorStore for synchronous callers.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
+import sys
 import time
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -45,12 +47,14 @@ from ncp.stores.graph import (
     parse_supersedes_ids,
     resolve_caused_by_fallback,
 )
+from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
 from ncp.stores.pgvector import (
     DEFAULT_RETRIEVAL_POLICY,
     PGVECTOR_SCHEMA_TEMPLATE,
     PgvectorStore,
     _validate_identifier,
     calibration_lock_key,
+    consolidation_lock_key,
 )
 from ncp.stores.redis_coordination import AsyncRedisCoordination
 from ncp.stores.retrieval import (
@@ -202,14 +206,37 @@ class AsyncPgvectorStore(BaseStore):
     async def open(self) -> None:
         """Open the async connection pool and create schema if needed."""
         if self._apool is None:
-            self._apool = self._pool_cls(
-                conninfo=self.dsn,
-                min_size=self._min_pool,
-                max_size=self._max_pool,
-                open=False,
-            )
-            await self._apool.open()
+            async with self._init_lock:
+                await self._open_unlocked()
+
+    async def _open_unlocked(self) -> None:
+        """Open pool and initialize schema; caller must hold ``self._init_lock``."""
+        if self._apool is not None:
+            return
+        pool = self._pool_cls(
+            conninfo=self.dsn,
+            min_size=self._min_pool,
+            max_size=self._max_pool,
+            open=False,
+        )
+        self._opening_pool = pool
+        try:
+            self._init_task = asyncio.current_task()
+        except RuntimeError:
+            self._init_task = None
+        try:
+            await pool.open()
             await self._ainit_db()
+        except Exception:
+            try:
+                await pool.close()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._opening_pool = None
+            self._init_task = None
+        self._apool = pool
 
     async def close(self) -> None:  # type: ignore[override]
         """Close and drain the async pool."""
@@ -224,11 +251,21 @@ class AsyncPgvectorStore(BaseStore):
     @asynccontextmanager
     async def _aconnect(self) -> AsyncIterator[Any]:
         """Async context manager: borrow a connection, commit on success, rollback on error."""
-        if self._apool is None:
-            async with self._init_lock:
-                if self._apool is None:  # double-checked: only one coroutine opens the pool
-                    await self.open()
-        async with self._apool.connection() as conn:
+        pool = self._apool
+        if pool is None:
+            opening_pool = getattr(self, "_opening_pool", None)
+            init_task = getattr(self, "_init_task", None)
+            try:
+                cur_task = asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            if opening_pool is not None and cur_task is init_task:
+                pool = opening_pool
+            else:
+                async with self._init_lock:
+                    await self._open_unlocked()
+                pool = self._apool
+        async with pool.connection() as conn:
             try:
                 yield conn
                 await conn.commit()
@@ -251,6 +288,17 @@ class AsyncPgvectorStore(BaseStore):
             schema=self.schema,
             prefix=self.table_prefix,
         )
+        target_pool = getattr(self, "_opening_pool", None) or self._apool
+        if target_pool is not None:
+            async with target_pool.connection() as conn:
+                try:
+                    async with conn.cursor() as cur:
+                        await cur.execute(schema_sql)
+                    await conn.commit()
+                except Exception:
+                    await conn.rollback()
+                    raise
+            return
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(schema_sql)
@@ -389,7 +437,7 @@ class AsyncPgvectorStore(BaseStore):
         await self.async_log_embedding_cost(pipeline_id=pipeline_id, op=op, text=text)
         return vector
 
-    async def async_write(self, chunk: SubconsciousChunk) -> bool:
+    async def async_write(self, chunk: SubconsciousChunk, *, allow_duplicate: bool = False) -> bool:
         """Persist a chunk using native async DB I/O (no thread pool).
 
         Matches sync write() behavior: soft_gc → src_immutability → dedup →
@@ -415,7 +463,7 @@ class AsyncPgvectorStore(BaseStore):
             if await self._async_is_forgotten(conn, chunk.chunk_id):
                 return False
             await self._async_assert_src_immutable(conn, chunk)
-            if await self._async_is_duplicate(conn, chunk):
+            if not allow_duplicate and await self._async_is_duplicate(conn, chunk):
                 return False
             backfilled_edges = backfill_edges_for_chunk(chunk)
             await self._async_assert_edge_targets_owned(conn, chunk, backfilled_edges)
@@ -812,6 +860,32 @@ class AsyncPgvectorStore(BaseStore):
                 succ_rows = await self._afetchall(cur)
             successor_created_at = {str(r["chunk_id"]): float(r["created_at"]) for r in succ_rows}
         return filter_bitemporal(rows, as_of=as_of, now=now, successor_created_at=successor_created_at)
+
+    async def async_get_chunks_by_ids(
+        self, ids: Sequence[str], *, as_of: float | None = None
+    ) -> list[SubconsciousChunk]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return []
+        now = time.time()
+        rows: list[dict[str, Any]] = []
+        async with self._aconnect() as conn:
+            for start in range(0, len(unique_ids), _IN_BATCH):
+                batch = unique_ids[start:start + _IN_BATCH]
+                placeholders = ",".join(["%s"] * len(batch))
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        self._sql(
+                            "SELECT * FROM {schema}.{prefix}chunks"
+                            f" WHERE chunk_id IN ({placeholders})"
+                            " AND chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
+                            " AND (expiry IS NULL OR expiry > %s)"
+                        ),
+                        (*batch, now),
+                    )
+                    rows.extend(await self._afetchall(cur))
+            rows = await self._async_apply_bitemporal_filter(conn, rows, as_of=as_of)
+        return [self._row_to_chunk(row) for row in rows]
 
     async def _async_query_vector(
         self,
@@ -2022,37 +2096,169 @@ class AsyncPgvectorStore(BaseStore):
         return PgvectorStore._row_to_outcome(rows[0]) if rows else None
 
     # ── improvement records (v1.9.7) ──────────────────────────────────────
-    # outcome_stats and has_success_outcome are native async. The problem /
-    # attempt tables are sync-store only for now (see NotImplementedError).
 
-    _IMPROVEMENT_UNSUPPORTED = (
-        "improvement records are not implemented for the async pgvector store; "
-        "use the sqlite or sync pgvector store"
-    )
+    async def _aresolve_problem_row(self, cur: Any, problem_id: str) -> dict[str, Any] | None:
+        """Follow ``alias_of`` (cycle-guarded) to the surviving problem row."""
+        seen: set[str] = set()
+        current = problem_id
+        row: dict[str, Any] | None = None
+        while current not in seen:
+            seen.add(current)
+            await cur.execute(
+                self._sql("SELECT * FROM {schema}.{prefix}improvement_problems WHERE problem_id = %s"),
+                (current,),
+            )
+            rows = await self._afetchall(cur)
+            row = rows[0] if rows else None
+            if row is None or not row["alias_of"]:
+                return row
+            current = str(row["alias_of"])
+        return row
 
     async def async_upsert_improvement_problem(self, problem: ImprovementProblem) -> ImprovementProblem:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "INSERT INTO {schema}.{prefix}improvement_problems"
+                        " (problem_id, pipeline_id, scope, name, opened_at, alias_of)"
+                        " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (problem_id) DO NOTHING"
+                    ),
+                    (problem.problem_id, problem.pipeline_id, problem.scope, problem.name,
+                     problem.opened_at, problem.alias_of),
+                )
+                row = await self._aresolve_problem_row(cur, problem.problem_id)
+        assert row is not None
+        return PgvectorStore._row_to_problem(row)
 
     async def async_get_improvement_problem(self, problem_id: str) -> ImprovementProblem | None:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                row = await self._aresolve_problem_row(cur, problem_id)
+        return PgvectorStore._row_to_problem(row) if row is not None else None
 
     async def async_list_improvement_problems(
         self, *, pipeline_id: str | None = None, scope: str | None = None, limit: int = 100
     ) -> list[ImprovementProblem]:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        clauses = ["alias_of IS NULL"]
+        params: list[Any] = []
+        if pipeline_id is not None:
+            clauses.append("pipeline_id = %s")
+            params.append(pipeline_id)
+        if scope is not None:
+            clauses.append("scope = %s")
+            params.append(scope)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}improvement_problems"
+                        f" WHERE {' AND '.join(clauses)} ORDER BY opened_at, problem_id LIMIT %s"
+                    ),
+                    (*params, max(1, int(limit))),
+                )
+                rows = await self._afetchall(cur)
+        return [PgvectorStore._row_to_problem(r) for r in rows]
 
     async def async_merge_improvement_problems(
         self, *, src_problem_id: str, dst_problem_id: str
     ) -> None:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                src = await self._aresolve_problem_row(cur, src_problem_id)
+                dst = await self._aresolve_problem_row(cur, dst_problem_id)
+                if src is None:
+                    raise ValueError(f"unknown improvement problem {src_problem_id!r}")
+                if dst is None:
+                    raise ValueError(f"unknown improvement problem {dst_problem_id!r}")
+                src_id, dst_id = str(src["problem_id"]), str(dst["problem_id"])
+                if src_id != dst_id:
+                    if src["pipeline_id"] != dst["pipeline_id"]:
+                        raise ValueError("cannot merge improvement problems across pipelines")
+                    await cur.execute(
+                        self._sql(
+                            "UPDATE {schema}.{prefix}improvement_problems SET alias_of = %s WHERE problem_id = %s"
+                        ),
+                        (dst_id, src_id),
+                    )
+                    await cur.execute(
+                        self._sql(
+                            "UPDATE {schema}.{prefix}improvement_attempts SET problem_id = %s WHERE problem_id = %s"
+                        ),
+                        (dst_id, src_id),
+                    )
 
     async def async_record_improvement_attempt(self, attempt: ImprovementAttempt) -> ImprovementAttempt:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                row = await self._aresolve_problem_row(cur, attempt.problem_id)
+                if row is None:
+                    raise ValueError(f"unknown improvement problem {attempt.problem_id!r}")
+                stored = attempt.model_copy(update={"problem_id": str(row["problem_id"])})
+                await cur.execute(
+                    self._sql(
+                        "INSERT INTO {schema}.{prefix}improvement_attempts (attempt_id, problem_id, kind,"
+                        " status, accepted, what, rationale, files, candidate_chunk_id, predicted, fixed,"
+                        " missed, passed, total, mean_output_tokens, anchor_rate, anchor_output_tokens,"
+                        " model, benchmark, note, created_at, resolved_at) VALUES (%s, %s, %s, %s, %s, %s,"
+                        " %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s,"
+                        " %s, %s, %s)"
+                    ),
+                    (
+                        stored.attempt_id, stored.problem_id, stored.kind, stored.status,
+                        1 if stored.accepted else 0, stored.what, stored.rationale,
+                        json.dumps(stored.files), stored.candidate_chunk_id,
+                        json.dumps(stored.predicted), json.dumps(stored.fixed), json.dumps(stored.missed),
+                        stored.passed, stored.total, stored.mean_output_tokens, stored.anchor_rate,
+                        stored.anchor_output_tokens, stored.model, stored.benchmark, stored.note,
+                        stored.created_at, stored.resolved_at,
+                    ),
+                )
+        return stored
 
     async def async_update_improvement_attempt(
         self, attempt_id: str, **fields: Any
     ) -> ImprovementAttempt:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        validate_attempt_fields(fields)
+        sets: list[str] = []
+        params: list[Any] = []
+        for name, value in fields.items():
+            if name in ATTEMPT_LIST_FIELDS:
+                sets.append(f"{name} = %s::jsonb")
+                params.append(json.dumps(list(value or [])))
+                continue
+            sets.append(f"{name} = %s")
+            params.append((1 if value else 0) if name == "accepted" else value)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                if sets:
+                    await cur.execute(
+                        self._sql(
+                            "UPDATE {schema}.{prefix}improvement_attempts"
+                            f" SET {', '.join(sets)} WHERE attempt_id = %s"
+                        ),
+                        (*params, attempt_id),
+                    )
+                await cur.execute(
+                    self._sql("SELECT * FROM {schema}.{prefix}improvement_attempts WHERE attempt_id = %s"),
+                    (attempt_id,),
+                )
+                rows = await self._afetchall(cur)
+                row = rows[0] if rows else None
+        if row is None:
+            raise ValueError(f"unknown improvement attempt {attempt_id!r}")
+        return PgvectorStore._row_to_attempt(row)
+
+    async def async_get_improvement_attempt(self, attempt_id: str) -> ImprovementAttempt | None:
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql("SELECT * FROM {schema}.{prefix}improvement_attempts WHERE attempt_id = %s"),
+                    (attempt_id,),
+                )
+                rows = await self._afetchall(cur)
+                row = rows[0] if rows else None
+        return PgvectorStore._row_to_attempt(row) if row is not None else None
 
     async def async_list_improvement_attempts(
         self,
@@ -2061,7 +2267,27 @@ class AsyncPgvectorStore(BaseStore):
         candidate_chunk_id: str | None = None,
         limit: int = 200,
     ) -> list[ImprovementAttempt]:
-        raise NotImplementedError(self._IMPROVEMENT_UNSUPPORTED)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                clauses: list[str] = []
+                params: list[Any] = []
+                if problem_id is not None:
+                    resolved = await self._aresolve_problem_row(cur, problem_id)
+                    clauses.append("problem_id = %s")
+                    params.append(str(resolved["problem_id"]) if resolved is not None else problem_id)
+                if candidate_chunk_id is not None:
+                    clauses.append("candidate_chunk_id = %s")
+                    params.append(candidate_chunk_id)
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                await cur.execute(
+                    self._sql(
+                        f"SELECT * FROM {{schema}}.{{prefix}}improvement_attempts {where}"
+                        " ORDER BY created_at, attempt_id LIMIT %s"
+                    ),
+                    (*params, max(1, int(limit))),
+                )
+                rows = await self._afetchall(cur)
+        return [PgvectorStore._row_to_attempt(r) for r in rows]
 
     async def async_outcome_stats(
         self,
@@ -2600,13 +2826,28 @@ class AsyncPgvectorStore(BaseStore):
                 )
                 return cur.rowcount > 0
 
-    async def _aload_unconsumed_outcomes(self, conn: Any) -> list[OutcomeRecord]:
+    async def _aload_unconsumed_outcomes(
+        self,
+        conn: Any,
+        *,
+        pipeline_id: str | None = None,
+    ) -> list[OutcomeRecord]:
         async with conn.cursor() as cursor:
-            await cursor.execute(
-                self._sql(
-                    "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0 ORDER BY created_at ASC"
+            if pipeline_id is not None:
+                await cursor.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0"
+                        " AND (pipeline_id = %s OR pipeline_id IS NULL)"
+                        " ORDER BY created_at ASC"
+                    ),
+                    (pipeline_id,),
                 )
-            )
+            else:
+                await cursor.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0 ORDER BY created_at ASC"
+                    )
+                )
             rows = await self._afetchall(cursor)
         results: list[OutcomeRecord] = []
         for row in rows:
@@ -2616,7 +2857,12 @@ class AsyncPgvectorStore(BaseStore):
     async def _aload_outcome_applications(
         self, conn: Any, outcome_ids: Sequence[str]
     ) -> set[tuple[str, str]]:
-        pairs: set[tuple[str, str]] = set()
+        return set((await self._aload_outcome_application_steps(conn, outcome_ids)).keys())
+
+    async def _aload_outcome_application_steps(
+        self, conn: Any, outcome_ids: Sequence[str]
+    ) -> dict[tuple[str, str], float]:
+        steps: dict[tuple[str, str], float] = {}
         ids = list(dict.fromkeys(outcome_ids))
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
@@ -2624,15 +2870,19 @@ class AsyncPgvectorStore(BaseStore):
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     self._sql(
-                        "SELECT outcome_id, chunk_id FROM {schema}.{prefix}outcome_applications"
+                        "SELECT outcome_id, chunk_id, applied_step"
+                        " FROM {schema}.{prefix}outcome_applications"
                         f" WHERE outcome_id IN ({placeholders})"
                     ),
                     tuple(batch),
                 )
                 rows = await self._afetchall(cursor)
             for row in rows:
-                pairs.add((str(row["outcome_id"]), str(row["chunk_id"])))
-        return pairs
+                key = (str(row["outcome_id"]), str(row["chunk_id"]))
+                raw_step = row.get("applied_step")
+                step = 1.0 if raw_step is None else float(raw_step)
+                steps[key] = max(steps.get(key, 0.0), step)
+        return steps
 
     async def _aload_chunk_aliases(self, conn: Any, chunk_ids: Sequence[str]) -> dict[str, str]:
         """Equivalent-consolidation aliases reachable from ``chunk_ids`` (loser -> keeper)."""
@@ -2663,7 +2913,11 @@ class AsyncPgvectorStore(BaseStore):
         return aliases
 
     async def _acalibratable_chunk_ids(
-        self, conn: Any, chunk_ids: Sequence[str]
+        self,
+        conn: Any,
+        chunk_ids: Sequence[str],
+        *,
+        pipeline_id: str | None = None,
     ) -> set[str]:
         """Chunk ids that still exist, are not tombstoned and are not user_verified."""
         found: set[str] = set()
@@ -2671,15 +2925,21 @@ class AsyncPgvectorStore(BaseStore):
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
             placeholders = ",".join(["%s"] * len(batch))
+            params: list[Any] = list(batch)
+            pipeline_clause = ""
+            if pipeline_id is not None:
+                pipeline_clause = " AND pipeline_id = %s"
+                params.append(pipeline_id)
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     self._sql(
                         "SELECT chunk_id FROM {schema}.{prefix}chunks"
                         f" WHERE chunk_id IN ({placeholders})"
                         " AND src != 'user_verified'"
+                        f"{pipeline_clause}"
                         " AND chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
                     ),
-                    tuple(batch),
+                    tuple(params),
                 )
                 rows = await self._afetchall(cursor)
             found.update(str(row["chunk_id"]) for row in rows)
@@ -2688,21 +2948,25 @@ class AsyncPgvectorStore(BaseStore):
     async def _arecord_outcome_applications(
         self,
         conn: Any,
-        pairs: Sequence[tuple[str, str]],
+        pairs: Sequence[tuple[str, str]] | Sequence[tuple[str, str, float]],
         *,
         now: float,
     ) -> None:
         if not pairs:
             return
         async with conn.cursor() as cursor:
-            for oid, cid in pairs:
+            for entry in pairs:
+                oid, cid = entry[0], entry[1]
+                step = float(entry[2]) if len(entry) == 3 else 1.0
                 await cursor.execute(
                     self._sql(
                         "INSERT INTO {schema}.{prefix}outcome_applications"
-                        " (outcome_id, chunk_id, applied_at) VALUES (%s, %s, %s)"
-                        " ON CONFLICT (outcome_id, chunk_id) DO NOTHING"
+                        " (outcome_id, chunk_id, applied_at, applied_step) VALUES (%s, %s, %s, %s)"
+                        " ON CONFLICT (outcome_id, chunk_id) DO UPDATE SET"
+                        " applied_at = EXCLUDED.applied_at,"
+                        " applied_step = GREATEST({schema}.{prefix}outcome_applications.applied_step, EXCLUDED.applied_step)"
                     ),
-                    (oid, cid, now),
+                    (oid, cid, now, step),
                 )
 
     async def _amark_outcomes_consumed(
@@ -2734,34 +2998,46 @@ class AsyncPgvectorStore(BaseStore):
                 "AsyncPgvectorStore whisper coordination requires Redis. "
                 "Pass redis_url= or coordination= to enable whispers."
             )
-        drained = await self._acoordination.drain_whispers(
+        threshold = self.config.whisper_min_author_reputation if self.config is not None else 0.0
+        # CAP-T4: when reputation gating is enabled, peek first and acknowledge
+        # only accepted whispers so low-reputation whispers are not dropped.
+        if threshold > 0.0:
+            peeked = await self._acoordination.peek_whispers(
+                agent_id=agent_id,
+                pipeline_id=pipeline_id,
+                # The whole queue: rejected whispers stay queued, so any fixed
+                # window could fill up with them and hide accepted ones.
+                max_items=sys.maxsize,
+                min_confidence=min_confidence,
+            )
+            if not peeked:
+                return []
+            authors = {w.from_agent for w in peeked}
+            async with self._aconnect() as conn:
+                rep_data = await self._aload_reputation(conn, authors)
+            accepted: list[Whisper] = []
+            for w in peeked:
+                result = rep_data.get(w.from_agent)
+                score = (result[0] / (result[0] + result[1])) if result is not None else 0.5
+                if score >= threshold:
+                    accepted.append(w)
+                    if len(accepted) >= max_items:
+                        break
+            if accepted:
+                await self._acoordination.acknowledge_whispers(
+                    [w.whisper_id for w in accepted], agent_id=agent_id
+                )
+            return accepted
+        return await self._acoordination.drain_whispers(
             agent_id=agent_id,
             pipeline_id=pipeline_id,
             max_items=max_items,
             min_confidence=min_confidence,
         )
-        # CAP-T4: whisper gating by author reputation
-        if drained and self.config is not None and self.config.whisper_min_author_reputation > 0.0:
-            threshold = self.config.whisper_min_author_reputation
-            authors = {w.from_agent for w in drained}
-            async with self._aconnect() as conn:
-                rep_data = await self._aload_reputation(conn, authors)
-            filtered: list[Whisper] = []
-            for w in drained:
-                result = rep_data.get(w.from_agent)
-                if result is not None:
-                    alpha, beta = result
-                    if alpha / (alpha + beta) >= threshold:
-                        filtered.append(w)
-                else:
-                    if 0.5 >= threshold:
-                        filtered.append(w)
-            drained = filtered
-        return drained
 
     async def async_acknowledge_whispers(
         self,
-        whisper_ids: list[str],
+        whisper_ids: Sequence[str],
         *,
         agent_id: str | None = None,
     ) -> int:
@@ -2771,7 +3047,7 @@ class AsyncPgvectorStore(BaseStore):
                 "AsyncPgvectorStore whisper coordination requires Redis. "
                 "Pass redis_url= or coordination= to enable whispers."
             )
-        return await self._acoordination._async_acknowledge_whispers(list(whisper_ids), agent_id=agent_id)
+        return await self._acoordination.acknowledge_whispers(list(whisper_ids), agent_id=agent_id)
 
     # ------------------------------------------------------------------
     # Chunk validation helper
@@ -3215,6 +3491,11 @@ class AsyncPgvectorStore(BaseStore):
 
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
+                if not dry_run:
+                    await cur.execute(
+                        "SELECT pg_advisory_xact_lock(%s)",
+                        (consolidation_lock_key(self.schema, self.table_prefix),),
+                    )
                 if pipeline_id is not None:
                     await cur.execute(
                         self._sql(
@@ -3236,28 +3517,27 @@ class AsyncPgvectorStore(BaseStore):
                 rows = await cur.fetchall()
                 desc = cur.description
 
-        all_chunks = [self._row_to_chunk(self._normalize_row(r, desc)) for r in rows]
-        # Historical (superseded / expired) versions are never merge candidates.
-        all_chunks, historical = split_current_and_historical(all_chunks)
-        report.skipped += len(historical)
-        eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
-        report.skipped += len(all_chunks) - len(eligible)
-        clusters = cluster_by_tags(eligible)
-        report.clusters_scanned = len(clusters)
+            all_chunks = [self._row_to_chunk(self._normalize_row(r, desc)) for r in rows]
+            # Historical (superseded / expired) versions are never merge candidates.
+            all_chunks, historical = split_current_and_historical(all_chunks)
+            report.skipped += len(historical)
+            eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
+            report.skipped += len(all_chunks) - len(eligible)
+            clusters = cluster_by_tags(eligible)
+            report.clusters_scanned = len(clusters)
 
-        for cluster in clusters:
-            candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
-            for keeper, losers in candidates:
-                loser_ids = [c.chunk_id for c in losers]
-                report.merge_log.append({
-                    "kept": keeper.chunk_id,
-                    "merged": loser_ids,
-                    "layer": keeper.layer,
-                    "zone": keeper.zone,
-                    "pipeline_id": keeper.pipeline_id,
-                })
-                if not dry_run:
-                    async with self._aconnect() as conn:
+            for cluster in clusters:
+                candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
+                for keeper, losers in candidates:
+                    loser_ids = [c.chunk_id for c in losers]
+                    report.merge_log.append({
+                        "kept": keeper.chunk_id,
+                        "merged": loser_ids,
+                        "layer": keeper.layer,
+                        "zone": keeper.zone,
+                        "pipeline_id": keeper.pipeline_id,
+                    })
+                    if not dry_run:
                         async with conn.cursor() as cur:
                             for loser_id in loser_ids:
                                 await cur.execute(
@@ -3307,16 +3587,16 @@ class AsyncPgvectorStore(BaseStore):
                                 ),
                                 (new_gen, supersedes_json, keeper.chunk_id),
                             )
-                report.merged += 1
-                report.tombstoned += len(loser_ids)
+                    report.merged += 1
+                    report.tombstoned += len(loser_ids)
 
-            report.skipped += sum(
-                1 for c in cluster
-                if not any(
-                    c.chunk_id == k.chunk_id or c.chunk_id in [m.chunk_id for m in ls]
-                    for k, ls in candidates
+                report.skipped += sum(
+                    1 for c in cluster
+                    if not any(
+                        c.chunk_id == k.chunk_id or c.chunk_id in [m.chunk_id for m in ls]
+                        for k, ls in candidates
+                    )
                 )
-            )
 
         if not dry_run and report.merged > 0:
             await self._async_emit_consolidation_whisper(pipeline_id=pipeline_id)
@@ -3402,7 +3682,13 @@ class AsyncPgvectorStore(BaseStore):
                             ),
                             (trust, chunk_id),
                         )
-            report.adjusted += 1
+                        updated = int(getattr(cur, "rowcount", 0)) > 0
+                if updated:
+                    report.adjusted += 1
+                else:
+                    report.skipped += 1
+            else:
+                report.adjusted += 1
             report.duration_seconds = time.monotonic() - started
             return report
 
@@ -3505,7 +3791,7 @@ class AsyncPgvectorStore(BaseStore):
 
             # CAP-T3: initialize outcome tracking
             consumed_outcome_ids: list[str] = []
-            applied_now: list[tuple[str, str]] = []
+            applied_now: list[tuple[str, str, float]] = []
             if feedback_mode and feedback_rows:
                 # WI-G3: chunks without a caused_by scalar (e.g. edges added via
                 # the MCP edges arg only) still get an ancestor via a caused_by
@@ -3530,40 +3816,47 @@ class AsyncPgvectorStore(BaseStore):
 
                 outcome_evidence = None
                 async with self._ashared(pass_conn) as conn:
-                    outcomes = await self._aload_unconsumed_outcomes(conn)
+                    outcomes = await self._aload_unconsumed_outcomes(conn, pipeline_id=pipeline_id)
                     if outcomes:
                         from ncp.stores.calibration import (
-                            apply_outcome_aliases,
+                            apply_outcome_step_aliases,
                             compute_outcome_evidence,
-                            scope_outcomes_to_rows,
+                            scope_outcome_steps,
                             settled_outcome_ids,
                         )
-                        prior_pairs = await self._aload_outcome_applications(
+                        prior_steps = await self._aload_outcome_application_steps(
                             conn, [o.outcome_id for o in outcomes]
                         )
-                        outcomes, prior_pairs, alias_audit = apply_outcome_aliases(
+                        outcomes, prior_steps, alias_audit = apply_outcome_step_aliases(
                             outcomes,
                             await self._aload_chunk_aliases(conn, [cid for o in outcomes for cid in o.chunk_ids]),
-                            prior_pairs,
+                            prior_steps,
                         )
                         report.change_log.extend(alias_audit)
-                        scoped = scope_outcomes_to_rows(
-                            outcomes, {r.chunk_id for r in feedback_rows}, prior_pairs
+                        scoped, pair_deltas, applied_now = scope_outcome_steps(
+                            outcomes,
+                            {r.chunk_id for r in feedback_rows},
+                            prior_steps,
+                            outcome_step=outcome_step,
                         )
                         if scoped:
                             outcome_evidence = compute_outcome_evidence(
                                 scoped,
                                 self_report_weight=self.config.calibration_self_report_weight if self.config is not None else 1.0,
                                 outcome_step=outcome_step,
+                                pair_steps=pair_deltas,
                             )
-                        applied_now = [
-                            (o.outcome_id, cid) for o in scoped for cid in o.chunk_ids
-                        ]
                         calibratable = await self._acalibratable_chunk_ids(
                             conn, [cid for o in outcomes for cid in o.chunk_ids]
                         )
+                        cumulative_steps = dict(prior_steps)
+                        for oid, cid, new_step in applied_now:
+                            cumulative_steps[(oid, cid)] = max(cumulative_steps.get((oid, cid), 0.0), new_step)
+                        settled_pairs = {
+                            pair for pair, step in cumulative_steps.items() if step >= 1.0 - 1e-12
+                        }
                         consumed_outcome_ids = settled_outcome_ids(
-                            outcomes, prior_pairs | set(applied_now), calibratable
+                            outcomes, settled_pairs, calibratable
                         )
 
                 fb = compute_feedback_updates(

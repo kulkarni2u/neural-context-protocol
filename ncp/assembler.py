@@ -22,7 +22,7 @@ from ncp.middleware.base import MiddlewarePipeline
 from ncp.stores.base import BaseStore
 from ncp.stores.consolidation import reduce_candidates
 from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_mmr_selection, build_lexical_candidates, normalize_query_terms
-from ncp.tokens import estimate_budget_tokens, estimate_tokens
+from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
 if TYPE_CHECKING:
@@ -226,6 +226,7 @@ class Assembler:
         max_tokens: int | None = None,
         as_of: float | None = None,
         delta: DeltaContext | None = None,
+        now: float | None = None,
     ) -> tuple[
         ConsciousBlock,
         BudgetContext,
@@ -399,6 +400,7 @@ class Assembler:
                 whispers=combined_whispers,
                 max_tokens=max(1, memory_max_tokens),
                 query_text=search_text,
+                now=now,
             )
             kept_chunk_ids = {chunk.chunk_id for chunk in combined_chunks}
             evicted_ids = {chunk_id for chunk_id, _ in evicted_high_relevance}
@@ -489,6 +491,7 @@ class Assembler:
         graph: GraphContext | None,
         max_tokens: int | None,
         unfitted: frozenset[str] = frozenset(),
+        now: float | None = None,
     ) -> tuple[str, GraphContext | None, list[SubconsciousChunk]]:
         """Encode, then shed graph statements (lowest rank first) until the
         whole context fits ``max_tokens``. Memory, whispers, the conscious
@@ -512,6 +515,7 @@ class Assembler:
                 chunks=shown,
                 whispers=whispers,
                 budget=budget,
+                now=now,
                 contradiction_notes=contradiction_notes,
                 graph_text=None if graph is None else graph.text,
             )
@@ -549,6 +553,7 @@ class Assembler:
         as_of: float | None = None,
         delta: DeltaContext | None = None,
     ) -> AssemblyResult:
+        encode_now = time.time()
         (
             hydrated,
             budget,
@@ -574,6 +579,7 @@ class Assembler:
             max_tokens=max_tokens,
             as_of=as_of,
             delta=delta,
+            now=encode_now,
         )
         effective_max = max_tokens if max_tokens is not None else self._context_token_budget
         pool = combined_chunks if graph is None else graph.memory_pool(combined_chunks)
@@ -591,6 +597,7 @@ class Assembler:
                     chunks=chunks,
                     whispers=whispers,
                     budget=budget,
+                    now=encode_now,
                     contradiction_notes=fanin_contradictions or None,
                 )
                 return text, None, chunks
@@ -603,6 +610,7 @@ class Assembler:
                 graph=current_graph,
                 max_tokens=effective_max,
                 unfitted=unfitted,
+                now=encode_now,
             )
 
         context, graph, combined_chunks = encode(hydrated, pool, combined_whispers, graph)
@@ -612,7 +620,8 @@ class Assembler:
         if effective_max is not None and self._count(context) > effective_max:
             # Final guard: the fit above is incremental and can miss (fixed
             # conscious growth, estimator error). Shed the optional conscious
-            # lists first, then trailing chunks and whispers.
+            # lists first, then graph (if still present), then trailing chunks
+            # and whispers.
             over_budget = True
             for name in ("recent", "tried", "failed"):
                 if not getattr(hydrated, name):
@@ -629,7 +638,10 @@ class Assembler:
                 # (over budget, flagged) with no chunks, whispers or graph.
                 combined_chunks, combined_whispers, graph = [], [], None
                 context, _, _ = encode(hydrated, [], [], None)
-            elif graph is None:
+            else:
+                if graph is not None and self._count(context) > effective_max:
+                    graph = None
+                    context, _, _ = encode(hydrated, combined_chunks, combined_whispers, None)
                 while self._count(context) > effective_max and (combined_chunks or combined_whispers):
                     if combined_chunks:
                         combined_chunks = combined_chunks[:-1]
@@ -687,6 +699,7 @@ class Assembler:
         Callers that use post_assemble middleware should apply it to the
         concatenated result: ``mw.post_assemble("\\n\\n".join(t for _, t in sections))``.
         """
+        encode_now = time.time()
         prepared = self._prepare_assembly(
             conscious=conscious,
             budget=budget,
@@ -697,6 +710,7 @@ class Assembler:
             max_tokens=max_tokens,
             as_of=as_of,
             delta=delta,
+            now=encode_now,
         )
         hydrated, budget, combined_chunks, combined_whispers = prepared[:4]
         graph = prepared[-1]
@@ -711,7 +725,7 @@ class Assembler:
             yield "ontology", graph.text
 
         if combined_whispers:
-            yield "whispers", self.encoder._encode_whispers(combined_whispers, now=None)
+            yield "whispers", self.encoder._encode_whispers(combined_whispers, now=encode_now)
 
         budget_text = self.encoder._encode_budget(budget)
         yield "budget_header", budget_text
@@ -761,6 +775,7 @@ class Assembler:
         (calibration feedback) a second time; this only drops or distils the
         chunks and whispers already chosen, then re-encodes.
         """
+        encode_now = time.time()
         graph = result.graph
         # Graph data is shed first: memory (substituted chunks included, as
         # text) and whispers are fitted to the whole ceiling (no graph
@@ -774,6 +789,7 @@ class Assembler:
             whispers=result.whispers,
             max_tokens=max(1, max_tokens),
             query_text=query_text,
+            now=encode_now,
         )
         kept_ids = {chunk.chunk_id for chunk in chunks}
         contradictions = [(a, b) for a, b in result.fanin_contradictions if a in kept_ids and b in kept_ids]
@@ -784,6 +800,7 @@ class Assembler:
                 chunks=chunks,
                 whispers=whispers,
                 budget=budget,
+                now=encode_now,
                 contradiction_notes=contradictions or None,
             )
         else:
@@ -795,6 +812,7 @@ class Assembler:
                 contradiction_notes=contradictions or None,
                 graph=graph,
                 max_tokens=max(1, max_tokens),
+                now=encode_now,
             )
         kept_whisper_ids = {w.whisper_id for w in whispers}
         return AssemblyResult(
@@ -1301,12 +1319,15 @@ class Assembler:
         whispers: list[Whisper],
         max_tokens: int,
         query_text: str,
+        now: float | None = None,
     ) -> tuple[list[SubconsciousChunk], list[Whisper]]:
+        effective_now = time.time() if now is None else now
         fitted_whispers = self._fit_whispers_to_budget(
             conscious=conscious,
             budget=budget,
             whispers=whispers,
             max_tokens=max_tokens,
+            now=effective_now,
         )
         # Conscious/budget/whisper text is invariant across the chunk-fitting
         # loop below, and each already-fitted chunk's entry doesn't change
@@ -1314,7 +1335,7 @@ class Assembler:
         # re-encoding the whole growing context on every candidate chunk.
         conscious_text = self.encoder._encode_conscious(conscious)
         budget_text = self.encoder._encode_budget(budget)
-        whispers_text = self.encoder._encode_whispers(fitted_whispers, now=None) if fitted_whispers else None
+        whispers_text = self.encoder._encode_whispers(fitted_whispers, now=effective_now) if fitted_whispers else None
 
         # (rank, chunk, entry) for every admitted chunk; rank is the position in
         # the ranked input so a second pass can tell who outranks whom.
@@ -1417,7 +1438,7 @@ class Assembler:
     ) -> SubconsciousChunk | None:
         if not self._distillation_enabled:
             return None
-        if estimate_tokens(chunk.content) < self._distillation_min_chunk_tokens:
+        if self._count(chunk.content) < self._distillation_min_chunk_tokens:
             return None
         base_context = self.encoder.assemble_from_parts(
             conscious_text=conscious_text,
@@ -1453,17 +1474,18 @@ class Assembler:
         budget: BudgetContext,
         whispers: list[Whisper],
         max_tokens: int,
+        now: float | None = None,
     ) -> list[Whisper]:
         if not whispers:
             return []
         conscious_text = self.encoder._encode_conscious(conscious)
         budget_text = self.encoder._encode_budget(budget)
-        now = time.time()
+        effective_now = time.time() if now is None else now
         fitted: list[Whisper] = []
         fitted_entries: list[str] = []
         reserve = max(1, max_tokens // 4)
         for whisper in whispers:
-            entry = self.encoder._encode_whisper_entry(whisper, now=now)
+            entry = self.encoder._encode_whisper_entry(whisper, now=effective_now)
             candidate_entries = [*fitted_entries, entry]
             whisper_text = "\n".join(["[NCP:WHISPERS]", *candidate_entries])
             full_context = self.encoder.assemble_from_parts(

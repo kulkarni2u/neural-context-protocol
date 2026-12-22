@@ -75,34 +75,6 @@ records need the sqlite or pgvector store.
 
 ## Outcome context
 
-## Holdout split and candidate comparison
-
-Selection on data the proposer never saw is what keeps a self-edit honest: most
-revisions fail, so a candidate should be judged on held-out outcomes and
-several candidates compared before one is adopted (see Meta's
-[Self-Improving Memory](https://facebookresearch.github.io/RAM/blogs/self_improving_memory/)
-write-up on selection on held-out data and most revisions failing).
-
-- **Tagging.** Record outcomes with `ctx.split`: `train` for the evidence the
-  proposer reads (failure notes behind `ncp refine propose`), `holdout` for
-  outcomes only the gate scores. NCP stores the tag; it does not assign it.
-- **Gate.** `[refine].gate_split` (or `ncp refine apply --gate-split`) picks
-  the outcomes the prune gate uses. `auto` (default) uses `holdout` outcomes
-  when the candidate has at least `min_trial_outcomes` and the head (candidate
-  excluded) at least `min_anchor_outcomes` of them, otherwise all outcomes.
-  `holdout` requires that evidence and raises `RefineGateError` without it
-  (`--force` still bypasses the gate, never the stale/status checks). `all`
-  ignores tags. `RefineGateError.details["split_used"]` and the attempt note
-  (`gate split: holdout`) record the choice. Repairs stay ungated; their
-  observed numbers use the same selection.
-- **Compare.** `ncp refine compare KEY [--pipeline-id P] [--model M]
-  [--gate-split S] [--json]` (library: `compare_candidates`) is read-only. It
-  ranks every proposed repair/prune candidate: current-head candidates first,
-  prune candidates that would pass the gate first, then success rate, mean
-  output tokens, weight. Each candidate's outcomes exclude the head's and the
-  other candidates'. It prints the exact `ncp refine apply CHUNK_ID` for the
-  best non-stale candidate.
-
 `ncp_record_outcome` takes `agent_id` and one optional `ctx` object so evidence
 can be judged later:
 
@@ -132,6 +104,34 @@ protection uses, counts any success outcome regardless of weight or
 
 Pass the same `model` to `refine propose`/`prune` (`--model`) and the gate
 only counts outcomes from that model.
+
+## Holdout split and candidate comparison
+
+Selection on data the proposer never saw is what keeps a self-edit honest: most
+revisions fail, so a candidate should be judged on held-out outcomes and
+several candidates compared before one is adopted (see Meta's
+[Self-Improving Memory](https://facebookresearch.github.io/RAM/blogs/self_improving_memory/)
+write-up on selection on held-out data and most revisions failing).
+
+- **Tagging.** Record outcomes with `ctx.split`: `train` for the evidence the
+  proposer reads (failure notes behind `ncp refine propose`), `holdout` for
+  outcomes only the gate scores. NCP stores the tag; it does not assign it.
+- **Gate.** `[refine].gate_split` (or `ncp refine apply --gate-split`) picks
+  the outcomes the prune gate uses. `auto` (default) uses `holdout` outcomes
+  when the candidate has at least `min_trial_outcomes` and the head (candidate
+  excluded) at least `min_anchor_outcomes` of them, otherwise all outcomes.
+  `holdout` requires that evidence and raises `RefineGateError` without it
+  (`--force` still bypasses the gate, never the stale/status checks). `all`
+  ignores tags. `RefineGateError.details["split_used"]` and the attempt note
+  (`gate split: holdout`) record the choice. Repairs stay ungated; their
+  observed numbers use the same selection.
+- **Compare.** `ncp refine compare KEY [--pipeline-id P] [--model M]
+  [--gate-split S] [--json]` (library: `compare_candidates`) is read-only. It
+  ranks every proposed repair/prune candidate: current-head candidates first,
+  prune candidates that would pass the gate first, then success rate, mean
+  output tokens, weight. Each candidate's outcomes exclude the head's and the
+  other candidates'. It prints the exact `ncp refine apply CHUNK_ID` for the
+  best non-stale candidate.
 
 ## Auto-calibration and self_report_weight
 

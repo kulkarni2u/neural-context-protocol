@@ -45,13 +45,16 @@ unless you opt in with environment variables:
 | `NCP_TASKS_REDIS_URL` | Redis URL for the whisper facts in the live overview test. |
 
 CI sets `NCP_RUN_PGVECTOR_INTEGRATION=1`,
-`NCP_PGVECTOR_DSN=postgresql://postgres:postgres@127.0.0.1:5432/ncp` and
-`NCP_REDIS_URL=redis://127.0.0.1:6379/0` against `pgvector/pgvector:pg16` and
-`redis:7-alpine` service containers, and runs the file list in the
+`NCP_PGVECTOR_DSN=postgresql://postgres:postgres@127.0.0.1:5432/ncp`,
+`NCP_REDIS_URL=redis://127.0.0.1:6379/0`,
+`NCP_TASKS_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/ncp` and
+`NCP_TASKS_REDIS_URL=redis://127.0.0.1:6379/0` against `pgvector/pgvector:pg16`
+and `redis:7-alpine` service containers, and runs the file list in the
 `pgvector-redis` job. To reproduce locally, `make infra-up` starts the services
 from `compose.yaml`, and `scripts/test_pgvector_integration.sh` starts them if
-needed, sets the variables above and runs `tests/test_pgvector_integration.py`.
-Set `NCP_CONTAINER_ENGINE` to `docker` or `podman` to choose an engine.
+needed, sets the variables above and runs the same integration suite (or any
+pytest paths you pass as arguments). Set `NCP_CONTAINER_ENGINE` to `docker` or
+`podman` to choose an engine.
 
 ## Lint
 
@@ -64,13 +67,15 @@ Python 3.11).
 
 ## Benchmark gates
 
-After the tests, CI runs three benchmark gates and fails if any assertion
-fails:
+After the tests, CI runs six benchmark gates and fails if any assertion fails:
 
 ```bash
 python benchmarks/coding_pipeline/run.py --turns 40
 python benchmarks/needle/run.py --turns 24 --needles 6 --budget 4
 python benchmarks/memo_reuse/run.py
+python benchmarks/harness_overhead/run.py
+python benchmarks/refine_loop/run.py
+python benchmarks/conflict_trust/run.py --k 1 --summary-only
 ```
 
 CI pipes each run's JSON into a small assertion on its `summary`; the exact

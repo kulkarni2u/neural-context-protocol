@@ -24,7 +24,7 @@ END = "<!-- ncp:turn-loop:end -->\n"
 TOOL_RE = re.compile(r"\bncp_[a-z_]+\b")
 CANONICAL_TOOLS = ("ncp_get_context", "ncp_post_turn", "ncp_write_memory", "ncp_emit_whisper", "ncp_fetch")
 # Lifecycle tools any copy may name besides the canonical five.
-EXTRA_LIFECYCLE = {"ncp_record_decision"}
+EXTRA_LIFECYCLE = {"ncp_record_decision", "ncp_record_outcome", "ncp_improvement_log"}
 LIFECYCLE = set(CANONICAL_TOOLS) | EXTRA_LIFECYCLE
 
 
@@ -38,6 +38,10 @@ def _ordered_lifecycle_tools(text: str) -> tuple[str, ...]:
 
 def test_canonical_snippet_names_the_lifecycle_tools_in_order() -> None:
     assert _ordered_lifecycle_tools(CANONICAL) == CANONICAL_TOOLS
+    assert "ack_whisper_ids" in CANONICAL
+    assert "ncp_post_turn" in CANONICAL
+    assert "ncp_emit_whisper" in CANONICAL
+    assert "ncp_fetch" in CANONICAL
 
 
 def test_claude_md_template_embeds_canonical_snippet() -> None:
@@ -52,15 +56,20 @@ def test_root_agents_md_turn_loop_matches_canonical() -> None:
     assert block == CANONICAL
 
 
-# Gated artifacts: wording untouched. Ordered first-mention lifecycle tools are
-# pinned; changing which tools a copy names (or their order) must be deliberate.
-_GET, _POST, _WRITE, _EMIT, _FETCH, _DEC = (
+# Ordered first-mention lifecycle tools pinned per provider-facing artifact;
+# changing which tools a copy names (or their order) must be deliberate.
+_GET, _POST, _WRITE, _EMIT, _FETCH, _DEC, _OUT, _IMP = (
     "ncp_get_context", "ncp_post_turn", "ncp_write_memory",
     "ncp_emit_whisper", "ncp_fetch", "ncp_record_decision",
+    "ncp_record_outcome", "ncp_improvement_log",
 )
 GATED = {
-    "ncp/templates/provider_hooks/claude/skills/ncp/SKILL.md": (_GET, _WRITE, _EMIT),
-    "ncp/templates/provider_hooks/claude/hooks/ncp-session-start.sh": (_GET, _WRITE, _DEC, _EMIT),
+    "ncp/templates/provider_hooks/claude/skills/ncp/SKILL.md": (
+        _GET, _FETCH, _WRITE, _POST, _EMIT, _OUT, _IMP
+    ),
+    "ncp/templates/provider_hooks/claude/hooks/ncp-session-start.sh": (
+        _GET, _WRITE, _DEC, _POST, _FETCH, _EMIT, _OUT
+    ),
     "ncp/templates/provider_hooks/codex/AGENTS.md": (_GET, _WRITE, _DEC, _POST, _FETCH),
     "ncp/templates/provider_hooks/opencode/AGENTS.md": (_GET, _WRITE, _DEC, _POST, _FETCH),
     "ncp/templates/provider_hooks/opencode/plugins/ncp.js": (_GET, _WRITE, _EMIT),
@@ -73,6 +82,39 @@ def test_gated_artifact_keeps_its_ordered_lifecycle_tools(path: str) -> None:
     assert tools == GATED[path]
     assert tools[0] == _GET
     assert set(tools) <= LIFECYCLE
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "claude-plugin/skills/ncp/SKILL.md",
+        "claude-plugin/hooks/scripts/ncp-session-start.sh",
+        "ncp/templates/provider_hooks/claude/skills/ncp/SKILL.md",
+        "ncp/templates/provider_hooks/claude/hooks/ncp-session-start.sh",
+        "ncp/templates/provider_hooks/codex/AGENTS.md",
+        "ncp/templates/provider_hooks/opencode/AGENTS.md",
+    ],
+)
+def test_v197_copies_name_ack_whisper_ids_and_post_turn(path: str) -> None:
+    text = (ROOT / path).read_text()
+    assert "ack_whisper_ids" in text
+    assert _POST in text
+    assert _FETCH in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "claude-plugin/skills/ncp/SKILL.md",
+        "claude-plugin/hooks/scripts/ncp-session-start.sh",
+        "ncp/templates/provider_hooks/claude/skills/ncp/SKILL.md",
+        "ncp/templates/provider_hooks/claude/hooks/ncp-session-start.sh",
+    ],
+)
+def test_claude_plugin_and_template_name_emit_whisper_and_record_outcome(path: str) -> None:
+    text = (ROOT / path).read_text()
+    assert _EMIT in text
+    assert _OUT in text
 
 
 @pytest.mark.parametrize(
