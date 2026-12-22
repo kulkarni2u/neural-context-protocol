@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import sys
 import time
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -3004,7 +3005,9 @@ class AsyncPgvectorStore(BaseStore):
             peeked = await self._acoordination.peek_whispers(
                 agent_id=agent_id,
                 pipeline_id=pipeline_id,
-                max_items=max(max_items * 4, max_items),
+                # The whole queue: rejected whispers stay queued, so any fixed
+                # window could fill up with them and hide accepted ones.
+                max_items=sys.maxsize,
                 min_confidence=min_confidence,
             )
             if not peeked:

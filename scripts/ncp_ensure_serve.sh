@@ -96,7 +96,7 @@ fi
 
 log "starting '${NCP_BIN} serve' on ${HOST}:${PORT} (logs: ${CWD}/.ncp/serve.log)"
 nohup "$NCP_BIN" serve --host "$HOST" --port "$PORT" --cwd "$CWD" \
-  </dev/null >>"${CWD}/.ncp/serve.log" 2>&1 &
+  </dev/null >>"${CWD}/.ncp/serve.log" 2>&1 9>&- &
 SERVE_PID=$!
 printf '%s\n' "$SERVE_PID" >"${CWD}/.ncp/serve.pid"
 

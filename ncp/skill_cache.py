@@ -777,8 +777,16 @@ _OUTLINE_SIGNATURE_RE = re.compile(r"^\s*(async\s+def|def|class)\s")
 _OUTLINE_DECORATOR_RE = re.compile(r"^\s*@")
 
 
+_OUTLINE_STRING_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
+
+
+def _code_only(line: str) -> str:
+    """``line`` without string literals or a trailing comment."""
+    return _OUTLINE_STRING_RE.sub("", line).split("#", 1)[0].rstrip()
+
+
 def _bracket_depth_delta(line: str) -> int:
-    code = line.split("#", 1)[0]
+    code = _code_only(line)
     return (
         code.count("(") + code.count("[") + code.count("{")
         - code.count(")") - code.count("]") - code.count("}")
@@ -826,7 +834,7 @@ def outline_skill(text: str) -> str:
             if in_signature:
                 out.append(line)
                 sig_depth += _bracket_depth_delta(line)
-                if sig_depth <= 0 and stripped.endswith(":"):
+                if sig_depth <= 0 and not _code_only(line).endswith("\\"):
                     in_signature = False
                     sig_depth = 0
                 continue
@@ -849,7 +857,7 @@ def outline_skill(text: str) -> str:
                     pending_decorators.clear()
                 out.append(line)
                 sig_depth = _bracket_depth_delta(line)
-                if sig_depth > 0 or not stripped.endswith(":"):
+                if sig_depth > 0 or _code_only(line).endswith("\\"):
                     in_signature = True
                 else:
                     sig_depth = 0

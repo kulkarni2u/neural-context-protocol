@@ -20,7 +20,7 @@ REDACTED = "[REDACTED]"
 # Matched anywhere in the key, case-insensitively, after folding '-'/' ' to '_'.
 SENSITIVE_KEY_PATTERN = re.compile(
     r"password|passwd|passphrase|secret|token|api_?key|access_?key|private_?key|credential"
-    r"|authorization|set_?cookie|cookie|jwt|dsn|connection_?string|cert|ssh_?key|pem",
+    r"|authorization|set_?cookie|cookie|jwt|dsn|connection_?string|(?<!con)cert(?!ain)|ssh_?key|pem",
     re.IGNORECASE,
 )
 

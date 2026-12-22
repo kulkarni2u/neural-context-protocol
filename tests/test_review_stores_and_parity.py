@@ -681,3 +681,18 @@ def test_redis_store_placeholder_message_drops_stale_version() -> None:
     with pytest.raises(NotImplementedError) as excinfo:
         RedisStore("redis://localhost:6379")
     assert "0.2.0" not in str(excinfo.value)
+
+
+def test_pgvector_drain_gating_looks_past_many_rejected_whispers() -> None:
+    queued = [_whisper(f"w_low{i}", from_agent="bad") for i in range(20)]
+    queued.append(_whisper("w_high", from_agent="good"))
+    coord = MagicMock()
+    coord.peek_whispers.side_effect = lambda **kw: queued[: kw["max_items"]]
+
+    cfg = NCPConfig(values={"whispers": {"min_author_reputation": 0.7}}, project_root=Path("."))
+    store, _conn, cur = _make_sync_pg_store(coordination=coord, config=cfg)
+    cur.fetchall.return_value = [("bad", 1.0, 99.0), ("good", 95.0, 5.0)]
+    cur.description = [("identity_id",), ("alpha",), ("beta",)]
+
+    got = store.drain_whispers(agent_id="bob", pipeline_id="p1", max_items=3)
+    assert [w.whisper_id for w in got] == ["w_high"]

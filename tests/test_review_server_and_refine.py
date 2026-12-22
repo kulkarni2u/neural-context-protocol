@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
 import json
 import logging
 import socket
@@ -15,6 +20,7 @@ import httpx
 import pytest
 import tomllib
 
+from ncp.skill_cache import outline_skill
 from ncp.config import load_config
 from ncp.mcp.server import (
     MCP_TOOLS,
@@ -548,3 +554,52 @@ def test_pyproject_mypy_and_anthropic_extra() -> None:
     assert mypy["warn_redundant_casts"] is True
     assert mypy["no_implicit_optional"] is True
     assert "anthropic>=2.19.0" in data["project"]["optional-dependencies"]["all"]
+
+
+@pytest.mark.parametrize(
+    "signature",
+    ['def f(sep="#"):', "def f(a=')'):", "def f():  # note", "def f(): return 1"],
+)
+def test_outline_skill_does_not_leak_body_after_signature(signature: str) -> None:
+    text = f"```python\n{signature}\n    secret_body = 1\n```\n"
+    outline = outline_skill(text)
+    assert signature in outline
+    assert "secret_body" not in outline
+
+
+@pytest.mark.parametrize(
+    "tool,arguments,missing",
+    [
+        ("ncp_write_memory", {"layer": "episodic", "src": "tool_result"}, "content"),
+        ("ncp_post_turn", {"result_summary": "x"}, "agent_id"),
+    ],
+)
+def test_missing_required_argument_is_named(
+    tmp_path: Path, tool: str, arguments: dict[str, object], missing: str
+) -> None:
+    handlers = make_handlers(SQLiteStore(tmp_path / "s.db"))
+    raw = _handle_request(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+        handlers,
+    )
+    assert json.loads(raw)["error"]["message"] == f"Tool error: missing required argument {missing!r}"
+
+
+@pytest.mark.skipif(shutil.which("flock") is None or shutil.which("curl") is None, reason="needs flock and curl")
+def test_ensure_serve_does_not_leave_its_lock_with_the_server(tmp_path: Path) -> None:
+    fake = tmp_path / ".venv" / "bin" / "ncp"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\nexec sleep 60\n")
+    fake.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {**os.environ, "NCP_CWD": str(tmp_path), "NCP_PORT": str(port), "NCP_HOST": "127.0.0.1"}
+    script = Path(__file__).resolve().parents[1] / "scripts" / "ncp_ensure_serve.sh"
+    subprocess.run(["bash", str(script)], env=env, capture_output=True, timeout=40, check=False)
+    pid = int((tmp_path / ".ncp" / "serve.pid").read_text())
+    try:
+        with (tmp_path / ".ncp" / "serve.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.kill(pid, signal.SIGTERM)

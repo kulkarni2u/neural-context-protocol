@@ -675,3 +675,8 @@ def test_cursor_adapter_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter._client = FakeHttpClient([{"status": "failed", "summary": "boom"}])
     with pytest.raises(NCPAdapterResponseError, match="boom"):
         adapter.call("ctx", "turn")
+
+
+@pytest.mark.parametrize("key", ["certainty", "uncertainty", "concert_date"])
+def test_ontology_redaction_leaves_lookalike_keys(key: str) -> None:
+    assert not is_sensitive_key(key)

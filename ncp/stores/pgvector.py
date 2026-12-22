@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 import time
@@ -2665,7 +2666,9 @@ class PgvectorStore(BaseStore):
             peeked = self.coordination.peek_whispers(
                 agent_id=agent_id,
                 pipeline_id=pipeline_id,
-                max_items=max(max_items * 4, max_items),
+                # The whole queue: rejected whispers stay queued, so any fixed
+                # window could fill up with them and hide accepted ones.
+                max_items=sys.maxsize,
                 min_confidence=min_confidence,
             )
             if not peeked:

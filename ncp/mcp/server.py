@@ -3403,10 +3403,22 @@ def make_handlers(
         interval = config.calibration_auto_min_interval_seconds if config is not None else 60.0
         key = pipeline_id or ""
         now = time.monotonic()
+        # Reserve the slot before running so concurrent callers cannot both
+        # start a pass; a failed pass gives the slot back.
         with auto_calibrate_lock:
             last_run = auto_calibrate_last.get(key)
             if last_run is not None and now - last_run < interval:
                 return False
+            auto_calibrate_last[key] = now
+
+        def release_slot() -> None:
+            with auto_calibrate_lock:
+                if auto_calibrate_last.get(key) == now:
+                    if last_run is None:
+                        del auto_calibrate_last[key]
+                    else:
+                        auto_calibrate_last[key] = last_run
+
         try:
             calibrate_fn(
                 feedback_mode=True,
@@ -3414,12 +3426,12 @@ def make_handlers(
                 outcome_step=config.calibration_auto_outcome_step if config is not None else 0.1,
             )
         except NotImplementedError:
+            release_slot()
             return False
         except Exception as exc:
+            release_slot()
             _err(f"ncp_record_outcome: auto-calibration failed: {type(exc).__name__}: {exc}")
             return False
-        with auto_calibrate_lock:
-            auto_calibrate_last[key] = now
         return True
 
     def _memo_counters() -> dict[str, int] | None:
@@ -3928,6 +3940,30 @@ def current_principal() -> Principal | None:
     return _CURRENT_PRINCIPAL.get()
 
 
+def _missing_required_argument(
+    exc: Exception,
+    tool_name: str,
+    arguments: dict[str, object],
+    tools: Sequence[dict[str, object]],
+) -> str | None:
+    """Name the argument behind a ``KeyError`` when the caller omitted a required one.
+
+    Only names listed in the tool's ``required`` schema are echoed back, so
+    other internal ``KeyError``s stay sanitized.
+    """
+    if not isinstance(exc, KeyError) or not exc.args:
+        return None
+    key = exc.args[0]
+    for tool in tools:
+        if tool.get("name") != tool_name:
+            continue
+        schema = tool.get("inputSchema")
+        required = schema.get("required", []) if isinstance(schema, dict) else []
+        if isinstance(key, str) and key in required and key not in arguments:
+            return key
+    return None
+
+
 def _handle_request(
     req: dict[str, object],
     handlers: dict[str, ToolHandler],
@@ -4010,7 +4046,11 @@ def _handle_request(
             # Explicit validation/domain errors (includes RefineError and ContextPolicyError).
             _err(f"Tool {tool_name} error: {traceback.format_exc()}")
             return _err_response(req_id, -32603, f"Tool error: {exc}")
-        except Exception:
+        except Exception as exc:
+            missing = _missing_required_argument(exc, tool_name, arguments, tools)
+            if missing is not None:
+                _err(f"Tool {tool_name} error: missing required argument {missing!r}")
+                return _err_response(req_id, -32603, f"Tool error: missing required argument {missing!r}")
             log.exception("Tool %s unexpected error", tool_name)
             _err(f"Tool {tool_name} error: {traceback.format_exc()}")
             return _err_response(req_id, -32603, "Tool error: internal error")
