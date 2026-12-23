@@ -20,6 +20,7 @@ from ncp.distill import distill_chunk
 from ncp.encoder import PidginEncoder
 from ncp.middleware.base import MiddlewarePipeline
 from ncp.stores.base import BaseStore
+from ncp.stores.graph import may_supersede, parse_supersedes_ids
 from ncp.stores.consolidation import reduce_candidates
 from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_mmr_selection, build_lexical_candidates, normalize_query_terms
 from ncp.tokens import estimate_budget_tokens
@@ -1220,21 +1221,13 @@ class Assembler:
         ``supersedes`` is a single id on manual writes and a JSON list of ids
         after consolidation; both shapes are handled.
         """
-        superseded: set[str] = set()
-        for chunk in chunks:
-            raw = chunk.supersedes
-            if not raw:
-                continue
-            try:
-                parsed = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                superseded.add(str(raw))
-                continue
-            if isinstance(parsed, list):
-                superseded.update(str(item) for item in parsed)
-            else:
-                superseded.add(str(parsed))
-        return superseded
+        src_by_id = {chunk.chunk_id: chunk.src for chunk in chunks}
+        return {
+            target
+            for chunk in chunks
+            for target in parse_supersedes_ids(chunk.supersedes)
+            if may_supersede(chunk.src, src_by_id.get(target, ""))
+        }
 
     def _suppress_superseded(
         self,

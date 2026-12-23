@@ -6,6 +6,11 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- A write that is not `src="user_verified"` can no longer replace a
+  `user_verified` chunk, whether it uses `supersedes` or a `supersedes` edge.
+  Both chunks stay current, `ncp_write_memory` records a `contradicts` edge
+  and returns `supersede_refused`, and `BaseStore.supersede()` returns False
+  unless `override_verified=True` (used by `ncp refine apply`).
 - `AsyncPgvectorStore.async_calibrate` now runs a writing pass in one
   transaction. Its advisory lock is transaction-scoped, and the pass used to
   read outcomes and reputation and write updates in separate transactions,
