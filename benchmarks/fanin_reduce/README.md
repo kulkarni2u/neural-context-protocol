@@ -20,6 +20,12 @@ It uses:
 - `ncp.costs.calculate_cost` against the configured pricing table for the
   synthesis-model cost delta
 
+The artifact's `checks` section also gates the pass on: parallel writes
+persisting every chunk; a real `consolidate()` over a seeded duplicate set
+merging at least one cluster without any keeper exceeding the trust or widening
+the scope of its sources; and `AccessFilter` blocking a foreign global chunk that
+does surface without it.
+
 Run it from the repo root:
 
 ```bash

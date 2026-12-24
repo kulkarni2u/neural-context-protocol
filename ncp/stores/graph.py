@@ -7,7 +7,9 @@ derive identical ``ChunkEdge`` rows from the same legacy ``caused_by``/
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from difflib import SequenceMatcher
 import json
 
@@ -17,6 +19,30 @@ from ncp.types import ChunkEdge, SubconsciousChunk
 def may_supersede(new_src: str, old_src: str) -> bool:
     """A human-verified chunk may only be replaced by another verified one."""
     return old_src != "user_verified" or new_src == "user_verified"
+
+
+_VISIBLE_PIPELINES: ContextVar[frozenset[str] | None] = ContextVar("ncp_visible_pipelines", default=None)
+
+
+@contextmanager
+def restrict_edge_targets(visible_pipelines: Iterable[str] | None) -> Iterator[None]:
+    """Treat scalar references outside ``visible_pipelines`` as missing targets.
+
+    Set for writes by pipeline-limited principals, so that naming a chunk they
+    may not see behaves exactly like naming an id that does not exist. No edge
+    is created and nothing is written to the other chunk either way.
+    """
+    token = _VISIBLE_PIPELINES.set(None if visible_pipelines is None else frozenset(visible_pipelines))
+    try:
+        yield
+    finally:
+        _VISIBLE_PIPELINES.reset(token)
+
+
+def edge_target_hidden(pipeline_id: str | None, scope: str | None) -> bool:
+    """True if the current writer may not learn that such a chunk exists."""
+    visible = _VISIBLE_PIPELINES.get()
+    return visible is not None and scope != "global" and pipeline_id not in visible
 
 
 def parse_supersedes_ids(raw: str | None) -> list[str]:

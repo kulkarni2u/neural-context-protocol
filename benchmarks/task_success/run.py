@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Task-success benchmark — context adequacy at a matched token budget.
 
+Scope: this measures retrieval versus truncation — whether a planted fact
+survives a fixed budget. It does not exercise NCP-specific features (trust,
+supersession, whispers, consolidation), and ``plain_rag`` (BM25) ties ``ncp``
+on these tasks. ``native_memory`` and ``token_matched_filler`` are controls.
+
 For each scripted task (see ``tasks.py``), four context-construction
 conditions are evaluated at a matched token budget ``B``:
 
@@ -13,6 +18,9 @@ conditions are evaluated at a matched token budget ``B``:
   packed best-first into ``B`` tokens; no trust, recency, dedup or whispers.
 - ``raw_replay``: the full, unbounded transcript — a reference condition
   exempt from the budget, clearly labeled "unbounded" in the artifact.
+- ``native_memory``: control — most-recent ``[src]``-prefixed notes within ``B``.
+- ``token_matched_filler``: control — non-key filler turns only, capped at the
+  token count ``ncp`` used.
 
 A model response is then obtained per condition:
 
@@ -46,6 +54,13 @@ from ncp.tokens import estimate_tokens, token_unit
 
 from benchmarks.task_success.tasks import Task, get_tasks, score_response
 
+
+_SCOPE_NOTE = (
+    "Measures retrieval versus truncation (whether a planted fact survives a fixed "
+    "token budget), not NCP-specific features such as trust, supersession, whispers "
+    "or consolidation. native_memory and token_matched_filler are controls."
+)
+_MIN_NCP_RATE = 0.75
 
 _LIVE_PREAMBLE = (
     "IMPORTANT: Respond with plain text only. Do NOT read any files or use any tools.\n\n"
@@ -136,7 +151,63 @@ def _live_response(adapter: Any, context: str, task: Task) -> str:
 # Per-task, per-condition evaluation
 # ---------------------------------------------------------------------------
 
-_CONDITIONS = ("ncp", "sliding_window", "raw_replay", "plain_rag")
+_CONDITIONS = (
+    "ncp",
+    "sliding_window",
+    "raw_replay",
+    "plain_rag",
+    "native_memory",
+    "token_matched_filler",
+)
+
+
+def _pack_recent(entries: list[str], budget: int) -> tuple[str, int]:
+    """Most-recent-first packing; the joined context never exceeds ``budget``."""
+
+    kept: list[str] = []
+    for entry in reversed(entries):
+        if estimate_tokens("\n".join([entry, *kept])) <= budget:
+            kept.insert(0, entry)
+    context = "\n".join(kept)
+    return context, estimate_tokens(context)
+
+
+def _native_memory_context(task: Task, *, budget: int) -> tuple[str, int]:
+    """Simulate a host's built-in rolling note dump capped to ``budget``.
+
+    Packs most-recent notes prefixed with ``[src]`` (skipping any oversized
+    item that would exceed ``budget``), without trust weighting, supersession,
+    or deduplication.
+    """
+    notes = [
+        f"[{t.src}] {t.content}"
+        for t in task.turns
+    ]
+    return _pack_recent(notes, budget)
+
+
+def _token_matched_filler_context(task: Task, *, budget: int) -> tuple[str, int]:
+    """Control arm: fill up to ``budget`` strictly with non-key filler turns.
+
+    Never falls back to ``is_key`` turns, so the planted approved-path fact
+    cannot leak into the filler control arm.
+    """
+    filler_turns = [t.content for t in task.turns if not t.is_key]
+    return _pack_recent(filler_turns, budget)
+
+
+def _wilson_ci95(successes: int, n: int) -> tuple[float, float]:
+    """95% Wilson score interval for binomial proportion."""
+    if n <= 0:
+        return 0.0, 0.0
+    import math
+
+    z = 1.959963984540054
+    p = successes / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4 * n)) / n)) / denom
+    return round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)
 
 
 def _run_task(
@@ -149,6 +220,7 @@ def _run_task(
     pipeline_id_prefix: str,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
+    ncp_tokens = budget
 
     for condition in _CONDITIONS:
         if condition == "ncp":
@@ -159,12 +231,21 @@ def _run_task(
                 pipeline_id=f"{pipeline_id_prefix}_{task.task_id}_ncp",
                 store_path=store_path,
             )
+            ncp_tokens = max(1, context_tokens)
             unbounded = False
         elif condition == "sliding_window":
             context, context_tokens = _sliding_window_context(task, budget=budget)
             unbounded = False
         elif condition == "plain_rag":
             context, context_tokens = _plain_rag_context(task, budget=budget)
+            unbounded = False
+        elif condition == "native_memory":
+            context, context_tokens = _native_memory_context(task, budget=budget)
+            unbounded = False
+        elif condition == "token_matched_filler":
+            context, context_tokens = _token_matched_filler_context(
+                task, budget=min(budget, ncp_tokens)
+            )
             unbounded = False
         else:  # raw_replay
             context, context_tokens = _raw_replay_context(task)
@@ -201,8 +282,16 @@ def _run_task(
 def _summarize_condition(rows: list[dict[str, object]], condition: str) -> dict[str, object]:
     condition_rows = [row for row in rows if row["condition"] == condition]
     if not condition_rows:
-        return {"success_rate": 0.0, "n": 0, "median_context_tokens": 0.0}
+        return {
+            "success_rate": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "n": 0,
+            "median_context_tokens": 0.0,
+        }
     successes = sum(1 for row in condition_rows if row["success"])
+    n = len(condition_rows)
+    ci_low, ci_high = _wilson_ci95(successes, n)
     tokens = sorted(int(row["context_tokens"]) for row in condition_rows)
     mid = len(tokens) // 2
     if len(tokens) % 2:
@@ -210,9 +299,59 @@ def _summarize_condition(rows: list[dict[str, object]], condition: str) -> dict[
     else:
         median_tokens = (tokens[mid - 1] + tokens[mid]) / 2.0
     return {
-        "success_rate": successes / len(condition_rows),
-        "n": len(condition_rows),
+        "success_rate": successes / n,
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "n": n,
         "median_context_tokens": median_tokens,
+    }
+
+
+def _gate_checks(rates: dict[str, float]) -> dict[str, bool]:
+    """Named conditions of the mock-mode pass gate; it passes iff all hold."""
+
+    ncp = rates["ncp"]
+    return {
+        "ncp_ge_sliding_window": ncp >= rates["sliding_window"],
+        "ncp_ge_plain_rag": ncp >= rates["plain_rag"],
+        "ncp_ge_native_memory": ncp >= rates["native_memory"],
+        "ncp_ge_token_matched_filler": ncp >= rates["token_matched_filler"],
+        "ncp_ge_min_rate": ncp >= _MIN_NCP_RATE,
+    }
+
+
+def _plain_rag_verdict(rates: dict[str, float]) -> str:
+    ncp, rag = rates["ncp"], rates["plain_rag"]
+    if ncp == rag:
+        return (
+            f"ncp ties plain_rag (BM25) at {ncp:.2f}: this run shows no advantage "
+            "over lexical retrieval."
+        )
+    relation = "above" if ncp > rag else "below"
+    return f"ncp ({ncp:.2f}) is {relation} plain_rag (BM25, {rag:.2f}) in this run."
+
+
+def _paired_entry(baseline: list[float], ncp: list[float]) -> dict[str, object]:
+    """Paired comparison (mean_diff = ncp - baseline).
+
+    When every paired difference is identical (or there is one pair) the
+    t-interval collapses to a point; that is not precision, so the interval is
+    reported as ``None`` and ``ci_degenerate`` is set.
+    """
+
+    from ncp.eval import paired_comparison
+
+    paired = paired_comparison(baseline, ncp)
+    degenerate = len({y - x for x, y in zip(baseline, ncp)}) == 1
+    return {
+        "mean_diff": round(paired.mean_diff, 4),
+        "ci95_low": None if degenerate else round(paired.ci95_low, 4),
+        "ci95_high": None if degenerate else round(paired.ci95_high, 4),
+        "ci_degenerate": degenerate,
+        "wins": paired.wins,
+        "losses": paired.losses,
+        "ties": paired.ties,
+        "sign_test_p": round(paired.sign_test_p, 4),
     }
 
 
@@ -275,17 +414,38 @@ def run_task_success(
         condition: _summarize_condition(rows, condition) for condition in _CONDITIONS
     }
 
-    ncp_rate = float(summary_by_condition["ncp"]["success_rate"])
-    sliding_rate = float(summary_by_condition["sliding_window"]["success_rate"])
+    # Join pairs by task_id; mean_diff is (ncp - baseline).
+    ncp_by_task = {
+        str(r["task_id"]): (1.0 if r["success"] else 0.0)
+        for r in rows
+        if r["condition"] == "ncp"
+    }
+    paired_vs_ncp: dict[str, dict[str, object]] = {}
+    if ncp_by_task:
+        for cond in _CONDITIONS:
+            if cond == "ncp":
+                continue
+            other_by_task = {
+                str(r["task_id"]): (1.0 if r["success"] else 0.0)
+                for r in rows
+                if r["condition"] == cond
+            }
+            shared_ids = sorted(ncp_by_task.keys() & other_by_task.keys())
+            if shared_ids:
+                paired_vs_ncp[cond] = _paired_entry(
+                    [other_by_task[tid] for tid in shared_ids],
+                    [ncp_by_task[tid] for tid in shared_ids],
+                )
 
-    pass_gate: bool | None
-    if provider == "mock":
-        pass_gate = ncp_rate >= sliding_rate and ncp_rate >= 0.75
-    else:
-        pass_gate = None  # gate is mock-mode only
+    rates = {c: float(summary_by_condition[c]["success_rate"]) for c in _CONDITIONS}
+    verdict = _plain_rag_verdict(rates)
+    # The gate is mock-mode only.
+    gate_checks = _gate_checks(rates) if provider == "mock" else None
+    pass_gate = None if gate_checks is None else all(gate_checks.values())
 
     return {
         "benchmark": "task_success",
+        "paired_vs_ncp": paired_vs_ncp,
         "claim": (
             "context adequacy at a matched token budget: whether the planted "
             "approved-path fact survives into the assembled context, "
@@ -293,6 +453,7 @@ def run_task_success(
             if provider == "mock"
             else "live task success at a matched token budget"
         ),
+        "scope_note": _SCOPE_NOTE,
         "provider": provider,
         "budget": budget,
         "n_tasks": len(tasks),
@@ -301,10 +462,13 @@ def run_task_success(
         "summary": {
             "by_condition": summary_by_condition,
             "pass": pass_gate,
+            "gate_checks": gate_checks,
             "pass_gate_description": (
-                "ncp success rate >= sliding_window success rate AND "
-                "ncp success rate >= 0.75 (mock mode only)"
+                "mock mode only: ncp success rate >= sliding_window, plain_rag, "
+                f"native_memory and token_matched_filler, and >= {_MIN_NCP_RATE}. "
+                "Ties pass, so passing is not evidence that ncp beats plain_rag."
             ),
+            "plain_rag_verdict": verdict,
         },
     }
 

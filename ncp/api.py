@@ -123,7 +123,12 @@ def get_context(
         # In-process hosts have no transport principal: the facade's
         # unauthenticated capabilities apply (principal "local").
         enricher = build_enricher(resolved_config, resolved_store, request=ontology)
-    assembler = Assembler(store=resolved_store, config=policy.config, ontology=enricher)
+    assembler = Assembler(
+        store=resolved_store,
+        config=policy.config,
+        ontology=enricher,
+        access_filter=policy.access_filter,
+    )
     return assembler.assemble(
         conscious=agent,
         budget=budget or BudgetContext(),
@@ -669,7 +674,11 @@ def run(
     resolved_budget = budget or BudgetContext()
     resolved_adapter = adapter or LocalAdapter()
     policy = resolve_context_policy(resolved_config, context_policy)
-    assembler = Assembler(store=resolved_store, config=policy.config)
+    assembler = Assembler(
+        store=resolved_store,
+        config=policy.config,
+        access_filter=policy.access_filter,
+    )
 
     start = time.perf_counter()
     assembly = assembler.assemble(
@@ -683,7 +692,12 @@ def run(
     )
 
     memo_signature = _memo_signature(resolved_config, agent, turn, resolved_adapter, assembly, policy)
-    memo = _usable_memo(resolved_store, resolved_config, memo_signature)
+    memo = _usable_memo(
+        resolved_store,
+        resolved_config,
+        memo_signature,
+        access_filter=policy.access_filter,
+    )
     if memo is not None:
         content = str(memo["result_summary"])
         response = _build_memo_response(agent=agent, adapter=resolved_adapter, memo=memo, start=start)
@@ -735,7 +749,11 @@ def stream(
     resolved_budget = budget or BudgetContext()
     resolved_adapter = adapter or LocalAdapter()
     policy = resolve_context_policy(resolved_config, context_policy)
-    assembler = Assembler(store=resolved_store, config=policy.config)
+    assembler = Assembler(
+        store=resolved_store,
+        config=policy.config,
+        access_filter=policy.access_filter,
+    )
     assembly = assembler.assemble(
         conscious=agent,
         budget=resolved_budget,
@@ -748,7 +766,12 @@ def stream(
     start = time.perf_counter()
 
     memo_signature = _memo_signature(resolved_config, agent, turn, resolved_adapter, assembly, policy)
-    memo = _usable_memo(resolved_store, resolved_config, memo_signature)
+    memo = _usable_memo(
+        resolved_store,
+        resolved_config,
+        memo_signature,
+        access_filter=policy.access_filter,
+    )
     if memo is not None:
         # Memo hit: synthesize a single-chunk "stream" from the cached content
         # instead of calling the provider.
@@ -897,7 +920,62 @@ def _memo_signature(
     )
 
 
-def _usable_memo(store: BaseStore, config: NCPConfig, signature: str | None) -> dict[str, object] | None:
+def _memo_allowed_by_policy(
+    store: BaseStore,
+    memo: dict[str, object],
+    access_filter: Any | None,
+) -> bool:
+    """True when ``memo`` and all referenced source chunks satisfy ``access_filter``.
+
+    ``memo_entries`` does not currently store a dedicated ``pipeline_id`` column,
+    so policy scope checks (``pipelines``, ``min_trust``, ``require_verified``,
+    ``allowed_src``) are enforced against the memo's referenced ``chunk_ids``
+    (and ``memo["pipeline_id"]`` when present). Fails closed on missing,
+    empty, non-list, or unparseable ``chunk_ids`` whenever ``access_filter``
+    is active.
+    """
+    if access_filter is None:
+        return True
+    if "pipeline_id" in memo and memo.get("pipeline_id") is not None:
+        if not access_filter.allows_pipeline(str(memo["pipeline_id"])):
+            return False
+    raw_sources = memo.get("chunk_ids")
+    if raw_sources is None:
+        raw_sources = memo.get("source_chunk_ids")
+    if isinstance(raw_sources, str):
+        if not raw_sources.strip():
+            return False
+        try:
+            parsed = json.loads(raw_sources)
+        except ValueError:
+            return False
+        if not isinstance(parsed, list):
+            return False
+        source_ids = [str(cid) for cid in parsed if isinstance(cid, str) and cid]
+        if len(source_ids) != len(parsed):
+            return False
+    elif isinstance(raw_sources, (list, tuple, set)):
+        source_ids = [str(cid) for cid in raw_sources if isinstance(cid, str) and cid]
+        if len(source_ids) != len(raw_sources):
+            return False
+    else:
+        return False
+    if not source_ids:
+        return False
+    chunks = store.get_chunks_by_ids(source_ids)
+    found_ids = {c.chunk_id for c in chunks}
+    if len(found_ids) < len(set(source_ids)):
+        return False
+    return all(access_filter.allows_chunk(c) for c in chunks)
+
+
+def _usable_memo(
+    store: BaseStore,
+    config: NCPConfig,
+    signature: str | None,
+    *,
+    access_filter: Any | None = None,
+) -> dict[str, object] | None:
     """The memo for ``signature`` if it passes the shared reuse gate, else None.
 
     Uses the telemetry-neutral peek so a found-but-ineligible memo counts as
@@ -906,15 +984,44 @@ def _usable_memo(store: BaseStore, config: NCPConfig, signature: str | None) -> 
     if signature is None:
         return None
     memo = store.peek_memo(signature)
-    if memo is not None and memo_ineligibility(
-        memo,
-        min_outcome=config.memoization_min_outcome,
-        allow_unverified=config.memoization_allow_unverified,
-    ) is None:
+    if (
+        memo is not None
+        and _memo_allowed_by_policy(store, memo, access_filter)
+        and memo_ineligibility(
+            memo,
+            min_outcome=config.memoization_min_outcome,
+            allow_unverified=config.memoization_allow_unverified,
+        )
+        is None
+    ):
         store.record_memo_hit(signature)
         return memo
     store.record_memo_miss()
     return None
+
+
+def explain_chunk(
+    chunk_id: str,
+    *,
+    store: BaseStore | None = None,
+    config: NCPConfig | None = None,
+    max_depth: int = 8,
+    context_policy: str | None = None,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Walk provenance and lineage edges for ``chunk_id`` (read-only, P0-C)."""
+    from ncp.provenance import explain_chunk as _explain_chunk
+
+    resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
+    resolved_store = store or create_store(resolved_config)
+    policy = resolve_context_policy(resolved_config, context_policy)
+    return _explain_chunk(
+        resolved_store,
+        chunk_id,
+        max_depth=max_depth,
+        now=now,
+        access_filter=policy.access_filter,
+    ).to_dict()
 
 
 def _build_memo_response(

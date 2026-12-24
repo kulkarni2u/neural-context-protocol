@@ -45,6 +45,7 @@ FULL_NON_MEMO_TOOL_NAMES = [
     "ncp_get_decision",
     "ncp_compile_decision_query",
     "ncp_record_outcome",
+    "ncp_explain_chunk",
 ]
 
 
@@ -289,6 +290,7 @@ class TestToolsList:
             "ncp_lookup_memo",
             "ncp_record_memo",
             "ncp_verify_memo",
+            "ncp_explain_chunk",
         ]
 
     def test_tool_names_match_constants(self) -> None:
@@ -1543,7 +1545,7 @@ class TestFetch:
         )
 
         for _ in range(3):
-            _handle_request(_call("ncp_fetch", {"query": "nonexistent"}), handlers)
+            _handle_request(_call("ncp_fetch", {"query": "nonexistent", "agent_id": "builder"}), handlers)
 
         # New get_context should reset
         _handle_request(
@@ -1556,7 +1558,7 @@ class TestFetch:
         )
 
         resp = _handle_request(
-            _call("ncp_fetch", {"query": "nonexistent"}, req_id=99),
+            _call("ncp_fetch", {"query": "nonexistent", "agent_id": "builder"}, req_id=99),
             handlers,
         )
         result = _content(resp)

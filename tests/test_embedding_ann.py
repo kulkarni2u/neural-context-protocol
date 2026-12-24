@@ -185,8 +185,8 @@ def test_pgvector_query_vector_sets_probes_default() -> None:
 
     first_call = mock_cursor.execute.call_args_list[0]
     sql, params = first_call[0][0], first_call[0][1]
-    assert "SET LOCAL ivfflat.probes" in sql
-    assert params == (10,)
+    assert "set_config('ivfflat.probes'" in sql
+    assert params == ("10",)
 
 
 def test_pgvector_query_vector_custom_probes() -> None:
@@ -195,8 +195,8 @@ def test_pgvector_query_vector_custom_probes() -> None:
 
     first_call = mock_cursor.execute.call_args_list[0]
     sql, params = first_call[0][0], first_call[0][1]
-    assert "SET LOCAL ivfflat.probes" in sql
-    assert params == (5,)
+    assert "set_config('ivfflat.probes'" in sql
+    assert params == ("5",)
 
 
 # ---------------------------------------------------------------------------

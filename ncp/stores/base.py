@@ -162,6 +162,7 @@ class BaseStore(ABC):
         fallback_to_trust_recency: bool = False,
         as_of: float | None = None,
         allow_embedding: bool = True,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         """Query stored chunks by text relevance.
 
@@ -186,6 +187,9 @@ class BaseStore(ABC):
         view as of that transaction time: only chunks recorded (written) by
         then, not superseded by a chunk recorded by then, and valid
         (``valid_from``/``valid_to``) at that instant.
+
+        ``access_filter`` (P0-A): optional ``AccessFilter`` applied strictly
+        before scoring, ranking, and truncation.
         """
 
     @abstractmethod
@@ -213,6 +217,21 @@ class BaseStore(ABC):
         See ``query`` for ``as_of`` (CAP-C5 bi-temporal view) semantics.
         """
         return []
+
+    def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Fetch raw chunk records by id without filtering expired/superseded/tombstoned.
+
+        Returns ``{chunk_id: {"chunk": SubconsciousChunk | None, "tombstoned": bool}}``.
+        Used by read-only provenance walks (``explain_chunk``).
+        """
+        return {
+            chunk.chunk_id: {"chunk": chunk, "tombstoned": False}
+            for chunk in self.get_chunks_by_ids(ids)
+        }
+
+    def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
+        """Return ``{loser_chunk_id: keeper_chunk_id}`` alias mappings involving ``ids``."""
+        return {}
 
     async def async_get_chunks_by_ids(
         self, ids: Sequence[str], *, as_of: float | None = None
@@ -1387,6 +1406,7 @@ class BaseStore(ABC):
         diversity_limit: int = 2,
         as_of: float | None = None,
         allow_embedding: bool = True,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         """Asynchronously query stored chunks by text relevance using thread pool."""
         fn = partial(
@@ -1404,6 +1424,9 @@ class BaseStore(ABC):
             allow_embedding=allow_embedding,
             as_of=as_of,
         )
+        # Only when set: third-party ``query`` overrides predate ``access_filter``.
+        if access_filter is not None:
+            fn.keywords["access_filter"] = access_filter
         return await anyio.to_thread.run_sync(fn)
 
     async def async_emit_whisper(self, whisper: Whisper) -> None:

@@ -24,6 +24,7 @@ class FeedbackRow:
     retrieval_count: int
     caused_by: str | None = None
     dissent_count: int = 0
+    pipeline_id: str | None = None
 
 
 @dataclass
@@ -141,7 +142,13 @@ def compute_feedback_updates(
     # purely retrieval/dissent-driven propagation for attribution purposes.
     outcome_sourced_ancestors: set[str] = set()
     if propagation_factor > 0.0 and propagation_max_hops > 0:
-        parent_of = {row.chunk_id: row.caused_by for row in rows if row.caused_by}
+        # caused_by may name a chunk in another pipeline; credit never crosses.
+        pipeline_of = {row.chunk_id: row.pipeline_id for row in rows}
+        parent_of = {
+            row.chunk_id: row.caused_by
+            for row in rows
+            if row.caused_by and pipeline_of.get(row.caused_by) == row.pipeline_id
+        }
         for row in rows:
             delta = direct.get(row.chunk_id, 0.0)
             if delta == 0.0:
@@ -506,6 +513,10 @@ def rollup_reputation(
     neg: dict[str, float] = {}
     obs: dict[str, int] = {}
 
+    applied_pos: dict[str, float] = {}
+    applied_neg: dict[str, float] = {}
+    counted_chunks: set[str] = set()
+
     for entry in change_log:
         chunk_id = entry.get("chunk_id")
         if not isinstance(chunk_id, str):
@@ -519,23 +530,35 @@ def rollup_reputation(
         delta = new_trust - old_trust
         if delta > 0:
             pos[identity_id] = pos.get(identity_id, 0.0) + delta
+            applied_pos[chunk_id] = applied_pos.get(chunk_id, 0.0) + delta
         elif delta < 0:
             neg[identity_id] = neg.get(identity_id, 0.0) + (-delta)
+            applied_neg[chunk_id] = applied_neg.get(chunk_id, 0.0) + (-delta)
         else:
             continue
+        counted_chunks.add(chunk_id)
         obs[identity_id] = obs.get(identity_id, 0) + 1
 
-    # Fold raw outcome evidence into reputation even when the chunk trust did
-    # not move (e.g. already clamped at 1.0).
+    # Fold only the unapplied clamped remainder of outcome evidence into
+    # reputation so deltas already reflected in change_log are not double-counted.
     for chunk_id, oe_delta in outcome_evidence.items():
+        if oe_delta == 0.0:
+            continue
         identity_id = chunk_author.get(chunk_id)
         if identity_id is None:
             continue
         if oe_delta > 0:
-            pos[identity_id] = pos.get(identity_id, 0.0) + oe_delta
-        elif oe_delta < 0:
-            neg[identity_id] = neg.get(identity_id, 0.0) + (-oe_delta)
-        obs[identity_id] = obs.get(identity_id, 0) + 1
+            remainder = oe_delta - applied_pos.get(chunk_id, 0.0)
+            if remainder <= 0.0:
+                continue
+            pos[identity_id] = pos.get(identity_id, 0.0) + remainder
+        else:
+            remainder = (-oe_delta) - applied_neg.get(chunk_id, 0.0)
+            if remainder <= 0.0:
+                continue
+            neg[identity_id] = neg.get(identity_id, 0.0) + remainder
+        if chunk_id not in counted_chunks:
+            obs[identity_id] = obs.get(identity_id, 0) + 1
 
     updates: list[ReputationUpdate] = []
     for identity_id in sorted(obs):

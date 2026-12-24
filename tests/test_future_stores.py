@@ -83,7 +83,9 @@ class _FakeCursor:
         if "INSERT INTO" in normalized and "chunks (" in normalized:
             self._insert_chunk(params)
             return
-        if "SELECT * FROM" in normalized and "chunks WHERE" in normalized and "ORDER BY created_at DESC" in normalized:
+        if normalized.startswith("SELECT ") and "chunks WHERE" in normalized and "ORDER BY created_at DESC" in normalized:
+            if "AS vec_distance" in normalized:
+                params = params[1:]  # the query vector; the fake scores stored rows in Python
             self._rows = self._select_chunks(normalized, params, desc=True)
             return
         if "SELECT COUNT(*) AS count FROM" in normalized and "chunks WHERE" in normalized and "zone" in normalized:
@@ -99,6 +101,9 @@ class _FakeCursor:
             row = self._db.tombstones.get(str(params[0]))
             forgotten = row is not None and float(row["expires_at"]) >= float(params[1])
             self._rows = [{"?column?": 1}] if forgotten else []
+            return
+        if "chunk_aliases WHERE alias_id = %s" in normalized:
+            self._rows = []  # the fake never consolidates
             return
         if "DELETE FROM" in normalized and "chunks WHERE chunk_id = %s" in normalized:
             self._db.chunks.pop(str(params[0]), None)
@@ -192,6 +197,20 @@ class _FakeCursor:
             return
         if "SELECT model, COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd_total FROM" in normalized:
             self._rows = self._cost_group_rows("model", params)
+            return
+        if "SELECT dst_chunk_id FROM" in normalized and "chunk_edges" in normalized:
+            self._rows = []
+            return
+        if "SELECT chunk_id FROM" in normalized and "WHERE caused_by = %s" in normalized:
+            target_id = str(params[0])
+            self._rows = [
+                {"chunk_id": row["chunk_id"]}
+                for row in self._db.chunks.values()
+                if row.get("caused_by") == target_id and row.get("chunk_id") != target_id
+            ]
+            return
+        if "SELECT src_chunk_id AS chunk_id FROM" in normalized and "chunk_edges" in normalized:
+            self._rows = []
             return
         if "SELECT turn_id, pipeline_id, agent_id, model, input_tokens, output_tokens," in normalized:
             self._rows = self._recent_cost_rows(params)
@@ -470,7 +489,7 @@ class _FakeRedisClient:
         self.expirations: dict[str, int] = {}
 
     def hset(self, key: str, mapping: dict[str, str]) -> None:
-        self.hashes[key] = dict(mapping)
+        self.hashes.setdefault(key, {}).update(mapping)
 
     def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))

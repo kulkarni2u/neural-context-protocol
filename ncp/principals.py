@@ -107,7 +107,7 @@ ONTOLOGY_GLOBAL_NAMESPACE = "global"
 # Tools with no acting-agent argument and no pipeline_id, scoped by lookups
 # instead (documented so the catalog check can tell "reviewed" from "missed").
 LOOKUP_SCOPED_TOOLS = frozenset({
-    "ncp_overview", "ncp_get_decision",
+    "ncp_overview", "ncp_get_decision", "ncp_explain_chunk",
     # Static server metadata: no pipeline data, nothing to scope.
     "ncp_ontology_capabilities",
 })
@@ -313,6 +313,13 @@ def _str_or_none(value: object) -> str | None:
     return text if text else None
 
 
+# Set by ``check_call`` for pipeline-limited principals; see ``check_call``.
+VISIBLE_PIPELINES_ARG = "_visible_pipelines"
+_VISIBILITY_TOOLS = frozenset(
+    {"ncp_explain_chunk", "ncp_write_memory", "ncp_post_turn", "ncp_record_decision"}
+)
+
+
 class ToolAuthorizer:
     """Checks tool calls against a principal. Needs the store for lookups.
 
@@ -376,10 +383,28 @@ class ToolAuthorizer:
                     f"{existing.written_by!r}; only its author may overwrite it"
                 )
 
+    def _lookup_chunks_for_auth(self, chunk_ids: list[str]) -> list[Any]:
+        """Look up chunks including expired/superseded/tombstoned records when supported."""
+        if not chunk_ids:
+            return []
+        getter = getattr(self.store, "get_chunk_records_by_ids", None)
+        if callable(getter):
+            records = getter(chunk_ids)
+            return [
+                rec["chunk"]
+                for rec in records.values()
+                if isinstance(rec, dict) and rec.get("chunk") is not None
+            ]
+        return list(self.store.get_chunks_by_ids(chunk_ids))
+
     # -- entry points ----------------------------------------------------
 
     def check_call(self, principal: Principal, tool: str, arguments: dict[str, object]) -> dict[str, object]:
         args = dict(arguments)
+        # Trusted channel to the handlers: never taken from the caller.
+        args.pop(VISIBLE_PIPELINES_ARG, None)
+        if tool in _VISIBILITY_TOOLS and principal.pipelines is not None:
+            args[VISIBLE_PIPELINES_ARG] = sorted(principal.pipelines)
         for key, fill in IDENTITY_ARGS.get(tool, ()):
             self._bind(principal, args, key, fill=fill, where=tool)
         if tool in PIPELINE_SCOPED_TOOLS:
@@ -420,6 +445,7 @@ class ToolAuthorizer:
                 )
             self._check_chunk_id_not_foreign(principal, args.get("chunk_id"), where=tool)
             self._check_supersedes(principal, args.get("supersedes"))
+            self._check_edges(principal, args.get("edges"))
         elif tool == "ncp_post_turn":
             self._check_post_turn(principal, args)
         elif tool == "ncp_task":
@@ -468,11 +494,49 @@ class ToolAuthorizer:
         if principal.is_admin or _str_or_none(supersedes) is None:
             return
         for old in self.store.get_chunks_by_ids([str(supersedes)]):
+            # A chunk the principal may not see is treated like a missing id:
+            # raising would confirm it exists, and the store never supersedes
+            # across pipelines.
+            if getattr(old, "scope", "pipeline") != "global" and not principal.pipeline_allowed(old.pipeline_id):
+                continue
             if old.written_by != principal.agent_id:
                 raise AuthorizationError(
                     f"ncp_write_memory: supersedes {str(supersedes)!r} was written by {old.written_by!r}; "
                     "a principal may only supersede its own chunks"
                 )
+
+    def _check_edges(self, principal: Principal, edges: object) -> None:
+        if not isinstance(edges, list):
+            return
+        for index, item in enumerate(edges):
+            if not isinstance(item, dict):
+                continue
+            edge_type = _str_or_none(item.get("type"))
+            dst = _str_or_none(item.get("dst"))
+            if edge_type is None or dst is None:
+                continue
+            if edge_type == "supersedes":
+                self._check_supersedes(principal, dst)
+            if principal.pipelines is None or edge_type not in ("contradicts", "supersedes"):
+                continue
+            try:
+                chunks = self._lookup_chunks_for_auth([dst])
+            except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
+                raise AuthorizationError(
+                    f"ncp_write_memory: cannot verify edges[{index}] ({edge_type}) dst {dst!r}: {exc}"
+                ) from exc
+            for chunk in chunks:
+                # Only global-scope chunks are visible outside the principal's
+                # pipelines. Edges to hidden chunks are dropped silently by the
+                # store (it links one pipeline only): rejecting them would
+                # tell the caller that the id exists.
+                if getattr(chunk, "scope", "pipeline") != "global":
+                    continue
+                if not principal.pipeline_allowed(chunk.pipeline_id):
+                    raise AuthorizationError(
+                        f"ncp_write_memory: edges[{index}] ({edge_type}) dst {dst!r} is outside "
+                        f"the pipelines principal {principal.name!r} may access"
+                    )
 
     def _lookup_turn(self, turn_id: str) -> Any:
         try:

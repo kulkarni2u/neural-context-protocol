@@ -4,13 +4,54 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- pgvector deployments need `ncp migrate`: migration 022 changes
+  `outcomes.weight` and `outcomes.created_at` to `DOUBLE PRECISION` so epoch
+  timestamps keep sub-second precision. It rewrites the table under a 5s lock
+  timeout; restart running workers afterwards. Precision already lost in old
+  rows is not recovered. Migration 023 adds an index on `chunks.caused_by`.
+
+### Changed
+
+- A derived chunk (`caused_by` / `derived_from`) can no longer carry more
+  `base_trust` than its sources, or be `global` when a source is
+  pipeline-scoped. This applies at write time, when an edge or a forward
+  reference's target arrives later, and transitively to further descendants.
+  A `user_verified` chunk keeps its own trust and scope whatever its sources,
+  at write time and afterwards.
+- Batch `write_memory` caps `base_trust` by `src`, and an omitted value now
+  defaults to that cap instead of 0.7 (`user_verified` 0.95, `tool_result`
+  0.80). It also filters content and rejects the reserved skill-cache
+  identities and `src="skill_ref"`.
+- Consolidation no longer merges chunks of different `scope`, and repoints
+  `caused_by` / `derived_from` links from a merged chunk to the keeper,
+  reapplying the trust and scope bounds. Ids merged away cannot be written
+  again, and each dissenting identity is counted once.
+- `explain_chunk` follows merged chunks to their keeper.
+- The task-success benchmark gate requires `ncp >= plain_rag` (they tie at
+  1.00, so it is not evidence that NCP beats BM25), and the fan-in
+  provenance check now runs a real consolidation.
+
 ### Fixed
 
-- A write that is not `src="user_verified"` can no longer replace a
-  `user_verified` chunk, whether it uses `supersedes` or a `supersedes` edge.
-  Both chunks stay current, `ncp_write_memory` records a `contradicts` edge
-  and returns `supersede_refused`, and `BaseStore.supersede()` returns False
-  unless `override_verified=True` (used by `ncp refine apply`).
+- A pipeline-limited principal can no longer learn whether a chunk id exists
+  outside its pipelines through `ncp_explain_chunk`, or through `evidence_id`,
+  `caused_by`, `supersedes` or `edges` on a write: a hidden id behaves like an
+  unknown one. The same now holds for `ncp_record_decision` `caused_by` and
+  `ncp_post_turn` `result_ref`.
+- `ncp_fetch` without identity arguments gets a fresh budget each turn again,
+  even when `ncp_get_context` used a `session_id`.
+- pgvector hybrid and trust_recency retrieval no longer load stored vectors.
+- Third-party stores with the older `query` and `supersede` signatures work
+  again.
+- Failure attribution follows only evidence relations, resolves consolidation
+  aliases and ignores references that are not chunk ids.
+- `ncp explain --chunk` no longer interprets or crashes on markup in ids, and
+  shows the root-contradicted, cycle and max-depth flags.
+- `list_outcomes` works on Postgres, so failure reports are no longer empty.
+- Outcome and feedback credit no longer propagates along `caused_by` into
+  another pipeline.
 - `AsyncPgvectorStore.async_calibrate` now runs a writing pass in one
   transaction. Its advisory lock is transaction-scoped, and the pass used to
   read outcomes and reputation and write updates in separate transactions,
@@ -20,6 +61,11 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - `tests/test_calibration_concurrency.py` opens the async store before the
   concurrent passes. Lazy schema setup during live updates could make
   Postgres report a deadlock.
+- A write that is not `src="user_verified"` can no longer replace a
+  `user_verified` chunk, whether it uses `supersedes` or a `supersedes` edge.
+  Both chunks stay current, `ncp_write_memory` records a `contradicts` edge
+  and returns `supersede_refused`, and `BaseStore.supersede()` returns False
+  unless `override_verified=True` (used by `ncp refine apply`).
 - **`ncp handoff` failed when a provider's output resembled an earlier
   run's.** `complete_handoff` stored the raw output parts and the completion
   record through normal write-time dedup, which rejects near-duplicates of
@@ -31,6 +77,12 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- `ncp_skill` accepts `context_policy`.
+- `ncp_explain_chunk`, `ncp.api.explain_chunk` and `ncp explain --chunk
+  <id>`: read-only provenance and lineage walk for one chunk.
+- `[context_policies.<name>.access]` (`pipelines`, `min_trust`,
+  `require_verified`, `allowed_src`): filters chunks before ranking. Chunks it
+  rejects are reported by provenance walks as missing.
 - `ncp/task_watch.py`: `watch_tasks(store, notifier, agent_id, pipeline_id,
   task_ids, timeout, poll_interval)` blocks until a watched ledger task has
   progress or has ended. It reads `progress`/`result` whispers by `task_id`,

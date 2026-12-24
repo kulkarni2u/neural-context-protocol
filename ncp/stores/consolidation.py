@@ -37,13 +37,15 @@ _BM25_CLUSTER_MIN = 5  # use BM25 for clusters >= this size; SequenceMatcher bel
 
 
 def cluster_by_tags(chunks: list[SubconsciousChunk]) -> list[list[SubconsciousChunk]]:
-    """Group chunks into clusters by (layer, zone, pipeline_id).
+    """Group chunks into clusters by (layer, zone, pipeline_id, scope).
 
-    Only chunks within the same cluster are merge candidates.
+    Only chunks within the same cluster are merge candidates; including
+    ``scope`` prevents a ``pipeline``-scoped chunk from merging with a
+    ``global``-scoped chunk (P0-B MemoryPolicy invariant).
     """
-    buckets: dict[tuple[str, str, str | None], list[SubconsciousChunk]] = {}
+    buckets: dict[tuple[str, str, str | None, str], list[SubconsciousChunk]] = {}
     for chunk in chunks:
-        key = (chunk.layer, chunk.zone, chunk.pipeline_id)
+        key = (chunk.layer, chunk.zone, chunk.pipeline_id, chunk.scope)
         buckets.setdefault(key, []).append(chunk)
     return [group for group in buckets.values() if len(group) > 1]
 
@@ -90,6 +92,20 @@ def bm25_similarity(text_a: str, text_b: str, corpus_size: int) -> float:
 
 
 _bm25_similarity = bm25_similarity
+
+
+def merged_dissent_count(counts: dict[str, int], dissenters: dict[str, set[str]]) -> int:
+    """``dissent_count`` for a consolidation keeper.
+
+    ``counts`` and ``dissenters`` hold each merged chunk's counter and the
+    identities ``dissent_log`` records against it. An identity counts once
+    across the whole group, so dissenting against several near-duplicates cannot
+    stack penalties. Counts with no log row (anonymous dissent) are all kept.
+    """
+    logged = {cid: min(count, len(dissenters.get(cid, ()))) for cid, count in counts.items()}
+    unlogged = sum(counts.values()) - sum(logged.values())
+    identities: set[str] = set().union(*dissenters.values()) if dissenters else set()
+    return unlogged + min(sum(logged.values()), len(identities))
 
 
 def select_authoritative(candidates: list[SubconsciousChunk]) -> SubconsciousChunk:

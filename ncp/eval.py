@@ -38,13 +38,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import math
+import re
 import tempfile
+from typing import TYPE_CHECKING, Any, Literal
 
 from ncp.api import agent as make_agent
 from ncp.assembler import Assembler
 from ncp.stores.sqlite import SQLiteStore
 from ncp.tokens import estimate_tokens
 from ncp.types import BudgetContext, SubconsciousChunk
+
+if TYPE_CHECKING:
+    from ncp.provenance import ChunkExplanation
 
 __all__ = [
     "NEGATION_MARKERS",
@@ -57,6 +62,11 @@ __all__ = [
     "matched_budget_conditions",
     "PairedResult",
     "paired_comparison",
+    "FailureCategory",
+    "FailureAttribution",
+    "FailureReport",
+    "classify_outcome_failure",
+    "build_failure_report",
 ]
 
 
@@ -329,3 +339,204 @@ def paired_comparison(a: Sequence[float], b: Sequence[float]) -> PairedResult:
         tail = sum(math.comb(m, i) for i in range(k + 1)) / 2**m
         p = min(1.0, 2 * tail)
     return PairedResult(n, mean, low, high, wins, losses, ties, p)
+
+
+# ---------------------------------------------------------------------------
+# Failure-aware offline evaluation (P1-C)
+# ---------------------------------------------------------------------------
+
+FailureCategory = Literal[
+    "retrieval_miss",
+    "low_trust_source",
+    "contradicted_source",
+    "expired_or_superseded_source",
+    "missing_source",
+    "unattributed_failure",
+]
+
+
+# Relations along which a chunk's content rests on another. ``supersedes`` and
+# ``raw_ref`` point at replaced or unfiltered text, which is not evidence.
+_EVIDENCE_RELATIONS = frozenset({"caused_by", "evidence_id", "derived_from", "source_ref"})
+# ``evidence_id``/``source_refs`` are free-form (URLs, files, log ids). An id
+# with no trace in the store is only a missing chunk if NCP generated it.
+_GENERATED_CHUNK_ID = re.compile(r"(?:sub|raw)_[0-9a-f]{8,}")
+_LINEAGE_DEPTH = 32
+
+
+@dataclass(frozen=True)
+class FailureAttribution:
+    """Offline classification of a single failed ``OutcomeRecord``."""
+
+    outcome_id: str
+    turn_id: str | None
+    category: FailureCategory
+    chunk_ids: tuple[str, ...]
+    eval_source: str
+    detail: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "outcome_id": self.outcome_id,
+            "turn_id": self.turn_id,
+            "category": self.category,
+            "chunk_ids": list(self.chunk_ids),
+            "eval_source": self.eval_source,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class FailureReport:
+    """Aggregate offline report over recorded outcomes and chunk provenance."""
+
+    total_outcomes: int
+    success_count: int
+    failure_count: int
+    by_category: dict[str, int]
+    by_eval_source: dict[str, int]
+    attributions: tuple[FailureAttribution, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "total_outcomes": self.total_outcomes,
+            "success_count": self.success_count,
+            "failure_count": self.failure_count,
+            "by_category": dict(self.by_category),
+            "by_eval_source": dict(self.by_eval_source),
+            "attributions": [a.to_dict() for a in self.attributions],
+        }
+
+
+def classify_outcome_failure(
+    outcome: Any,
+    store: Any,
+    *,
+    now: float | None = None,
+    min_trust_threshold: float = 0.5,
+) -> FailureAttribution:
+    """Classify a failed ``OutcomeRecord`` using chunk lineage (offline-only).
+
+    Runs privileged (no ``access_filter``) over the local store so offline
+    operators can diagnose failures across expired, superseded, tombstoned,
+    contradicted, and low-trust ancestors.
+    """
+    from ncp.provenance import explain_chunk
+
+    chunk_ids = tuple(str(cid) for cid in getattr(outcome, "chunk_ids", ()))
+    outcome_id = str(getattr(outcome, "outcome_id", ""))
+    turn_id = getattr(outcome, "turn_id", None)
+    eval_source = str(getattr(outcome, "eval_source", "self_report"))
+
+    if not chunk_ids:
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="retrieval_miss",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail="failed outcome attributed no retrieved chunks",
+        )
+
+    explanations = [
+        explain_chunk(store, cid, max_depth=_LINEAGE_DEPTH, now=now, relations=_EVIDENCE_RELATIONS)
+        for cid in chunk_ids
+    ]
+
+    def _attribute(category: FailureCategory, detail: str) -> FailureAttribution:
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category=category,
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail=detail,
+        )
+
+    if any(_has_lost_source(exp) for exp in explanations):
+        return _attribute("missing_source", "one or more attributed chunks or their sources are missing or tombstoned")
+    # An edge reads "src contradicts dst": only the dst side is under dispute.
+    lineage = sorted({node.chunk_id for exp in explanations for node in exp.nodes if node.exists})
+    if lineage and store.get_chunk_edges(lineage, edge_types=["contradicts"], direction="in"):
+        return _attribute("contradicted_source", "attributed chunk or ancestor is contradicted")
+    if any(node.expired or node.superseded for exp in explanations for node in exp.nodes):
+        return _attribute("expired_or_superseded_source", "attributed chunk or ancestor is expired or superseded")
+    low_trust_ids = sorted(
+        {
+            node.chunk_id
+            for exp in explanations
+            for node in exp.nodes
+            if node.base_trust is not None and float(node.base_trust) < min_trust_threshold
+        }
+    )
+    if low_trust_ids:
+        return _attribute(
+            "low_trust_source",
+            f"attributed chunk(s) or ancestor(s) below trust threshold {min_trust_threshold}: {','.join(low_trust_ids)}",
+        )
+    if any(exp.max_depth_reached for exp in explanations):
+        return _attribute(
+            "unattributed_failure",
+            f"no cause found within lineage depth {_LINEAGE_DEPTH}; deeper ancestors were not checked",
+        )
+    return _attribute(
+        "unattributed_failure",
+        "attributed chunks were present, current, uncontradicted, and above trust threshold",
+    )
+
+
+def _has_lost_source(explanation: ChunkExplanation) -> bool:
+    """True if the chunk, or a chunk its evidence rests on, is gone."""
+    if not explanation.found:
+        return True
+    # These relations (and an alias) always name a chunk, unlike free-form refs.
+    chunk_refs = {
+        link.dst_chunk_id
+        for link in explanation.links
+        if link.relation in ("caused_by", "derived_from", "aliased_to")
+    }
+    return explanation.has_tombstoned_source or any(
+        not node.exists
+        and not node.aliased_to
+        and (node.chunk_id in chunk_refs or _GENERATED_CHUNK_ID.fullmatch(node.chunk_id) is not None)
+        for node in explanation.nodes[1:]
+    )
+
+
+def build_failure_report(
+    store: Any,
+    *,
+    outcomes: Sequence[Any] | None = None,
+    now: float | None = None,
+    min_trust_threshold: float = 0.5,
+    limit: int = 500,
+) -> FailureReport:
+    """Build an aggregate offline failure-attribution report from stored outcomes."""
+    records = list(outcomes) if outcomes is not None else list(store.list_outcomes(limit=limit))
+    success_count = 0
+    attributions: list[FailureAttribution] = []
+    by_category: dict[str, int] = {}
+    by_eval_source: dict[str, int] = {}
+
+    for rec in records:
+        if bool(getattr(rec, "success", False)):
+            success_count += 1
+            continue
+        attr = classify_outcome_failure(
+            rec,
+            store,
+            now=now,
+            min_trust_threshold=min_trust_threshold,
+        )
+        attributions.append(attr)
+        by_category[attr.category] = by_category.get(attr.category, 0) + 1
+        by_eval_source[attr.eval_source] = by_eval_source.get(attr.eval_source, 0) + 1
+
+    return FailureReport(
+        total_outcomes=len(records),
+        success_count=success_count,
+        failure_count=len(attributions),
+        by_category=dict(sorted(by_category.items())),
+        by_eval_source=dict(sorted(by_eval_source.items())),
+        attributions=tuple(attributions),
+    )

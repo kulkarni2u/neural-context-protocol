@@ -19,6 +19,17 @@ class MemoryCompileResult:
     reduction_ratio: float = 0.0
 
 
+_SRC_TRUST_CEILING: dict[str, float] = {
+    "user_verified": 0.95,
+    "tool_result": 0.80,
+    "synthesis": 0.70,
+    "agent_inferred": 0.60,
+    "subcon_retrieved": 0.55,
+    "skill_ref": 0.60,
+}
+_UNKNOWN_SRC_TRUST = 0.70
+
+
 def compile_memory(
     content: str,
     *,
@@ -29,8 +40,10 @@ def compile_memory(
     pipeline_id: str | None = None,
     chunk_type: ChunkType = "auto",
     max_atoms: int = 8,
+    verified: bool = False,
 ) -> MemoryCompileResult:
     filtered = filter_content(content, content_type=chunk_type)
+    src_ceiling = _SRC_TRUST_CEILING.get(src, _UNKNOWN_SRC_TRUST)
     source = SubconsciousChunk(
         layer="episodic",
         content=content.strip(),
@@ -38,9 +51,11 @@ def compile_memory(
         written_by=written_by,
         pipeline_id=pipeline_id,
         chunk_type=chunk_type,
-        base_trust=0.80,  # the tool_result default: raw caller text earns no more than its src tier
+        base_trust=min(0.80, src_ceiling),
+        verified=bool(verified),
     )
     atom_texts = _atom_texts(filtered.filtered, chunk_type=chunk_type, max_atoms=max_atoms)
+    atom_trust = min(0.70, src_ceiling)
     atoms = [
         SubconsciousChunk(
             layer=layer,
@@ -51,8 +66,9 @@ def compile_memory(
             chunk_type="prose",
             source_refs=[source.chunk_id],
             raw_ref=source.chunk_id,
-            base_trust=0.7,
+            base_trust=atom_trust,
             generation=1,
+            verified=bool(verified),
         )
         for text in atom_texts
     ]
@@ -80,6 +96,7 @@ def remember(
     layer: ChunkLayer = "semantic",
     src: ChunkSource = "synthesis",
     max_atoms: int = 8,
+    verified: bool = False,
 ) -> MemoryCompileResult:
     resolved_config = config or load_config()
     resolved_store = store or create_store(resolved_config)
@@ -90,6 +107,7 @@ def remember(
         written_by=written_by,
         pipeline_id=pipeline_id or dataset,
         max_atoms=max_atoms,
+        verified=verified,
     )
     resolved_store.write(result.source_chunk)
     for atom in result.atoms:
@@ -107,17 +125,25 @@ def recall(
     pipeline_id: str | None = None,
     k: int = 5,
     mode: str = "auto",
+    access_filter: object | None = None,
 ) -> list[SubconsciousChunk]:
     resolved_config = config or load_config()
     resolved_store = store or create_store(resolved_config)
     retrieval_mode = "hybrid" if mode in ("auto", "hybrid", "graph") else mode
-    return resolved_store.query(
+    extra: dict[str, object] = {}
+    if access_filter is not None:
+        extra["access_filter"] = access_filter
+    hits = resolved_store.query(
         query,
         k=k,
         layer="semantic",
         pipeline_id=pipeline_id,
         retrieval_mode=retrieval_mode,
+        **extra,
     )
+    if access_filter is not None:
+        hits = [c for c in hits if access_filter.allows_chunk(c)]  # type: ignore[attr-defined]
+    return hits
 
 
 def improve(

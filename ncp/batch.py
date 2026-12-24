@@ -4,8 +4,20 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable
 
+from ncp.chunker import filter_content
+from ncp.skill_cache import SKILL_AUTHOR_PREFIX, is_reserved_skill_identity
 from ncp.stores.base import BaseStore
 from ncp.types import SubconsciousChunk, Whisper
+
+_SRC_TRUST_CEILING: dict[str, float] = {
+    "user_verified": 0.95,
+    "tool_result": 0.80,
+    "synthesis": 0.70,
+    "agent_inferred": 0.60,
+    "subcon_retrieved": 0.55,
+    "skill_ref": 0.60,
+}
+_UNKNOWN_SRC_TRUST = 0.70
 
 
 def run_batch(
@@ -48,16 +60,38 @@ def _handle_write_memory(
     *,
     dry_run: bool,
 ) -> dict[str, Any]:
+    written_by = str(op.get("written_by", "batch_agent"))
+    src = str(op["src"])
+    chunk_id = op.get("chunk_id")
+    if is_reserved_skill_identity(
+        written_by=written_by,
+        chunk_id=None if chunk_id is None else str(chunk_id),
+    ):
+        raise ValueError(
+            f"batch write_memory rejected: written_by/chunk_id lies in the reserved skill-cache namespace "
+            f"({SKILL_AUTHOR_PREFIX!r} / 'skl_')"
+        )
+    if src == "skill_ref":
+        raise ValueError(
+            "batch write_memory rejected: src='skill_ref' is reserved for skill registration"
+        )
+    filtered = filter_content(str(op["content"]))
+    src_ceiling = _SRC_TRUST_CEILING.get(src, _UNKNOWN_SRC_TRUST)
+    if "base_trust" in op and op["base_trust"] is not None:
+        raw_trust = float(op["base_trust"])
+        base_trust = min(src_ceiling, max(0.0, raw_trust))
+    else:
+        base_trust = src_ceiling
     kwargs: dict[str, Any] = {
-        "content": op["content"],
+        "content": filtered.filtered,
         "layer": op["layer"],
-        "src": op["src"],
-        "written_by": op.get("written_by", "batch_agent"),
+        "src": src,
+        "written_by": written_by,
         "pipeline_id": op.get("pipeline_id"),
-        "base_trust": op.get("base_trust", 0.7),
+        "base_trust": base_trust,
     }
     if "chunk_id" in op:
-        kwargs["chunk_id"] = op["chunk_id"]
+        kwargs["chunk_id"] = chunk_id
     chunk = SubconsciousChunk(**kwargs)
     if dry_run:
         return {"op": "write_memory", "ok": True, "chunk_id": chunk.chunk_id, "written": False}

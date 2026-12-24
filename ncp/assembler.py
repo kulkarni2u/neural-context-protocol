@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
@@ -168,12 +168,14 @@ class Assembler:
         middleware: MiddlewarePipeline | None = None,
         config: NCPConfig | None = None,
         ontology: OntologyEnricher | None = None,
+        access_filter: Any | None = None,
     ) -> None:
         self.store = store
         # Opt-in graph enrichment hook. ``None`` (the default, and whenever the
         # ontology is disabled or resolves to off) keeps every step below
         # exactly the legacy path.
         self._ontology = ontology
+        self._access_filter = access_filter
         self.encoder = encoder or PidginEncoder(show_score=config.encoder_show_score if config else False)
         self._estimate_margin = config.estimate_margin if config else 1.0
         self.coherence = CoherenceChecker(store=store)
@@ -979,6 +981,8 @@ class Assembler:
                 continue
             if skip_agent is not None and record.agent_id == skip_agent:
                 continue
+            if self._access_filter is not None and not self._access_filter.allows_pipeline(record.pipeline_id):
+                continue
             records.append(record)
         if not records:
             return []
@@ -1000,18 +1004,19 @@ class Assembler:
                 base_trust=0.7,
                 generation=0,
             )
-            chunks.append(
-                SubconsciousChunk(
-                    chunk_id=f"recent_{record.turn_id}",
-                    layer="episodic",
-                    content=record.result,
-                    src="subcon_retrieved",
-                    pipeline_id=record.pipeline_id,
-                    written_by=record.agent_id,
-                    relevance=max(0.0, min(1.0, relevance)),
-                    age_seconds=age_seconds,
-                )
+            candidate = SubconsciousChunk(
+                chunk_id=f"recent_{record.turn_id}",
+                layer="episodic",
+                content=record.result,
+                src="subcon_retrieved",
+                pipeline_id=record.pipeline_id,
+                written_by=record.agent_id,
+                relevance=max(0.0, min(1.0, relevance)),
+                age_seconds=age_seconds,
             )
+            if self._access_filter is not None and not self._access_filter.allows_chunk(candidate):
+                continue
+            chunks.append(candidate)
         return chunks
 
     # ------------------------------------------------------------------
@@ -1042,7 +1047,9 @@ class Assembler:
             extra["diversity_limit"] = diversity_limit
         if as_of is not None:
             extra["as_of"] = as_of
-        return self.store.query(
+        if self._access_filter is not None:
+            extra["access_filter"] = self._access_filter
+        results = self.store.query(
             search_text,
             k=store_k,
             pipeline_id=conscious.pipeline_id,
@@ -1050,6 +1057,9 @@ class Assembler:
             fallback_to_trust_recency=self._fallback_to_trust_recency_enabled,
             **extra,
         )
+        if self._access_filter is not None:
+            results = [c for c in results if self._access_filter.allows_chunk(c)]
+        return results
 
     def _should_reduce_fanin(self, candidates: list[SubconsciousChunk]) -> bool:
         if self._reduce_fanin_enabled:
@@ -1089,6 +1099,8 @@ class Assembler:
             pipeline_id=conscious.pipeline_id,
             relevance=0.1,
         )
+        if self._access_filter is not None and not self._access_filter.allows_chunk(cold_chunk):
+            return []
         return [cold_chunk]
 
     # ------------------------------------------------------------------
@@ -1205,6 +1217,8 @@ class Assembler:
                 if neighbor.chunk_id in visited_ids:
                     continue
                 if neighbor.pipeline_id != hop_candidate_pipeline.get(neighbor.chunk_id):
+                    continue
+                if self._access_filter is not None and not self._access_filter.allows_chunk(neighbor):
                     continue
                 visited_ids.add(neighbor.chunk_id)
                 updated = neighbor.model_copy(update={"relevance": hop_candidates[neighbor.chunk_id]})

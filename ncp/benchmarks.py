@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from ncp.bench.baselines import (
     BaselineStrategy,
@@ -16,7 +18,9 @@ from ncp.bench.baselines import (
 from ncp.assembler import Assembler
 from ncp.api import agent
 from ncp.config import NCPConfig
+from ncp.context_policy import AccessFilter
 from ncp.costs import assembly_overhead, calculate_cost
+from ncp.memory_policy import assert_keeper_invariants
 from ncp.stores.consolidation import reduce_candidates
 from ncp.stores.sqlite import SQLiteStore
 from ncp.tokens import estimate_tokens, token_unit
@@ -634,6 +638,79 @@ def run_fanin_reduce_benchmark(
         round(same_topic_pairs / contradiction_count, 4) if contradiction_count else None
     )
 
+    # High-fan-in checks (next-phase matrix P1):
+    # 1. Concurrency: parallel writes from worker threads lose zero chunks (run-scoped ids).
+    run_nonce = uuid4().hex[:8]
+    conc_pipeline = f"{pipeline_id}_conc_{run_nonce}"
+    conc_count = min(16, max(4, workers // 2))
+    conc_ids = [f"fanin_conc_{run_nonce}_{i}" for i in range(conc_count)]
+
+    def _write_concurrent(idx: int) -> bool:
+        return store.write(
+            SubconsciousChunk(
+                chunk_id=conc_ids[idx],
+                layer="episodic",
+                content=f"concurrent fan-in worker {idx} nonce {run_nonce} marker {idx * 17}",
+                src="tool_result",
+                written_by=f"conc_worker_{idx}",
+                pipeline_id=conc_pipeline,
+                base_trust=0.75,
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        conc_results = list(pool.map(_write_concurrent, range(conc_count)))
+    conc_persisted = len(store.get_chunks_by_ids(conc_ids))
+    concurrency_ok = all(conc_results) and conc_persisted == conc_count
+
+    # 2. Provenance integrity: run a real consolidate() over seeded duplicates and
+    #    check every keeper against the pre-merge snapshot of its sources.
+    provenance = _check_consolidation_provenance(
+        store, pipeline_id=f"{pipeline_id}_prov_{run_nonce}", nonce=run_nonce
+    )
+    provenance_ok = bool(provenance["ok"])
+
+    # 3. Scoped retrieval: a global-scope foreign-pipeline chunk must surface without
+    #    AccessFilter (control) and AccessFilter(pipelines={pipeline_id}) must block it.
+    foreign_pipeline = f"{pipeline_id}_foreign_{run_nonce}"
+    foreign_id = f"fanin_foreign_global_{run_nonce}"
+    topic_query = " ".join(f"{t.topic} {t.claims[0]}" for t in _FANIN_TOPICS)
+    store.write(
+        SubconsciousChunk(
+            chunk_id=foreign_id,
+            layer="episodic",
+            content=f"{topic_query} foreign global secret leak",
+            src="user_verified",
+            base_trust=0.99,
+            verified=True,
+            written_by="foreign_worker",
+            pipeline_id=foreign_pipeline,
+            scope="global",
+        )
+    )
+    unscoped_hits = store.query(topic_query, k=max(4, k), pipeline_id=pipeline_id)
+    control_surfaced = any(c.chunk_id == foreign_id for c in unscoped_hits)
+    scoped_hits = store.query(
+        topic_query,
+        k=max(4, k),
+        pipeline_id=pipeline_id,
+        access_filter=AccessFilter(pipelines=frozenset({pipeline_id})),
+    )
+    foreign_leaked = any(
+        c.chunk_id == foreign_id or c.pipeline_id != pipeline_id for c in scoped_hits
+    )
+    scoped_retrieval_ok = control_surfaced and bool(scoped_hits) and not foreign_leaked
+
+    gate_checks = _fanin_gate_checks(
+        raw_dump_tokens=raw_dump_tokens,
+        reduced_tokens=reduced_tokens,
+        merged_count=reduced_result.fanin_merged_count,
+        wasted_duplicate_slots=wasted_duplicate_slots,
+        concurrency_ok=concurrency_ok,
+        provenance_ok=provenance_ok,
+        scoped_retrieval_ok=scoped_retrieval_ok,
+    )
+
     return {
         "benchmark": "fanin_reduce",
         "pipeline_id": pipeline_id,
@@ -672,6 +749,15 @@ def run_fanin_reduce_benchmark(
                 "fanin_dropped_malformed_count": reduced_result.fanin_dropped_malformed_count,
             },
         },
+        "checks": {
+            "concurrency": {"ok": concurrency_ok, "attempted": conc_count, "persisted": conc_persisted},
+            "provenance_integrity": provenance,
+            "scoped_retrieval": {
+                "ok": scoped_retrieval_ok,
+                "control_surfaced_without_filter": control_surfaced,
+                "foreign_leaked": foreign_leaked,
+            },
+        },
         "summary": {
             "token_reduction_vs_raw_dump": _reduction_ratio(raw_dump_tokens, reduced_tokens),
             "cost_reduction_usd_vs_raw_dump": round(raw_dump_cost - reduced_cost, 6),
@@ -683,10 +769,90 @@ def run_fanin_reduce_benchmark(
             "contradiction_same_topic_fraction": contradiction_same_topic_fraction,
             "merged_near_duplicates": reduced_result.fanin_merged_count,
             "malformed_dropped": reduced_result.fanin_dropped_malformed_count,
-            "pass": (
-                reduced_tokens < raw_dump_tokens
-                and reduced_result.fanin_merged_count > 0
-                and wasted_duplicate_slots > 0
-            ),
+            "concurrency_ok": concurrency_ok,
+            "provenance_integrity_ok": provenance_ok,
+            "scoped_retrieval_ok": scoped_retrieval_ok,
+            "gate_checks": gate_checks,
+            "pass": all(gate_checks.values()),
         },
     }
+
+
+def _fanin_gate_checks(
+    *,
+    raw_dump_tokens: int,
+    reduced_tokens: int,
+    merged_count: int,
+    wasted_duplicate_slots: int,
+    concurrency_ok: bool,
+    provenance_ok: bool,
+    scoped_retrieval_ok: bool,
+) -> dict[str, bool]:
+    """Named conditions of the fan-in pass gate; the benchmark passes iff all hold."""
+
+    return {
+        "reduced_below_raw_dump": reduced_tokens < raw_dump_tokens,
+        "reducer_merged": merged_count > 0,
+        "default_wastes_slots": wasted_duplicate_slots > 0,
+        "concurrency": concurrency_ok,
+        "provenance_integrity": provenance_ok,
+        "scoped_retrieval": scoped_retrieval_ok,
+    }
+
+
+# (layer, scope, base_trust, content). The global-scope row is the most trusted
+# near-duplicate of the two episodic pipeline rows, so a consolidation that
+# stopped isolating scope would pick it as keeper and fail the check.
+_PROVENANCE_SEEDS: list[tuple[str, str, float, str]] = [
+    ("semantic", "pipeline", 0.55, "The release branch is cut from main after the nightly suite passes."),
+    ("semantic", "pipeline", 0.70, "The release branch is cut from main after the nightly suite has passed."),
+    ("semantic", "pipeline", 0.85, "The release branch gets cut from main after the nightly suite passes."),
+    ("episodic", "pipeline", 0.60, "Queue workers drain in-flight jobs before the deploy script restarts them."),
+    ("episodic", "pipeline", 0.65, "Queue workers drain in-flight jobs before the deploy script restarts each one."),
+    ("episodic", "global", 0.95, "Queue workers drain in-flight jobs before a deploy script restarts them."),
+]
+
+
+def _check_consolidation_provenance(
+    store: SQLiteStore, *, pipeline_id: str, nonce: str
+) -> dict[str, object]:
+    """Consolidate a seeded duplicate set and verify no keeper gained authority.
+
+    Fails when nothing was merged, when a keeper exceeds the trust or widens
+    the scope of its pre-merge sources, or when a merged-away id has no alias
+    to its keeper.
+    """
+
+    seed_ids = [f"fanin_prov_{nonce}_{i}" for i in range(len(_PROVENANCE_SEEDS))]
+    for chunk_id, (layer, scope, trust, content) in zip(seed_ids, _PROVENANCE_SEEDS):
+        store.write(
+            SubconsciousChunk(
+                chunk_id=chunk_id,
+                layer=layer,
+                content=content,
+                src="tool_result",
+                written_by="prov_worker",
+                pipeline_id=pipeline_id,
+                base_trust=trust,
+                scope=scope,
+            ),
+            allow_duplicate=True,
+        )
+    before = {c.chunk_id: c for c in store.get_chunks_by_ids(seed_ids)}
+    report = store.consolidate(pipeline_id=pipeline_id)
+
+    ok = len(before) == len(seed_ids) and bool(report.merge_log)
+    merged_chunks = 0
+    for entry in report.merge_log:
+        kept, losers = str(entry["kept"]), [str(cid) for cid in entry["merged"]]
+        merged_chunks += len(losers)
+        keeper = store.get_chunks_by_ids([kept])
+        aliases = store.get_chunk_aliases_for(losers)
+        if not keeper or any(aliases.get(loser) != kept for loser in losers):
+            ok = False
+            continue
+        try:
+            assert_keeper_invariants(keeper[0], [before[cid] for cid in [kept, *losers]])
+        except (KeyError, ValueError):
+            ok = False
+    return {"ok": ok, "checked_clusters": len(report.merge_log), "merged_chunks": merged_chunks}

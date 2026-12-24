@@ -212,8 +212,8 @@ overrides it). The `core` profile advertises `ncp_get_context`,
 `standard` profile (the default) adds `ncp_record_outcome`,
 `ncp_record_decision`, `ncp_get_decision`, `ncp_compile_decision_query` and
 `ncp_wait_whispers` (unless `[notify].enabled = false`). The `full` profile
-additionally adds `ncp_overview`, `ncp_remember`, `ncp_recall` and
-`ncp_improve`, plus these conditional tools:
+additionally adds `ncp_overview`, `ncp_remember`, `ncp_recall`, `ncp_improve` and
+`ncp_explain_chunk`, plus these conditional tools:
 
 - `ncp_wait_whispers` — unless `[notify].enabled = false` (standard and full).
 - `ncp_task` — only in the `full` profile with `[tasks].enabled = true`.
@@ -712,6 +712,16 @@ curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
   `mean_output_tokens`, `note`.
 - `merge` — `src_problem_id`, `dst_problem_id`: the source becomes an alias and
   its attempts move to the destination; nothing is deleted.
+
+### ncp_explain_chunk — read-only provenance walk
+
+Follows `caused_by`, `evidence_id`, `raw_ref`, `supersedes`, `source_refs`, typed
+`ChunkEdge` rows, and `chunk_aliases` chains for a single `chunk_id` (full profile),
+reporting expired, superseded, tombstoned, contradicted, or missing nodes. A chunk
+the caller may not see (outside a pipeline-limited principal's pipelines, or rejected
+by the context policy) is reported exactly like an unknown id (`missing`), so
+`redacted` and `has_redacted_source` are always false.
+Optional `max_depth` (default `8`, max `32`) and `context_policy`.
 
 ### ncp_record_outcome — outcome with evaluation context
 

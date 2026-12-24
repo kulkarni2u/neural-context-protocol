@@ -133,7 +133,7 @@ def test_grounded_batch_claim_keeps_trust_and_provenance(tmp_path: Path) -> None
     store = SQLiteStore(tmp_path / "ncp.db")
     store.write(SubconsciousChunk(
         chunk_id="evidence_log", layer="episodic", content="ci log: 212 passed",
-        src="tool_result", pipeline_id=PIPELINE, written_by="ci",
+        src="tool_result", base_trust=0.80, pipeline_id=PIPELINE, written_by="ci",
     ))
     handlers = make_handlers(store, config=_config(tmp_path, require_grounded_high_trust=True))
 

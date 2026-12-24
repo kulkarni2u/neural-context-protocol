@@ -505,6 +505,7 @@ class SkillInfo:
     created_at: float
     scope: str = "global"
     pipeline_id: str | None = None
+    manifest_chunk_id: str | None = None
 
     @property
     def sections(self) -> int:
@@ -564,6 +565,7 @@ def _complete_manifest_rows(
                 created_at=float(row["created_at"]),
                 scope=str(row["scope"]),
                 pipeline_id=row.get("pipeline_id"),
+                manifest_chunk_id=str(row["chunk_id"]) if row.get("chunk_id") else None,
             )
         )
     out.sort(key=lambda info: info.created_at, reverse=True)
@@ -740,6 +742,7 @@ def recall_skills(
     store: BaseStore | None = None,
     config: NCPConfig | None = None,
     pipeline_id: str | None = None,
+    access_filter: object | None = None,
 ) -> list[SubconsciousChunk]:
     """Relevance-ranked retrieval over cached *reference* skill content.
 
@@ -762,13 +765,25 @@ def recall_skills(
     resolved_config = config or load_config()
     resolved_store = store or create_store(resolved_config)
     fetch_k = max(k, min(k * 3, 100))
-    hits = list(resolved_store.query(query, k=fetch_k, scope="global", zone="proven"))
+    extra: dict[str, object] = {}
+    if access_filter is not None:
+        extra["access_filter"] = access_filter
+    hits = list(resolved_store.query(query, k=fetch_k, scope="global", zone="proven", **extra))
     if pipeline_id:
         seen = {chunk.chunk_id for chunk in hits}
-        for chunk in resolved_store.query(query, k=fetch_k, scope="pipeline", pipeline_id=pipeline_id, zone="proven"):
+        for chunk in resolved_store.query(
+            query, k=fetch_k, scope="pipeline", pipeline_id=pipeline_id, zone="proven", **extra
+        ):
             if chunk.chunk_id not in seen:
                 hits.append(chunk)
-    return [chunk for chunk in hits if chunk.src == "skill_ref" and "kind:workflow" not in chunk.conditions][:k]
+    filtered = [
+        chunk
+        for chunk in hits
+        if chunk.src == "skill_ref" and "kind:workflow" not in chunk.conditions
+    ]
+    if access_filter is not None:
+        filtered = [chunk for chunk in filtered if access_filter.allows_chunk(chunk)]  # type: ignore[attr-defined]
+    return filtered[:k]
 
 
 _OUTLINE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")

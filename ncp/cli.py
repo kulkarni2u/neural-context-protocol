@@ -1075,9 +1075,65 @@ def cost_command(cwd: Path, pipeline_id: str | None, limit: int, json_output: bo
 @click.option("--cwd", type=click.Path(path_type=Path), default=Path.cwd)
 @click.option("--pipeline-id", default=None, help="Optional pipeline filter.")
 @click.option("--limit", default=5, show_default=True, type=click.IntRange(1, 20))
+@click.option("--chunk", "chunk_id", default=None, help="Explain provenance and lineage for a single chunk id.")
+@click.option("--max-depth", default=8, show_default=True, type=click.IntRange(0, 32), help="Max lineage walk depth (with --chunk).")
+@click.option("--context-policy", default=None, help="Optional named context policy for access redaction (with --chunk).")
 @click.option("--json", "--json-output", "json_output", is_flag=True, help="Emit machine-readable JSON instead of a narrative summary.")
-def explain_command(cwd: Path, pipeline_id: str | None, limit: int, json_output: bool) -> None:
-    """Explain the current NCP store state in a human-readable way."""
+def explain_command(
+    cwd: Path,
+    pipeline_id: str | None,
+    limit: int,
+    chunk_id: str | None,
+    max_depth: int,
+    context_policy: str | None,
+    json_output: bool,
+) -> None:
+    """Explain the current NCP store state (or one chunk's lineage with --chunk)."""
+
+    if chunk_id is not None:
+        try:
+            config = ncp.configure(cwd=cwd)
+            store = create_store(config)
+            lineage = ncp.api.explain_chunk(
+                chunk_id,
+                store=store,
+                config=config,
+                max_depth=max_depth,
+                context_policy=context_policy,
+            )
+        except (NCPStoreUnavailableError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if json_output:
+            console.print_json(data=lineage)
+            return
+        # Ids and other stored values are caller-controlled: print them as
+        # plain text, never as Rich markup or terminal control sequences.
+        def _plain(text: str) -> None:
+            safe = "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+            console.print(safe, markup=False, emoji=False, highlight=False, soft_wrap=True)
+
+        _plain(f"NCP Explain Chunk  chunk_id={chunk_id}  found={lineage['found']}")
+        _plain(
+            f"- root_sources={lineage['root_sources']} "
+            f"expired={lineage['has_expired_source']} "
+            f"superseded={lineage['has_superseded_source']} "
+            f"contradicted={lineage['has_contradicted_source']} "
+            f"tombstoned={lineage['has_tombstoned_source']} "
+            f"missing={lineage['has_missing_source']} "
+            f"redacted={lineage['has_redacted_source']}"
+        )
+        _plain(
+            f"- root_contradicted={lineage['root_contradicted']} "
+            f"cycle_detected={lineage['cycle_detected']} "
+            f"max_depth_reached={lineage['max_depth_reached']}"
+        )
+        for node in lineage["nodes"]:
+            flags = ",".join(node["flags"]) or "ok"
+            _plain(
+                f"  {'  ' * int(node['depth'])}{node['chunk_id']} "
+                f"src={node['src']} trust={node['base_trust']} scope={node['scope']} [{flags}]"
+            )
+        return
 
     try:
         config = ncp.configure(cwd=cwd)
@@ -3151,8 +3207,10 @@ def precedents_command(
             "Provide a text QUERY, or a typed filter such as --schema-id / --slot."
         )
 
+    store_type = "configured"
     try:
         config = ncp.configure(cwd=cwd)
+        store_type = config.store_type
         if typed:
             store = _resolve_reporting_store(config, "precedents", "query_decisions")
             decisions = store.query_decisions(
@@ -3209,6 +3267,10 @@ def precedents_command(
             tags=list(tags) if tags else None,
             outcome=outcome,
         )
+    except NotImplementedError as exc:
+        raise click.ClickException(
+            f"`ncp precedents` is not supported by the configured {store_type} backend yet."
+        ) from exc
     except NCPStoreUnavailableError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -3270,10 +3332,16 @@ def trust_drift_command(cwd: Path, pipeline_id: str | None, top_k: int, json_out
 
     from rich.panel import Panel
 
+    store_type = "configured"
     try:
         config = ncp.configure(cwd=cwd)
+        store_type = config.store_type
         store = _resolve_reporting_store(config, "trust-drift", "trust_drift_data")
         data = store.trust_drift_data(pipeline_id=pipeline_id, top_k=top_k)
+    except NotImplementedError as exc:
+        raise click.ClickException(
+            f"`ncp trust-drift` is not supported by the configured {store_type} backend yet."
+        ) from exc
     except NCPStoreUnavailableError as exc:
         raise click.ClickException(str(exc)) from exc
 

@@ -144,12 +144,12 @@ async def test_async_vector_query_uses_cosine_operator() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Slice 1d: SET LOCAL ivfflat.probes fires before SELECT
+# Slice 1d: set_config('ivfflat.probes', ...) fires before SELECT
 # ---------------------------------------------------------------------------
 
 @pytest.mark.anyio
 async def test_async_vector_sets_ivfflat_probes() -> None:
-    """async_query vector mode must SET LOCAL ivfflat.probes before SELECT."""
+    """async_query vector mode must configure ivfflat.probes before SELECT."""
     pool = _make_async_pool()
     store = _make_store(pool, ivfflat_probes=15)
 
@@ -164,10 +164,11 @@ async def test_async_vector_sets_ivfflat_probes() -> None:
         c for c in pool._cur.execute.call_args_list
         if "ivfflat.probes" in str(c[0][0])
     ]
-    assert probes_calls, "SET LOCAL ivfflat.probes must be called in vector mode"
+    assert probes_calls, "set_config('ivfflat.probes', ...) must be called in vector mode"
+    assert "set_config('ivfflat.probes'" in str(probes_calls[0][0][0])
     params = probes_calls[0][0][1]
-    assert 15 in params or (15,) == params, (
-        f"ivfflat.probes must be set to 15, got params={params}"
+    assert "15" in params or ("15",) == params, (
+        f"ivfflat.probes must be set to '15', got params={params}"
     )
 
 

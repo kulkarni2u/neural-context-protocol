@@ -22,7 +22,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ncp.config import NCPConfig
-from ncp.types import ChunkEdgeType
+from ncp.types import ChunkEdgeType, ChunkSource, SubconsciousChunk
 
 
 class ContextPolicyError(ValueError):
@@ -35,6 +35,120 @@ class UnknownContextPolicyError(ContextPolicyError):
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+
+
+class AccessPolicy(_StrictModel):
+    """Authorization-scope access rules compiled to a pre-ranking filter."""
+
+    pipelines: list[str] | None = None
+    min_trust: float | None = Field(default=None, ge=0.0, le=1.0)
+    require_verified: bool | None = None
+    allowed_src: list[ChunkSource] | None = None
+
+    @field_validator("pipelines")
+    @classmethod
+    def _normalize_pipelines(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("pipelines must list at least one pipeline id")
+        for item in value:
+            if not item or not item.strip():
+                raise ValueError("pipelines entries must be non-empty strings")
+        return sorted(set(value))
+
+    @field_validator("allowed_src")
+    @classmethod
+    def _normalize_allowed_src(cls, value: list[ChunkSource] | None) -> list[ChunkSource] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("allowed_src must list at least one chunk source")
+        return sorted(set(value))
+
+
+@dataclass(frozen=True, slots=True)
+class AccessFilter:
+    """Deterministic pre-ranking access predicate compiled from ``AccessPolicy``."""
+
+    pipelines: frozenset[str] | None = None
+    min_trust: float | None = None
+    require_verified: bool = False
+    allowed_src: frozenset[ChunkSource] | None = None
+
+    def allows_pipeline(self, pipeline_id: str | None) -> bool:
+        """True if ``pipeline_id`` is allowed by this filter."""
+        if self.pipelines is None:
+            return True
+        return pipeline_id is not None and pipeline_id in self.pipelines
+
+    def allows_chunk(self, chunk: SubconsciousChunk) -> bool:
+        """True if ``chunk`` passes every configured access constraint."""
+        if not self.allows_pipeline(chunk.pipeline_id):
+            return False
+        if self.min_trust is not None and float(chunk.base_trust) < self.min_trust:
+            return False
+        if self.require_verified and not bool(chunk.verified):
+            return False
+        if self.allowed_src is not None and chunk.src not in self.allowed_src:
+            return False
+        return True
+
+    def sql_clauses(
+        self,
+        *,
+        placeholder: str = "?",
+        table_prefix: str = "",
+    ) -> tuple[list[str], list[object]]:
+        """Compile to parameterized SQL WHERE clauses matching ``allows_chunk``."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if self.pipelines is not None:
+            ordered = sorted(self.pipelines)
+            placeholders = ", ".join([placeholder] * len(ordered))
+            clauses.append(f"{table_prefix}pipeline_id IN ({placeholders})")
+            params.extend(ordered)
+        if self.min_trust is not None:
+            clauses.append(f"{table_prefix}base_trust >= {placeholder}")
+            params.append(float(self.min_trust))
+        if self.require_verified:
+            clauses.append(f"{table_prefix}verified = {placeholder}")
+            params.append(1 if placeholder == "?" else True)
+        if self.allowed_src is not None:
+            ordered_src = sorted(self.allowed_src)
+            placeholders = ", ".join([placeholder] * len(ordered_src))
+            clauses.append(f"{table_prefix}src IN ({placeholders})")
+            params.extend(ordered_src)
+        return clauses, params
+
+    def describe(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.pipelines is not None:
+            out["pipelines"] = sorted(self.pipelines)
+        if self.min_trust is not None:
+            out["min_trust"] = self.min_trust
+        if self.require_verified:
+            out["require_verified"] = True
+        if self.allowed_src is not None:
+            out["allowed_src"] = sorted(self.allowed_src)
+        return out
+
+
+def compile_access_filter(policy: AccessPolicy) -> AccessFilter | None:
+    """Compile an ``AccessPolicy`` to an ``AccessFilter``, or ``None`` if empty."""
+    if (
+        policy.pipelines is None
+        and policy.min_trust is None
+        and not policy.require_verified
+        and policy.allowed_src is None
+    ):
+        return None
+    return AccessFilter(
+        pipelines=frozenset(policy.pipelines) if policy.pipelines is not None else None,
+        min_trust=policy.min_trust,
+        require_verified=bool(policy.require_verified),
+        allowed_src=frozenset(policy.allowed_src) if policy.allowed_src is not None else None,
+    )
 
 
 class RetrievalPolicy(_StrictModel):
@@ -90,11 +204,12 @@ class ContextPolicy(_StrictModel):
     retrieval: RetrievalPolicy = Field(default_factory=RetrievalPolicy)
     budget: BudgetPolicy = Field(default_factory=BudgetPolicy)
     distillation: DistillationPolicy = Field(default_factory=DistillationPolicy)
+    access: AccessPolicy = Field(default_factory=AccessPolicy)
 
     def overrides(self) -> dict[str, dict[str, Any]]:
         """Explicit (non-None) overrides per config section, deep-copied."""
         out: dict[str, dict[str, Any]] = {}
-        for section in ("retrieval", "budget", "distillation"):
+        for section in ("retrieval", "budget", "distillation", "access"):
             body = getattr(self, section).model_dump(exclude_none=True)
             if body:
                 out[section] = body
@@ -116,6 +231,7 @@ class ContextPolicyIdentity:
 class ResolvedContextPolicy:
     config: NCPConfig
     identity: ContextPolicyIdentity | None
+    access_filter: AccessFilter | None = None
 
     def cap_max_tokens(self, max_tokens: int | None) -> int | None:
         """Cap an explicit request budget at ``budget.max_tokens_per_call``.
@@ -137,6 +253,8 @@ class ResolvedContextPolicy:
             "sha256": self.identity.sha256,
             "max_tokens_cap": self.config.max_tokens_per_call,
         }
+        if self.access_filter is not None:
+            block["access"] = self.access_filter.describe()
         if requested_max_tokens is not None and requested_max_tokens > self.config.max_tokens_per_call:
             block["max_tokens_capped_from"] = requested_max_tokens
         return block
@@ -265,13 +383,16 @@ def resolve_context_policy(config: NCPConfig, name: str | None = None) -> Resolv
 
     values = copy.deepcopy(config.values)
     for section, body in policy.overrides().items():
+        if section == "access":
+            continue
         target = values.setdefault(section, {})
         if not isinstance(target, dict):
             raise ContextPolicyError(f"Deployment {section} must be a table")
         target.update(body)
     _validate_budget(values)
 
+    access_filter = compile_access_filter(policy.access)
     digest = hashlib.sha256(policy.canonical_json().encode("utf-8")).hexdigest()
     identity = ContextPolicyIdentity(name=policy.name, version=policy.version, sha256=digest)
     effective = NCPConfig(values=values, project_root=Path(config.project_root))
-    return ResolvedContextPolicy(config=effective, identity=identity)
+    return ResolvedContextPolicy(config=effective, identity=identity, access_filter=access_filter)

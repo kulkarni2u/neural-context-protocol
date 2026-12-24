@@ -322,16 +322,14 @@ class RedisCoordination:
             # Revert the over-limit claim so fetch_count doesn't keep
             # climbing past max_fetches on repeated rejected attempts.
             client.hincrby(key, "fetch_count", -1)
-            raise ValueError("ncp_fetch limit reached: max 3 per session")
-        existing_pipeline = client.hgetall(key).get("pipeline_id") or None
-        resolved_pipeline = pipeline_id if pipeline_id is not None else existing_pipeline
-        client.hset(
-            key,
-            mapping={
-                "fetch_count": str(updated),
-                "pipeline_id": resolved_pipeline or "",
-            },
-        )
+            raise ValueError(f"ncp_fetch limit reached: max {max_fetches} per session")
+        if pipeline_id is not None:
+            client.hset(key, mapping={"pipeline_id": pipeline_id})
+            resolved_pipeline: str | None = pipeline_id
+        else:
+            # hsetnx: never replace a pipeline_id another caller just stored.
+            client.hsetnx(key, "pipeline_id", "")
+            resolved_pipeline = client.hgetall(key).get("pipeline_id") or None
         client.expire(key, ttl_seconds)
         return updated, resolved_pipeline
 

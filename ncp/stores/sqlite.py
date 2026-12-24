@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from ncp.config import NCPConfig
+from ncp.memory_policy import SourceAuthority, clamp_chunk_to_sources
 from ncp.stores.base import (
     BaseStore,
     FORGET_TOMBSTONE_EXPIRES_AT,
@@ -40,6 +41,7 @@ from ncp.stores.consolidation import (
     cluster_by_tags,
     find_merge_candidates,
     is_near_duplicate,
+    merged_dissent_count,
     split_current_and_historical,
 )
 from ncp.stores.graph import (
@@ -47,6 +49,7 @@ from ncp.stores.graph import (
     infer_edges_for_chunk,
     may_supersede,
     parse_supersedes_ids,
+    edge_target_hidden,
     resolve_caused_by_fallback,
 )
 from ncp.stores.retrieval import (
@@ -240,6 +243,8 @@ CREATE TABLE IF NOT EXISTS cost_log (
 CREATE INDEX IF NOT EXISTS idx_chunks_pipeline ON chunks(pipeline_id, scope, zone);
 CREATE INDEX IF NOT EXISTS idx_chunks_layer ON chunks(layer);
 CREATE INDEX IF NOT EXISTS idx_chunks_created ON chunks(created_at);
+-- Every write looks up its derivation children by caused_by.
+CREATE INDEX IF NOT EXISTS idx_chunks_caused_by ON chunks(caused_by) WHERE caused_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_whispers_target ON whispers(target, expires_at);
 CREATE INDEX IF NOT EXISTS idx_whispers_pipeline ON whispers(pipeline_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_whisper_deliveries_agent ON whisper_deliveries(agent_id, whisper_id);
@@ -624,6 +629,7 @@ class SQLiteStore(BaseStore):
         "improvement_problems",
         "improvement_attempts",
         "idx_chunks_expiry",
+        "idx_chunks_caused_by",
         "idx_turns_expires",
         "idx_tombstones_expires",
         "idx_whispers_expires",
@@ -772,13 +778,15 @@ class SQLiteStore(BaseStore):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._soft_gc(connection)
-            if self._is_forgotten(connection, chunk.chunk_id):
+            if self._is_forgotten(connection, chunk.chunk_id) or self._is_merged_away(
+                connection, chunk.chunk_id
+            ):
                 return False
             self._assert_src_immutable(connection, chunk)
             if not allow_duplicate and self._is_duplicate(connection, chunk):
                 return False
             backfilled_edges = backfill_edges_for_chunk(chunk)
-            self._assert_edge_targets_owned(connection, chunk, backfilled_edges)
+            chunk = self._assert_edge_targets_owned(connection, chunk, backfilled_edges)
             connection.execute(
                 """
                 INSERT INTO chunks (
@@ -857,6 +865,7 @@ class SQLiteStore(BaseStore):
                 allowed = self._filter_edges_by_pipeline_ownership(connection, backfilled_edges)
                 if allowed:
                     self._upsert_chunk_edges(connection, allowed)
+            self._clamp_forward_derivation_children(connection, chunk.chunk_id)
             if self.config is not None and self.config.infer_edges:
                 inferred_edges = infer_edges_for_chunk(
                     chunk,
@@ -938,6 +947,7 @@ class SQLiteStore(BaseStore):
         fallback_to_trust_recency: bool = False,
         as_of: float | None = None,
         allow_embedding: bool = True,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         _VALID_RETRIEVAL_MODES = ("hybrid", "trust_recency", "vector")
         if retrieval_mode not in _VALID_RETRIEVAL_MODES:
@@ -970,6 +980,7 @@ class SQLiteStore(BaseStore):
                 scope=scope,
                 zone=zone,
                 as_of=as_of,
+                access_filter=access_filter,
             )
             if not rows:
                 return []
@@ -1060,6 +1071,7 @@ class SQLiteStore(BaseStore):
                     scope=scope,
                     zone=zone,
                     as_of=as_of,
+                    access_filter=access_filter,
                 ):
                     age_seconds = max(0.0, now - float(row["created_at"]))
                     hybrid_score = policy.score(
@@ -1091,7 +1103,7 @@ class SQLiteStore(BaseStore):
                     age_seconds = max(0.0, now - float(row["created_at"]))
                     score = policy.score_no_bm25(
                         age_seconds=age_seconds,
-                        base_trust=float(row["base_trust"]),
+                        base_trust=_bt(row),
                         generation=int(row["generation"]),
                         written_at_drift=float(row["written_at_drift"]) if row["written_at_drift"] is not None else 0.0,
                     )
@@ -2044,6 +2056,60 @@ class SQLiteStore(BaseStore):
             ).fetchall()
         return [self._row_to_chunk(row) for row in rows]
 
+    def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" * len(unique_ids))
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as connection:
+            tomb_rows = connection.execute(
+                f"SELECT chunk_id FROM tombstones WHERE chunk_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            tombstoned_ids = {str(r["chunk_id"]) for r in tomb_rows}
+            rows = connection.execute(
+                f"SELECT * FROM chunks WHERE chunk_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+        for row in rows:
+            chunk = self._row_to_chunk(row)
+            out[chunk.chunk_id] = {
+                "chunk": chunk,
+                "tombstoned": chunk.chunk_id in tombstoned_ids,
+            }
+        for cid in tombstoned_ids:
+            out.setdefault(cid, {"chunk": None, "tombstoned": True})
+        return out
+
+    def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        aliases: dict[str, str] = {}
+        with self._connect() as connection:
+            frontier = list(unique_ids)
+            seen: set[str] = set()
+            for _ in range(MAX_ALIAS_DEPTH):
+                if not frontier:
+                    break
+                seen.update(frontier)
+                ph = ",".join("?" * len(frontier))
+                rows = connection.execute(
+                    f"SELECT alias_id, target_id FROM chunk_aliases"
+                    f" WHERE alias_id IN ({ph})",
+                    frontier,
+                ).fetchall()
+                next_frontier: list[str] = []
+                for row in rows:
+                    loser = str(row["alias_id"])
+                    keeper = str(row["target_id"])
+                    aliases[loser] = keeper
+                    if keeper not in seen:
+                        next_frontier.append(keeper)
+                frontier = next_frontier
+        return aliases
+
     @staticmethod
     def _upsert_chunk_edges(connection: sqlite3.Connection, edges: Sequence[ChunkEdge]) -> int:
         for edge in edges:
@@ -2085,7 +2151,140 @@ class SQLiteStore(BaseStore):
             allowed = self._filter_edges_by_pipeline_ownership(connection, edges)
             if not allowed:
                 return 0
-            return self._upsert_chunk_edges(connection, allowed)
+            count = self._upsert_chunk_edges(connection, allowed)
+            deriv_src_ids = [
+                edge.src_chunk_id
+                for edge in allowed
+                if edge.edge_type in {"caused_by", "derived_from"}
+            ]
+            if deriv_src_ids:
+                self._reclamp_derivation_for_chunks(connection, deriv_src_ids)
+            return count
+
+    @staticmethod
+    def _reclamp_derivation_for_chunks(
+        connection: sqlite3.Connection,
+        chunk_ids: Sequence[str],
+    ) -> None:
+        """Apply trust/scope ceilings, then follow lowered chunks to their children.
+
+        A chunk is revisited only after a parent was lowered, and values only
+        ever decrease, so this terminates on derivation cycles.
+        """
+        pending = list(chunk_ids)
+        while pending:
+            changed = SQLiteStore._reclamp_derivation_once(connection, pending)
+            pending = [
+                child
+                for parent in changed
+                for child in SQLiteStore._derivation_children(connection, parent)
+            ]
+
+    @staticmethod
+    def _reclamp_derivation_once(
+        connection: sqlite3.Connection,
+        chunk_ids: Sequence[str],
+    ) -> list[str]:
+        """One clamping pass; returns the ids whose trust or scope was lowered."""
+        from ncp.memory_policy import enforce_derivation_invariants
+
+        unique_ids = list(dict.fromkeys(cid for cid in chunk_ids if cid))
+        if not unique_ids:
+            return []
+        ph = ",".join("?" * len(unique_ids))
+        child_rows = connection.execute(
+            f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by, src"
+            f" FROM chunks WHERE chunk_id IN ({ph})",
+            unique_ids,
+        ).fetchall()
+        if not child_rows:
+            return []
+        edge_rows = connection.execute(
+            f"SELECT src_chunk_id, dst_chunk_id FROM chunk_edges"
+            f" WHERE src_chunk_id IN ({ph}) AND edge_type IN ('caused_by', 'derived_from')",
+            unique_ids,
+        ).fetchall()
+        targets_by_child: dict[str, set[str]] = {}
+        all_targets: set[str] = set()
+        for row in child_rows:
+            cid = str(row["chunk_id"])
+            if row["caused_by"] and str(row["caused_by"]) != cid:
+                t = str(row["caused_by"])
+                targets_by_child.setdefault(cid, set()).add(t)
+                all_targets.add(t)
+        for row in edge_rows:
+            src, dst = str(row["src_chunk_id"]), str(row["dst_chunk_id"])
+            if dst != src:
+                targets_by_child.setdefault(src, set()).add(dst)
+                all_targets.add(dst)
+        if not all_targets:
+            return []
+        tph = ",".join("?" * len(all_targets))
+        target_rows = connection.execute(
+            f"SELECT chunk_id, pipeline_id, base_trust, scope FROM chunks WHERE chunk_id IN ({tph})",
+            list(all_targets),
+        ).fetchall()
+        target_map = {str(r["chunk_id"]): r for r in target_rows}
+        changed: list[str] = []
+        for child in child_rows:
+            cid = str(child["chunk_id"])
+            if str(child["src"]) == "user_verified":
+                continue  # human-verified: never lowered by a later write
+            tids = targets_by_child.get(cid)
+            if not tids:
+                continue
+            sources = [
+                SourceAuthority(
+                    chunk_id=tid,
+                    base_trust=float(target_map[tid]["base_trust"]),
+                    scope="global" if str(target_map[tid]["scope"]) == "global" else "pipeline",
+                )
+                for tid in tids
+                if tid in target_map and target_map[tid]["pipeline_id"] == child["pipeline_id"]
+            ]
+            if not sources:
+                continue
+            outcome = enforce_derivation_invariants(
+                base_trust=float(child["base_trust"]),
+                scope="global" if str(child["scope"]) == "global" else "pipeline",
+                sources=sources,
+            )
+            if outcome.clamped_trust or outcome.clamped_scope:
+                connection.execute(
+                    "UPDATE chunks SET base_trust = ?, scope = ? WHERE chunk_id = ?",
+                    (outcome.base_trust, outcome.scope, cid),
+                )
+                changed.append(cid)
+        return changed
+
+    @staticmethod
+    def _derivation_children(
+        connection: sqlite3.Connection,
+        target_chunk_id: str,
+    ) -> list[str]:
+        """Chunks that derive from ``target_chunk_id`` (scalar or typed edge)."""
+        scalar_children = connection.execute(
+            "SELECT chunk_id FROM chunks WHERE caused_by = ? AND chunk_id != ?",
+            (target_chunk_id, target_chunk_id),
+        ).fetchall()
+        edge_children = connection.execute(
+            "SELECT src_chunk_id AS chunk_id FROM chunk_edges"
+            " WHERE dst_chunk_id = ? AND src_chunk_id != ?"
+            " AND edge_type IN ('caused_by', 'derived_from')",
+            (target_chunk_id, target_chunk_id),
+        ).fetchall()
+        child_ids = [str(r["chunk_id"]) for r in (*scalar_children, *edge_children)]
+        return child_ids
+
+    def _clamp_forward_derivation_children(
+        self,
+        connection: sqlite3.Connection,
+        target_chunk_id: str,
+    ) -> None:
+        """Clamp pre-existing children that forward-referenced ``target_chunk_id``."""
+        child_ids = self._derivation_children(connection, target_chunk_id)
+        if child_ids:
+            self._reclamp_derivation_for_chunks(connection, child_ids)
 
     @staticmethod
     def _filter_edges_by_pipeline_ownership(
@@ -2111,28 +2310,59 @@ class SQLiteStore(BaseStore):
         connection: sqlite3.Connection,
         chunk: SubconsciousChunk,
         edges: Sequence[ChunkEdge],
-    ) -> None:
-        """Reject scalar graph references to existing chunks in another pipeline.
+    ) -> SubconsciousChunk:
+        """Reject scalar graph references to existing chunks in another pipeline
+        and clamp derived chunks to their ``caused_by``/``derived_from`` source
+        bounds — including pre-existing outgoing edges on rewrite (P0-B).
 
         Missing targets remain valid forward references. The write-time edge
         mirror is created only once both endpoints exist in the same pipeline,
         while the assembler independently enforces the boundary for legacy
         dangling scalars that later resolve across pipelines.
         """
-        target_ids = list({edge.dst_chunk_id for edge in edges})
+        existing_deriv_rows = connection.execute(
+            "SELECT dst_chunk_id FROM chunk_edges"
+            " WHERE src_chunk_id = ? AND edge_type IN ('caused_by', 'derived_from')",
+            (chunk.chunk_id,),
+        ).fetchall()
+        existing_deriv_ids = {
+            str(r["dst_chunk_id"])
+            for r in existing_deriv_rows
+            if str(r["dst_chunk_id"]) != chunk.chunk_id
+        }
+        derivation_ids = {
+            edge.dst_chunk_id for edge in edges if edge.edge_type in {"caused_by", "derived_from"}
+        } | existing_deriv_ids
+        target_ids = list({edge.dst_chunk_id for edge in edges} | existing_deriv_ids)
         if not target_ids:
-            return
+            return chunk
         placeholders = ",".join("?" * len(target_ids))
         rows = connection.execute(
-            f"SELECT chunk_id, pipeline_id FROM chunks WHERE chunk_id IN ({placeholders})",
+            f"SELECT chunk_id, pipeline_id, base_trust, scope FROM chunks WHERE chunk_id IN ({placeholders})",
             target_ids,
         ).fetchall()
+        ownership_ids = {edge.dst_chunk_id for edge in edges}
+        derivation_sources: list[SourceAuthority] = []
         for row in rows:
-            if row["pipeline_id"] != chunk.pipeline_id:
+            row_id = str(row["chunk_id"])
+            if row_id in ownership_ids and row["pipeline_id"] != chunk.pipeline_id:
+                if edge_target_hidden(row["pipeline_id"], row["scope"]):
+                    continue  # same result as a missing target
                 raise ValueError(
                     "edge target pipeline mismatch for "
                     f"chunk_id={chunk.chunk_id}: target={row['chunk_id']}"
                 )
+            if row_id in derivation_ids and row["pipeline_id"] == chunk.pipeline_id:
+                derivation_sources.append(
+                    SourceAuthority(
+                        chunk_id=row_id,
+                        base_trust=float(row["base_trust"]),
+                        scope="global" if str(row["scope"]) == "global" else "pipeline",
+                    )
+                )
+        if derivation_sources:
+            chunk, _ = clamp_chunk_to_sources(chunk, derivation_sources)
+        return chunk
 
     def get_chunk_edges(
         self,
@@ -2763,9 +2993,21 @@ class SQLiteStore(BaseStore):
             rows = connection.execute(query, params).fetchall()
 
             all_chunks = [self._row_to_chunk(row) for row in rows]
+            now = time.time()
+            unexpired = [c for c in all_chunks if c.expiry is None or c.expiry > now]
+            report.skipped += len(all_chunks) - len(unexpired)
+            all_chunks = unexpired
             # Historical (superseded / expired) versions are never merge candidates.
-            all_chunks, historical = split_current_and_historical(all_chunks)
+            all_chunks, historical = split_current_and_historical(all_chunks, now=now)
             report.skipped += len(historical)
+            exempt_skill_ids = registered_skill_chunk_ids(
+                (c.chunk_id, c.conditions) for c in all_chunks if c.src == "skill_ref"
+            )
+            protected_ids = {
+                c.chunk_id
+                for c in all_chunks
+                if c.src == "user_verified" or c.chunk_id in exempt_skill_ids
+            }
             eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
             report.skipped += len(all_chunks) - len(eligible)
             clusters = cluster_by_tags(eligible)
@@ -2774,6 +3016,27 @@ class SQLiteStore(BaseStore):
             for cluster in clusters:
                 candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
                 for keeper, losers in candidates:
+                    group = [keeper, *losers]
+                    protected_in_group = [c for c in group if c.chunk_id in protected_ids]
+                    if protected_in_group:
+                        if keeper.chunk_id not in protected_ids:
+                            keeper = max(
+                                protected_in_group,
+                                key=lambda c: (
+                                    1 if c.src == "user_verified" else 0,
+                                    c.base_trust,
+                                    -c.age_seconds,
+                                ),
+                            )
+                        losers = [
+                            c
+                            for c in group
+                            if c.chunk_id != keeper.chunk_id and c.chunk_id not in protected_ids
+                        ]
+                        report.skipped += sum(1 for c in protected_in_group if c.chunk_id != keeper.chunk_id)
+                        if not losers:
+                            report.skipped += 1
+                            continue
                     loser_ids = [c.chunk_id for c in losers]
                     report.merge_log.append({
                         "kept": keeper.chunk_id,
@@ -2783,8 +3046,30 @@ class SQLiteStore(BaseStore):
                         "pipeline_id": keeper.pipeline_id,
                     })
                     if not dry_run:
-                        supersedes_json = json.dumps(loser_ids)
+                        prior_supersedes = parse_supersedes_ids(keeper.supersedes)
+                        merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
+                        supersedes_json = json.dumps(merged_supersedes)
                         new_gen = keeper.generation + 1
+                        merged_ids = [keeper.chunk_id, *loser_ids]
+                        dissenters: dict[str, set[str]] = {
+                            cid: {
+                                str(row["identity_id"])
+                                for row in connection.execute(
+                                    "SELECT identity_id FROM dissent_log WHERE chunk_id = ?", (cid,)
+                                ).fetchall()
+                            }
+                            for cid in merged_ids
+                        }
+                        total_dissent = merged_dissent_count(
+                            {c.chunk_id: c.dissent_count for c in (keeper, *losers)}, dissenters
+                        )
+                        if keeper.caused_by in loser_ids:
+                            # A deleted source must not stay referenced by its keeper.
+                            connection.execute(
+                                "UPDATE chunks SET caused_by = NULL WHERE chunk_id = ?", (keeper.chunk_id,)
+                            )
+                        total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
+                        rederived: list[str] = []
                         for loser_id in loser_ids:
                             connection.execute("DELETE FROM chunks WHERE chunk_id = ?", (loser_id,))
                             # Keep version chains intact: historical rows that pointed at the
@@ -2792,6 +3077,37 @@ class SQLiteStore(BaseStore):
                             connection.execute(
                                 "UPDATE chunks SET superseded_by = ? WHERE superseded_by = ?",
                                 (keeper.chunk_id, loser_id),
+                            )
+                            rederived += [
+                                child
+                                for child in self._derivation_children(connection, loser_id)
+                                if child != keeper.chunk_id
+                            ]
+                            connection.execute(
+                                "UPDATE chunk_edges SET dst_chunk_id = ? WHERE dst_chunk_id = ?"
+                                " AND src_chunk_id != ? AND edge_type IN ('caused_by', 'derived_from')"
+                                " AND NOT EXISTS (SELECT 1 FROM chunk_edges AS e"
+                                " WHERE e.src_chunk_id = chunk_edges.src_chunk_id"
+                                " AND e.edge_type = chunk_edges.edge_type AND e.dst_chunk_id = ?)",
+                                (keeper.chunk_id, loser_id, keeper.chunk_id, keeper.chunk_id),
+                            )
+                            connection.execute(
+                                "DELETE FROM chunk_edges WHERE dst_chunk_id = ?"
+                                " AND edge_type IN ('caused_by', 'derived_from')",
+                                (loser_id,),
+                            )
+                            # Dissent history follows the content, so a dissenter
+                            # cannot penalise the keeper a second time.
+                            if dissenters[loser_id]:
+                                connection.execute(
+                                    "INSERT OR IGNORE INTO dissent_log (chunk_id, identity_id, created_at)"
+                                    " SELECT ?, identity_id, created_at FROM dissent_log WHERE chunk_id = ?",
+                                    (keeper.chunk_id, loser_id),
+                                )
+                                connection.execute("DELETE FROM dissent_log WHERE chunk_id = ?", (loser_id,))
+                            connection.execute(
+                                "UPDATE chunks SET caused_by = ? WHERE caused_by = ? AND chunk_id != ?",
+                                (keeper.chunk_id, loser_id, keeper.chunk_id),
                             )
                             connection.execute(
                                 "INSERT OR REPLACE INTO tombstones (chunk_id, forward_ref, tombstoned_at, expires_at)"
@@ -2807,9 +3123,11 @@ class SQLiteStore(BaseStore):
                                 (loser_id, keeper.chunk_id, EQUIVALENT_CONSOLIDATION, keeper.pipeline_id, time.time()),
                             )
                         connection.execute(
-                            "UPDATE chunks SET generation = ?, supersedes = ? WHERE chunk_id = ?",
-                            (new_gen, supersedes_json, keeper.chunk_id),
+                            "UPDATE chunks SET generation = ?, supersedes = ?,"
+                            " dissent_count = ?, retrieval_count = ? WHERE chunk_id = ?",
+                            (new_gen, supersedes_json, total_dissent, total_retrieval, keeper.chunk_id),
                         )
+                        self._reclamp_derivation_for_chunks(connection, rederived)
                     report.merged += 1
                     report.tombstoned += len(loser_ids)
 
@@ -2896,7 +3214,7 @@ class SQLiteStore(BaseStore):
 
             query = (
                 "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                " retrieval_count, caused_by, dissent_count,"
+                " retrieval_count, caused_by, dissent_count, pipeline_id,"
                 " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions FROM chunks"
                 " WHERE chunk_id NOT IN (SELECT chunk_id FROM tombstones)"
             )
@@ -2953,6 +3271,7 @@ class SQLiteStore(BaseStore):
                         feedback_rows.append(
                             FeedbackRow(
                                 chunk_id=cid,
+                                pipeline_id=row["pipeline_id"],
                                 base_trust=base_trust,
                                 retrieval_count=rc,
                                 caused_by=row["caused_by"],
@@ -4752,6 +5071,7 @@ class SQLiteStore(BaseStore):
         scope: str | None,
         zone: str,
         as_of: float | None = None,
+        access_filter: Any | None = None,
     ) -> list[sqlite3.Row]:
         clauses = ["zone = ?"]
         params: list[object] = [zone]
@@ -4766,6 +5086,10 @@ class SQLiteStore(BaseStore):
         if scope is not None:
             clauses.append("scope = ?")
             params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(placeholder="?")
+            clauses.extend(af_clauses)
+            params.extend(af_params)
         # WI-006: never surface chunks whose expiry has passed.
         clauses.append("(expiry IS NULL OR expiry > ?)")
         params.append(time.time())
@@ -4788,6 +5112,7 @@ class SQLiteStore(BaseStore):
         scope: str | None,
         zone: str,
         as_of: float | None = None,
+        access_filter: Any | None = None,
     ) -> list[tuple[sqlite3.Row, float]]:
         terms = sorted(normalize_query_terms(text))
         if not terms:
@@ -4811,6 +5136,12 @@ class SQLiteStore(BaseStore):
         if scope is not None:
             clauses.append("chunks.scope = ?")
             params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(
+                placeholder="?", table_prefix="chunks."
+            )
+            clauses.extend(af_clauses)
+            params.extend(af_params)
         # WI-006: exclude expired chunks from lexical retrieval.
         clauses.append("(chunks.expiry IS NULL OR chunks.expiry > ?)")
         params.append(time.time())
@@ -5019,6 +5350,18 @@ class SQLiteStore(BaseStore):
         return connection.execute(
             "SELECT 1 FROM tombstones WHERE chunk_id = ? AND expires_at >= ?",
             (chunk_id, FORGET_TOMBSTONE_EXPIRES_AT),
+        ).fetchone() is not None
+
+    def _is_merged_away(self, connection: sqlite3.Connection, chunk_id: str) -> bool:
+        """True when consolidation retired ``chunk_id`` into a keeper.
+
+        Its alias credits outcomes to the keeper, so nobody may take the id
+        again: the alias records no author to check a re-write against.
+        """
+        return connection.execute(
+            "SELECT 1 FROM chunk_aliases WHERE alias_id = ?"
+            " AND NOT EXISTS (SELECT 1 FROM chunks WHERE chunk_id = ?)",
+            (chunk_id, chunk_id),
         ).fetchone() is not None
 
     def _forget_targets(
