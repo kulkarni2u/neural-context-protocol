@@ -11,6 +11,19 @@ All notable changes to Neural Context Protocol will be documented in this file.
   timestamps keep sub-second precision. It rewrites the table under a 5s lock
   timeout; restart running workers afterwards. Precision already lost in old
   rows is not recovered. Migration 023 adds an index on `chunks.caused_by`.
+  Migration 024 adds `chunks.written_at_drift`.
+
+### Fixed
+
+- pgvector: the dashboard's chunk, turn and whisper listings, the
+  `ncp refine` procedure lookup and the skill cache no longer come back empty
+  (`list_chunks`, `list_turns` and `list_whispers` were not implemented).
+  `AsyncPgvectorStore` now raises `NotImplementedError` for them.
+- A pgvector schema built only with `ncp migrate apply` was missing
+  `chunks.written_at_drift`, so every chunk write failed. Migration 024 adds
+  it; rolling it back keeps the column.
+- `list_chunks`, `list_turns` and `list_whispers` order rows with equal
+  `created_at` by id, on SQLite as well.
 
 ### Changed
 

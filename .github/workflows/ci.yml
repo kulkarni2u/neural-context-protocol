@@ -171,6 +171,7 @@ jobs:
           tests/test_overview_postgres.py
           tests/test_pgvector_bitemporal.py
           tests/test_pgvector_integration.py
+          tests/test_pgvector_listing_parity.py
           tests/test_pgvector_pool.py
           tests/test_pgvector_recent_turns.py
           tests/test_review_derivation_oracles.py

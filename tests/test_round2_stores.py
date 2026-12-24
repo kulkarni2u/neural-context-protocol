@@ -246,10 +246,11 @@ def test_migrate_applies_on_fresh_and_existing_schemas(pg_schema: str, existing:
         runner.bootstrap()
         assert {m["version"] for m in runner.apply_all()} >= {22, 23}
         assert column_types(conn) == {"double precision"}
+        runner.rollback(24)
         runner.rollback(23)
         runner.rollback(22)
         assert column_types(conn) == {"real"}
-        assert [m["version"] for m in runner.apply_all()] == [22, 23]
+        assert [m["version"] for m in runner.apply_all()] == [22, 23, 24]
         assert column_types(conn) == {"double precision"}
 
 
