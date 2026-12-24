@@ -92,6 +92,7 @@ from ncp.decisions import (
     evidence_confidence,
     joint_confidence as compute_joint_confidence,
 )
+from ncp.stores.graph import may_supersede
 from ncp.types import (
     BudgetContext,
     ChunkEdge,
@@ -201,8 +202,8 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "base_trust": {"type": "number", "description": "Optional trust 0.0-1.0; capped at the default for src (can lower, never raise)."},
                 "signature": {"type": "string", "description": "Optional base64 Ed25519 signature over written_by | sha256(content) | pipeline_id. Required only if [identity].require_signatures."},
                 "valid_from": {"type": "string", "description": "Optional ISO-8601/epoch: when the fact became true."},
-                "valid_to": {"type": "string", "description": "Optional ISO-8601/epoch: when this chunk's fact stops being true."},
-                "supersedes": {"type": "string", "description": "Chunk id this write replaces (kept, but marked superseded; default reads return only the new chunk)."},
+                "valid_to": {"type": "string", "description": "Optional ISO-8601/epoch: when the fact stops being true."},
+                "supersedes": {"type": "string", "description": "Chunk id this write replaces (kept, marked superseded). user_verified needs a user_verified write."},
                 "edges": {
                     "type": "array",
                     "description": "Optional typed edges to existing chunks: {dst, type, weight?}.",
@@ -2100,6 +2101,30 @@ def make_handlers(
                 for item in raw_edges
             ]
             result["edges_written"] = store.add_chunk_edges(edges)
+        # An unverified write cannot replace a human-verified chunk. Keep both
+        # and record the disagreement so the graph shows it.
+        protected = [
+            old.chunk_id
+            for old in (store.get_chunks_by_ids(declared) if ok and declared else [])
+            if old.pipeline_id == chunk.pipeline_id and not may_supersede(chunk.src, old.src)
+        ]
+        if protected:
+            store.add_chunk_edges(
+                [
+                    ChunkEdge(
+                        src_chunk_id=chunk.chunk_id,
+                        dst_chunk_id=old_id,
+                        edge_type="contradicts",
+                        created_by=written_by,
+                    )
+                    for old_id in protected
+                ]
+            )
+            result["supersede_refused"] = protected
+            result["supersede_refused_reason"] = (
+                f"src={chunk.src!r} cannot replace a user_verified chunk; both are kept "
+                "and a 'contradicts' edge was recorded"
+            )
         if signature is not None:
             result["verified"] = verified
         if fr.was_filtered:

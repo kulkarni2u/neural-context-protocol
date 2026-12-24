@@ -812,6 +812,13 @@ ncp_write_memory — new optional params:
                      The old chunk is not deleted. Response includes
                      "superseded": bool (whether the old chunk_id was found
                      and updated).
+                     Exception: a src=user_verified chunk is only replaced by
+                     a user_verified write. Otherwise "superseded" is false,
+                     both chunks stay current, a (new, "contradicts", old)
+                     edge is recorded and the response carries
+                     "supersede_refused": [old ids] with a reason. This also
+                     applies to "supersedes" edges. `ncp refine apply`, a
+                     human action, may override it.
 
 ncp_get_context — new optional param:
   as_of        str?  ISO-8601 timestamp or epoch seconds. See view semantics

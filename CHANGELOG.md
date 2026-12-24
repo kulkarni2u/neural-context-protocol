@@ -42,6 +42,19 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - `tests/test_calibration_concurrency.py` opens the async store before the
   concurrent passes. Lazy schema setup during live updates could make
   Postgres report a deadlock.
+- A write that is not `src="user_verified"` can no longer replace a
+  `user_verified` chunk, whether it uses `supersedes` or a `supersedes` edge.
+  Both chunks stay current, `ncp_write_memory` records a `contradicts` edge
+  and returns `supersede_refused`, and `BaseStore.supersede()` returns False
+  unless `override_verified=True` (used by `ncp refine apply`).
+- **`ncp handoff` failed when a provider's output resembled an earlier
+  run's.** `complete_handoff` stored the raw output parts and the completion
+  record through normal write-time dedup, which rejects near-duplicates of
+  recent chunks on the same pipeline. A retry, a deterministic provider, or
+  two similar short results (for example the same JSON verdict) made the
+  write return False, so the handoff raised "Failed to persist NCP handoff
+  completion memory." and the whisper stayed queued. Completion writes now
+  bypass dedup, so each run keeps its own record and full-output chain.
 
 ### Added
 
@@ -66,6 +79,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - `ncp.api.watch_tasks` and `ncp.api.async_task_loop`; the `async-tools` extra
   (`anthropic>=2.19.0`); `docs/NCP_ASYNC_TOOLS.md`;
   `examples/14_async_tools.py`.
+- `ncp.api.write_memory(..., allow_duplicate=True)` skips the store's
+  near-duplicate check, for records that must exist once per event rather
+  than once per distinct claim. The default is unchanged.
 
 ## [1.9.7] - 2026-11-17
 

@@ -46,6 +46,7 @@ from ncp.stores.consolidation import (
 from ncp.stores.graph import (
     backfill_edges_for_chunk,
     infer_edges_for_chunk,
+    may_supersede,
     parse_supersedes_ids,
     edge_target_hidden,
     resolve_caused_by_fallback,
@@ -1273,6 +1274,7 @@ class SQLiteStore(BaseStore):
         new_chunk_id: str,
         *,
         valid_to: float | None = None,
+        override_verified: bool = False,
     ) -> bool:
         """CAP-C5: mark ``old_chunk_id`` as honestly replaced by ``new_chunk_id``.
 
@@ -1291,12 +1293,14 @@ class SQLiteStore(BaseStore):
         resolved_valid_to = time.time() if valid_to is None else valid_to
         with self._connect() as connection:
             old_row = connection.execute(
-                "SELECT pipeline_id FROM chunks WHERE chunk_id = ?", (old_chunk_id,)
+                "SELECT pipeline_id, src FROM chunks WHERE chunk_id = ?", (old_chunk_id,)
             ).fetchone()
             new_row = connection.execute(
-                "SELECT pipeline_id FROM chunks WHERE chunk_id = ?", (new_chunk_id,)
+                "SELECT pipeline_id, src FROM chunks WHERE chunk_id = ?", (new_chunk_id,)
             ).fetchone()
             if old_row is None or new_row is None or old_row["pipeline_id"] != new_row["pipeline_id"]:
+                return False
+            if not override_verified and not may_supersede(new_row["src"], old_row["src"]):
                 return False
             cursor = connection.execute(
                 "UPDATE chunks SET superseded_by = ?, valid_to = ? WHERE chunk_id = ?",

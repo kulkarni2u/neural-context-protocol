@@ -125,8 +125,8 @@ def test_pgvector_write_rejects_cross_pipeline_scalar_edge() -> None:
 def test_pgvector_supersede_updates_superseded_by_and_valid_to() -> None:
     conn = _make_mock_conn(rowcount=1)
     conn.cursor.return_value.fetchone.side_effect = [
-        {"pipeline_id": "pipe_same"},
-        {"pipeline_id": "pipe_same"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
     ]
     store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
 
@@ -145,8 +145,8 @@ def test_pgvector_supersede_updates_superseded_by_and_valid_to() -> None:
 def test_pgvector_supersede_resolves_valid_to_to_now_when_omitted() -> None:
     conn = _make_mock_conn(rowcount=1)
     conn.cursor.return_value.fetchone.side_effect = [
-        {"pipeline_id": "pipe_same"},
-        {"pipeline_id": "pipe_same"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
     ]
     store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
 
@@ -392,8 +392,8 @@ async def test_async_pgvector_supersede_updates_correct_columns() -> None:
         store = AsyncPgvectorStore("postgresql://localhost/test")
 
     mock_pool._cur.fetchone.side_effect = [
-        {"pipeline_id": "pipe_same"},
-        {"pipeline_id": "pipe_same"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
     ]
 
     result = await store.async_supersede("old_chunk", "new_chunk", valid_to=555.0)
@@ -461,8 +461,8 @@ async def test_async_pgvector_supersede_does_not_use_thread_shim() -> None:
         store = AsyncPgvectorStore("postgresql://localhost/test")
 
     mock_pool._cur.fetchone.side_effect = [
-        {"pipeline_id": "pipe_same"},
-        {"pipeline_id": "pipe_same"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
+        {"pipeline_id": "pipe_same", "src": "agent_inferred"},
     ]
 
     call_log: list[str] = []
@@ -515,3 +515,38 @@ async def test_async_pgvector_apply_bitemporal_filter_as_of_triggers_successor_l
         if len(c.args) > 0 and "chunk_id, created_at" in str(c.args[0])
     ]
     assert len(lookup_calls) == 1
+
+
+_VERIFIED_THEN_INFERRED = [
+    {"pipeline_id": "pipe_same", "src": "user_verified"},
+    {"pipeline_id": "pipe_same", "src": "agent_inferred"},
+]
+
+
+def test_pgvector_supersede_refuses_unverified_replacement_of_verified() -> None:
+    conn = _make_mock_conn(rowcount=1)
+    conn.cursor.return_value.fetchone.side_effect = list(_VERIFIED_THEN_INFERRED)
+    store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
+
+    assert store.supersede("old_chunk", "new_chunk") is False
+    assert not any(
+        "SET superseded_by" in str(c.args[0])
+        for c in conn.cursor.return_value.execute.call_args_list
+    )
+
+
+@pytest.mark.anyio
+async def test_async_pgvector_supersede_refuses_unverified_replacement_of_verified() -> None:
+    pytest.importorskip("psycopg_pool", reason="psycopg_pool extra not installed")
+    from ncp.stores.pgvector_async import AsyncPgvectorStore
+
+    mock_pool = _make_async_pool()
+    with patch("psycopg_pool.AsyncConnectionPool", return_value=mock_pool):
+        store = AsyncPgvectorStore("postgresql://localhost/test")
+
+    mock_pool._cur.fetchone.side_effect = list(_VERIFIED_THEN_INFERRED)
+
+    assert await store.async_supersede("old_chunk", "new_chunk") is False
+    assert not any(
+        "SET superseded_by" in str(c.args[0]) for c in mock_pool._cur.execute.call_args_list
+    )

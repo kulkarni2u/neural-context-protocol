@@ -882,7 +882,9 @@ def apply_refinement(
                 split_used=split_used,
             )
 
-    if not store.supersede(candidate.supersedes, candidate.chunk_id):
+    if not store.supersede(
+        candidate.supersedes, candidate.chunk_id, override_verified=True
+    ):
         raise ValueError(
             f"could not adopt '{chunk_id}': predecessor '{candidate.supersedes}' not found "
             "or in a different pipeline"
