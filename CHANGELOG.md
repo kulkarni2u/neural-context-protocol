@@ -6,6 +6,14 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- **`ncp handoff` failed when a provider's output resembled an earlier
+  run's.** `complete_handoff` stored the raw output parts and the completion
+  record through normal write-time dedup, which rejects near-duplicates of
+  recent chunks on the same pipeline. A retry, a deterministic provider, or
+  two similar short results (for example the same JSON verdict) made the
+  write return False, so the handoff raised "Failed to persist NCP handoff
+  completion memory." and the whisper stayed queued. Completion writes now
+  bypass dedup, so each run keeps its own record and full-output chain.
 - `AsyncPgvectorStore.async_calibrate` now runs a writing pass in one
   transaction. Its advisory lock is transaction-scoped, and the pass used to
   read outcomes and reputation and write updates in separate transactions,
@@ -18,6 +26,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- `ncp.api.write_memory(..., allow_duplicate=True)` skips the store's
+  near-duplicate check, for records that must exist once per event rather
+  than once per distinct claim. The default is unchanged.
 - `ncp/task_watch.py`: `watch_tasks(store, notifier, agent_id, pipeline_id,
   task_ids, timeout, poll_interval)` blocks until a watched ledger task has
   progress or has ended. It reads `progress`/`result` whispers by `task_id`,
