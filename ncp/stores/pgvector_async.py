@@ -4568,6 +4568,18 @@ class AsyncPgvectorStore(BaseStore):
         self._not_implemented("resolve_recent_ref")
         return None
 
+    def list_chunks(self, **kwargs: Any) -> dict[str, object]:  # type: ignore[override]
+        self._not_implemented("list_chunks")
+        return {}  # unreachable
+
+    def list_whispers(self, **kwargs: Any) -> list[dict]:  # type: ignore[override]
+        self._not_implemented("list_whispers")
+        return []  # unreachable
+
+    def list_turns(self, **kwargs: Any) -> list[TurnRecord]:  # type: ignore[override]
+        self._not_implemented("list_turns")
+        return []  # unreachable
+
     def log_cost(self, *, agent_id: str, response: NCPResponse) -> None:
         self._not_implemented("log_cost")
 

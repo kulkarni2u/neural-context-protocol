@@ -4812,6 +4812,186 @@ class PgvectorStore(BaseStore):
         finally:
             self._close_cursor(cursor)
 
+    def list_turns(self, *, pipeline_id: str | None = None, limit: int = 50) -> list[TurnRecord]:
+        """Mirrors ``SQLiteStore.list_turns``: ``pipeline_id=None`` means all pipelines."""
+        capped_limit = max(0, int(limit))
+        if capped_limit == 0:
+            return []
+        where = "" if pipeline_id is None else "WHERE pipeline_id = %s"
+        params: tuple[object, ...] = () if pipeline_id is None else (pipeline_id,)
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}turn_records "
+                        + where
+                        # COLLATE "C": the same id tie-break order as SQLite.
+                        + ' ORDER BY created_at DESC, turn_id COLLATE "C" DESC LIMIT %s'
+                    ),
+                    (*params, capped_limit),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        records = [TurnRecord(**row) for row in rows]
+        records.reverse()
+        return records
+
+    def list_chunks(
+        self,
+        *,
+        pipeline_id: str | None = None,
+        layer: str | None = None,
+        zone: str | None = None,
+        src: str | None = None,
+        written_by: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """Mirrors ``SQLiteStore.list_chunks`` (embeddings are never selected)."""
+        clauses: list[str] = []
+        params: list[object] = []
+        for column, value in (
+            ("pipeline_id", pipeline_id),
+            ("layer", layer),
+            ("zone", zone),
+            ("src", src),
+            ("written_by", written_by),
+        ):
+            if value is not None:
+                clauses.append(f"c.{column} = %s")
+                params.append(value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql("SELECT COUNT(*) AS count FROM {schema}.{prefix}chunks c " + where),
+                    params,
+                )
+                count_row = self._fetchone(cursor)
+                cursor.execute(
+                    self._sql(
+                        """
+                        SELECT
+                            c.chunk_id, c.pipeline_id, c.scope, c.zone, c.layer, c.chunk_type,
+                            c.content, c.src, c.written_by, c.caused_by, c.supersedes,
+                            c.superseded_by, c.version, c.base_trust, c.created_at,
+                            c.generation, c.source_refs,
+                            t.chunk_id AS tombstone_chunk_id
+                        FROM {schema}.{prefix}chunks c
+                        LEFT JOIN {schema}.{prefix}tombstones t ON t.chunk_id = c.chunk_id
+                        """
+                        + where
+                        + ' ORDER BY c.created_at DESC, c.chunk_id COLLATE "C" DESC LIMIT %s OFFSET %s'
+                    ),
+                    [*params, max(1, min(200, int(limit))), max(0, int(offset))],
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+
+        chunks = [
+            {
+                "chunk_id": str(row["chunk_id"]),
+                "pipeline_id": row["pipeline_id"],
+                "scope": str(row["scope"]),
+                "zone": str(row["zone"]),
+                "layer": str(row["layer"]),
+                "chunk_type": str(row["chunk_type"]),
+                "content": str(row["content"]),
+                "src": str(row["src"]),
+                "written_by": str(row["written_by"]),
+                "caused_by": row["caused_by"],
+                "supersedes": row["supersedes"],
+                "superseded_by": row["superseded_by"],
+                "version": int(row["version"]),
+                "base_trust": float(row["base_trust"]),
+                "created_at": float(row["created_at"]),
+                "generation": int(row["generation"]),
+                "source_refs": self._decode_json_list(row["source_refs"]),
+                "tombstoned": row["tombstone_chunk_id"] is not None,
+            }
+            for row in rows
+        ]
+        return {"chunks": chunks, "total": 0 if count_row is None else int(count_row["count"])}
+
+    def list_whispers(
+        self,
+        *,
+        pipeline_id: str | None = None,
+        target: str | None = None,
+        include_expired: bool = False,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Mirrors ``SQLiteStore.list_whispers``, reading where whispers live.
+
+        With Redis coordination that is Redis (read-only scan), which drops a
+        whisper a few seconds after it expires, so ``include_expired`` shows
+        far fewer expired rows than SQLite does. Without it, the Postgres table.
+        """
+        now = time.time()
+        capped_limit = max(1, min(200, int(limit)))
+        rows: list[dict[str, Any]]
+        if self.coordination is not None:
+            rows = [
+                {**w.model_dump(), "expires_at": w.created_at + w.ttl_seconds}
+                for w in self.coordination.scan_whispers()
+                if (pipeline_id is None or w.pipeline_id == pipeline_id)
+                and (target is None or w.target == target)
+                and (include_expired or w.created_at + w.ttl_seconds > now)
+            ]
+            rows.sort(key=lambda row: (row["created_at"], row["whisper_id"]), reverse=True)
+            rows = rows[:capped_limit]
+        else:
+            clauses: list[str] = []
+            params: list[object] = []
+            if pipeline_id is not None:
+                clauses.append("pipeline_id = %s")
+                params.append(pipeline_id)
+            if target is not None:
+                clauses.append("target = %s")
+                params.append(target)
+            if not include_expired:
+                clauses.append("expires_at > %s")
+                params.append(now)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            with self._connect() as connection:
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(
+                        self._sql(
+                            "SELECT whisper_id, pipeline_id, from_agent, target, whisper_type,"
+                            " payload, confidence, ref, created_at, expires_at"
+                            " FROM {schema}.{prefix}whispers "
+                            + where
+                            + ' ORDER BY created_at DESC, whisper_id COLLATE "C" DESC LIMIT %s'
+                        ),
+                        [*params, capped_limit],
+                    )
+                    rows = self._fetchall(cursor)
+                finally:
+                    self._close_cursor(cursor)
+
+        return [
+            {
+                "whisper_id": str(row["whisper_id"]),
+                "pipeline_id": row["pipeline_id"],
+                "from_agent": str(row["from_agent"]),
+                "target": str(row["target"]),
+                "whisper_type": str(row["whisper_type"]),
+                "payload": str(row["payload"]),
+                "confidence": float(row["confidence"]),
+                "ref": row["ref"],
+                "created_at": float(row["created_at"]),
+                "expires_at": float(row["expires_at"]),
+                "expired": float(row["expires_at"]) <= now,
+            }
+            for row in rows
+        ]
+
     def _fetchall(self, cursor: Any) -> list[dict[str, Any]]:
         rows = cursor.fetchall()
         return [self._normalize_row(row, getattr(cursor, "description", None)) for row in rows]

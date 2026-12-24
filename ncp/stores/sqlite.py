@@ -2733,12 +2733,12 @@ class SQLiteStore(BaseStore):
         with self._connect() as connection:
             if pipeline_id is None:
                 rows = connection.execute(
-                    "SELECT * FROM turn_records ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM turn_records ORDER BY created_at DESC, turn_id DESC LIMIT ?",
                     (capped_limit,),
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT * FROM turn_records WHERE pipeline_id = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM turn_records WHERE pipeline_id = ? ORDER BY created_at DESC, turn_id DESC LIMIT ?",
                     (pipeline_id, capped_limit),
                 ).fetchall()
         records = [TurnRecord(**dict(row)) for row in rows]
@@ -3938,7 +3938,7 @@ class SQLiteStore(BaseStore):
                 FROM chunks c
                 LEFT JOIN tombstones t ON t.chunk_id = c.chunk_id
                 {where}
-                ORDER BY c.created_at DESC
+                ORDER BY c.created_at DESC, c.chunk_id DESC
                 LIMIT ? OFFSET ?
                 """,
                 [*params, max(1, min(200, int(limit))), max(0, int(offset))],
@@ -4000,7 +4000,7 @@ class SQLiteStore(BaseStore):
                        in_reply_to, thread_id
                 FROM whispers
                 {where}
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, whisper_id DESC
                 LIMIT ?
                 """,
                 [*params, max(1, min(200, int(limit)))],
