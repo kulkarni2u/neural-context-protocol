@@ -340,6 +340,8 @@ def persist_decision_record(
     # Opt-in mirror so legacy retrieval still surfaces the decision. Off by
     # default: this writes into the same pool ncp_get_context retrieves
     # from, so enabling it changes ranking and token budgets.
+    from ncp.memory_policy import TOOL_RESULT_TRUST_CEILING, clamp_chunk_to_sources
+
     mirror = SubconsciousChunk(
         layer="reasoning_trace",
         content=decision.canonical_json()[:2000],
@@ -348,10 +350,22 @@ def persist_decision_record(
         written_by=decision.agent_id or "system",
         pipeline_id=decision.pipeline_id,
         caused_by=evidence_chunk_id,
-        base_trust=decision.confidence,
+        base_trust=min(float(decision.confidence), TOOL_RESULT_TRUST_CEILING),
         result_confidence=decision.confidence,
         source_refs=list(decision.chunk_ids),
     )
+    derivation_ids = [
+        cid for cid in dict.fromkeys([evidence_chunk_id, *decision.chunk_ids]) if cid
+    ]
+    if derivation_ids:
+        records = store.get_chunk_records_by_ids(derivation_ids)
+        source_chunks = [
+            rec["chunk"]
+            for rec in records.values()
+            if rec.get("chunk") is not None
+        ]
+        if source_chunks:
+            mirror, _ = clamp_chunk_to_sources(mirror, source_chunks)
     if store.write(mirror) and decision.chunk_ids:
         # Graph: the decision chunk is derived from each evidence chunk.
         # add_chunk_edges only joins chunks in the same pipeline scope, so

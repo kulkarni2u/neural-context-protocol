@@ -37,13 +37,15 @@ _BM25_CLUSTER_MIN = 5  # use BM25 for clusters >= this size; SequenceMatcher bel
 
 
 def cluster_by_tags(chunks: list[SubconsciousChunk]) -> list[list[SubconsciousChunk]]:
-    """Group chunks into clusters by (layer, zone, pipeline_id).
+    """Group chunks into clusters by (layer, zone, pipeline_id, scope).
 
-    Only chunks within the same cluster are merge candidates.
+    Only chunks within the same cluster are merge candidates; including
+    ``scope`` prevents a ``pipeline``-scoped chunk from merging with a
+    ``global``-scoped chunk (P0-B MemoryPolicy invariant).
     """
-    buckets: dict[tuple[str, str, str | None], list[SubconsciousChunk]] = {}
+    buckets: dict[tuple[str, str, str | None, str], list[SubconsciousChunk]] = {}
     for chunk in chunks:
-        key = (chunk.layer, chunk.zone, chunk.pipeline_id)
+        key = (chunk.layer, chunk.zone, chunk.pipeline_id, chunk.scope)
         buckets.setdefault(key, []).append(chunk)
     return [group for group in buckets.values() if len(group) > 1]
 

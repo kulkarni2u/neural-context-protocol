@@ -165,20 +165,25 @@ EXPECTED_TOOL_CONTRACTS: dict[str, dict[str, list[str]]] = {
     },
     "ncp_remember": {
         "required": ["content"],
-        "properties": ["content", "max_atoms", "pipeline_id", "written_by"],
+        "properties": ["content", "max_atoms", "pipeline_id", "signature", "written_by"],
     },
     "ncp_recall": {
         "required": ["query"],
-        "properties": ["k", "mode", "pipeline_id", "query"],
+        "properties": ["context_policy", "k", "mode", "pipeline_id", "query"],
     },
     "ncp_improve": {
         "required": [],
         "properties": ["pipeline_id"],
     },
+    "ncp_explain_chunk": {
+        "required": ["chunk_id"],
+        "properties": ["chunk_id", "context_policy", "max_depth"],
+    },
     "ncp_fetch": {
         "required": ["query"],
         "properties": [
             "agent_id",
+            "context_policy",
             "diversity_limit",
             "k",
             "layer",
@@ -295,7 +300,7 @@ EXPECTED_TOOL_CONTRACTS: dict[str, dict[str, list[str]]] = {
     },
     "ncp_lookup_memo": {
         "required": [],
-        "properties": ["context", "model", "pipeline_id", "provider", "signature", "task"],
+        "properties": ["context", "context_policy", "model", "pipeline_id", "provider", "signature", "task"],
     },
     "ncp_record_memo": {
         "required": ["chunk_ids", "task"],

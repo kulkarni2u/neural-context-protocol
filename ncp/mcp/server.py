@@ -410,6 +410,7 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "written_by": {"type": "string", "description": "Agent writing this memory"},
                 "pipeline_id": {"type": "string"},
                 "max_atoms": {"type": "integer", "description": "Max atom chunks to produce (default 8)"},
+                "signature": {"type": "string"},
             },
             "required": ["content"],
         },
@@ -427,6 +428,7 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "k": {"type": "integer", "description": "Number of results (default 5, max 20)"},
                 "pipeline_id": {"type": "string"},
                 "mode": {"type": "string", "enum": ["auto", "hybrid", "graph"], "description": "Retrieval mode (default auto)"},
+                "context_policy": {"type": "string"},
             },
             "required": ["query"],
         },
@@ -457,6 +459,7 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "agent_id": {"type": "string", "description": "Agent identifier to scope fetch budget"},
                 "pipeline_id": {"type": "string", "description": "Pipeline identifier to scope fetch budget"},
                 "session_id": {"type": "string", "description": "Optional fetch-session token returned by ncp_get_context"},
+                "context_policy": {"type": "string"},
             },
             "required": ["query"],
         },
@@ -634,6 +637,7 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "pipeline_id": {"type": "string", "description": "Optional scope; with model/provider it is hashed into the signature. Use the same values on record, lookup and verify."},
                 "model": {"type": "string"},
                 "provider": {"type": "string"},
+                "context_policy": {"type": "string"},
             },
         },
     },
@@ -675,6 +679,19 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "provider": {"type": "string"},
                 "outcome": {"type": "number", "description": "Outcome score (default 1.0 = confirmed good)."},
             },
+        },
+    },
+    {
+        "name": "ncp_explain_chunk",
+        "description": "Read-only provenance walk for a chunk id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chunk_id": {"type": "string"},
+                "max_depth": {"type": "integer"},
+                "context_policy": {"type": "string"},
+            },
+            "required": ["chunk_id"],
         },
     },
 ]
@@ -1654,23 +1671,27 @@ def make_handlers(
                     prior_delivered = dict(prior.delivered)
         if coordination is not None and hasattr(coordination, "reset_fetch_session"):
             coordination.reset_fetch_session(session_id, pipeline_id=normalized_pipeline_id)
-            if session_id != DEFAULT_FETCH_SESSION_ID:
-                coordination.reset_fetch_session(DEFAULT_FETCH_SESSION_ID, pipeline_id=normalized_pipeline_id)
         else:
             with sessions_lock:
                 sessions[session_id] = FetchSession(fetch_count=0, pipeline_id=normalized_pipeline_id)
-                if session_id != DEFAULT_FETCH_SESSION_ID:
-                    sessions[DEFAULT_FETCH_SESSION_ID] = FetchSession(fetch_count=0, pipeline_id=normalized_pipeline_id)
                 _prune_sessions()
         with sessions_lock:
-            for reset_id in {session_id, DEFAULT_FETCH_SESSION_ID}:
-                if reset_id in sessions:
-                    sessions[reset_id].skill_hashes.clear()
+            if session_id in sessions:
+                sessions[session_id].skill_hashes.clear()
         conscious = _build_conscious_from_args(store, args)
         # CAP-T5: compute drift from observable turn history and override the
         # self-reported drift_score *before* budget/tiering/assembly consume
         # it. No-op (drift_block stays None) when the feature is disabled.
         conscious, drift_block = _apply_computed_drift(conscious, args)
+        # Context policy: resolved per request onto a detached config copy so
+        # one agent's policy never leaks into another agent's request. With no
+        # policy, ``policy.config`` is the deployment config itself.
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
+        request_config = policy.config if policy is not None and policy.identity is not None else None
         resolved_skills: list[dict[str, object]] = []
         missing_skills: list[str] = []
         for skill_id in skill_ids or []:
@@ -1680,6 +1701,23 @@ def make_handlers(
                 )
             except ValueError:
                 found = None
+            if found is not None and access_filter is not None:
+                # Check access_filter against the skill's underlying chunk metadata.
+                # Fail closed if the manifest chunk id is missing or unresolvable.
+                skill_ok = True
+                manifest_chunk_id = getattr(found, "manifest_chunk_id", None)
+                if access_filter.allowed_src is not None and "skill_ref" not in access_filter.allowed_src:
+                    skill_ok = False
+                elif not manifest_chunk_id:
+                    skill_ok = False
+                else:
+                    recs = store.get_chunk_records_by_ids([manifest_chunk_id])
+                    rec = recs.get(manifest_chunk_id)
+                    mchunk = rec.get("chunk") if rec is not None else None
+                    if mchunk is None or not access_filter.allows_chunk(mchunk):
+                        skill_ok = False
+                if not skill_ok:
+                    found = None
             if found is None:
                 missing_skills.append(skill_id)
             else:
@@ -1703,14 +1741,6 @@ def make_handlers(
                 "budget": budget_snapshot.to_dict(),
             }
 
-        # Context policy: resolved per request onto a detached config copy so
-        # one agent's policy never leaks into another agent's request. With no
-        # policy, ``policy.config`` is the deployment config itself.
-        policy_name = args.get("context_policy")
-        if policy_name is not None and config is None:
-            raise ContextPolicyError("context_policy requires a loaded NCP config")
-        policy = resolve_context_policy(config, policy_name) if config is not None else None
-        request_config = policy.config if policy is not None and policy.identity is not None else None
         # Opt-in ontology enrichment (design §6.4). None whenever the ontology
         # is disabled or the request resolves to mode off: the assembler then
         # runs the unchanged legacy path and the response gains no keys.
@@ -1720,7 +1750,12 @@ def make_handlers(
                 config, store, principal=current_principal(), request=args.get("ontology"),
                 facade_provider=ontology_facade,
             )
-        assembler = Assembler(store=store, config=request_config or config, ontology=enricher)
+        assembler = Assembler(
+            store=store,
+            config=request_config or config,
+            ontology=enricher,
+            access_filter=access_filter,
+        )
         if pin_trust and session_id != DEFAULT_FETCH_SESSION_ID:
             assembler.encoder.trust_pins = prior_pins
         stream = bool(args.get("stream", False))
@@ -2003,6 +2038,7 @@ def make_handlers(
         if declared:
             kwargs["supersedes"] = declared[0] if len(declared) == 1 else json.dumps(declared)
 
+        chunk = SubconsciousChunk(**kwargs)
         raw_ref: str | None = None
         if will_produce_raw_ref:
             raw_chunk = SubconsciousChunk(
@@ -2017,9 +2053,26 @@ def make_handlers(
             )
             store.write(raw_chunk)
             raw_ref = raw_chunk.chunk_id
-            kwargs["raw_ref"] = raw_ref
+            chunk = chunk.model_copy(update={"raw_ref": raw_ref})
 
-        chunk = SubconsciousChunk(**kwargs)
+        from ncp.memory_policy import DERIVATION_EDGE_TYPES, clamp_chunk_to_sources
+
+        derivation_ids = [
+            str(item["dst"])
+            for item in raw_edges
+            if item.get("type") in DERIVATION_EDGE_TYPES and item.get("dst")
+        ]
+        if chunk.caused_by:
+            derivation_ids.append(chunk.caused_by)
+        if derivation_ids:
+            records = store.get_chunk_records_by_ids(list(dict.fromkeys(derivation_ids)))
+            source_chunks = [
+                rec["chunk"]
+                for rec in records.values()
+                if rec.get("chunk") is not None
+            ]
+            if source_chunks:
+                chunk, _ = clamp_chunk_to_sources(chunk, source_chunks)
         ok = store.write(chunk)
         result: dict[str, object] = {"written": ok, "chunk_id": chunk.chunk_id}
         if infer_edges_enabled:
@@ -2347,16 +2400,20 @@ def make_handlers(
         return result
 
     def _validated_batch_chunk(
-        item: dict[str, object], *, conscious: ConsciousBlock
+        item: dict[str, object],
+        *,
+        conscious: ConsciousBlock,
+        redactor: Callable[[str], str] | None = None,
     ) -> tuple[SubconsciousChunk, bool]:
         """One ncp_post_turn memory chunk, held to ncp_write_memory's write checks.
 
-        Authorship is verified (and required under require_signatures),
-        high-trust claims are demoted unless grounded under
-        require_grounded_high_trust, and caused_by/evidence_id provenance is
-        kept. Returns the chunk and whether its trust was demoted.
+        Authorship is verified over the raw pre-redaction content (and required
+        under require_signatures), high-trust claims are demoted unless grounded
+        under require_grounded_high_trust, caused_by/evidence_id provenance is
+        kept, and caused_by trust/scope bounds are clamped. Returns the chunk
+        and whether its trust was demoted.
         """
-        content = str(item["content"])
+        raw_content = str(item["content"])
         written_by = str(item.get("written_by") or conscious.agent_id)
         _reject_skill_poisoning(
             where="ncp_post_turn", written_by=written_by, chunk_id=item.get("chunk_id"),
@@ -2366,7 +2423,7 @@ def make_handlers(
         verified = _verify_authorship(
             store,
             identity_id=written_by,
-            content=content,
+            content=raw_content,
             pipeline_id=conscious.pipeline_id,
             signature=None if signature is None else str(signature),
         )
@@ -2376,6 +2433,7 @@ def make_handlers(
                 "memory_chunks item could not be verified (missing/invalid signature or "
                 "revoked identity); nothing was written."
             )
+        persisted_content = redactor(raw_content) if redactor is not None else raw_content
         # The batch path never noise-filters, so it never yields a raw_ref.
         trust, demoted, _ = _grounded_trust_from_args(
             item,
@@ -2385,7 +2443,7 @@ def make_handlers(
             pipeline_id=conscious.pipeline_id,
         )
         chunk_kwargs: dict = {
-            "content": content,
+            "content": persisted_content,
             "layer": str(item["layer"]),
             "src": str(item["src"]),
             "written_by": written_by,
@@ -2402,27 +2460,34 @@ def make_handlers(
             chunk_kwargs["caused_by"] = str(caused_by)
         if (evidence_id := item.get("evidence_id")) is not None:
             chunk_kwargs["evidence_id"] = str(evidence_id)
-        return SubconsciousChunk(**chunk_kwargs), demoted
+        chunk = SubconsciousChunk(**chunk_kwargs)
+        if chunk.caused_by:
+            from ncp.memory_policy import clamp_chunk_to_sources
+
+            records = store.get_chunk_records_by_ids([chunk.caused_by])
+            source_chunks = [
+                rec["chunk"]
+                for rec in records.values()
+                if rec.get("chunk") is not None
+            ]
+            if source_chunks:
+                chunk, _ = clamp_chunk_to_sources(chunk, source_chunks)
+        return chunk, demoted
 
     def _handle_post_turn(args: dict[str, object]) -> object:
         redact = args.get("redact", False)
         if not isinstance(redact, bool):
             raise ValueError("ncp_post_turn 'redact' must be a boolean")
+        redactor: Callable[[str], str] | None = None
         if redact:
             # Same redactor as persisted handoff output (lazy: heavy import).
             from ncp.agent_handoff import _redact_secrets
 
+            redactor = _redact_secrets
             args = dict(args)
             for key in ("result_summary", "result_full"):
                 if args.get(key) is not None:
-                    args[key] = _redact_secrets(str(args[key]))
-            raw_memory_chunks = args.get("memory_chunks")
-            if isinstance(raw_memory_chunks, list):
-                args["memory_chunks"] = [
-                    {**item, "content": _redact_secrets(str(item["content"]))}
-                    if isinstance(item, dict) and item.get("content") is not None else item
-                    for item in raw_memory_chunks
-                ]
+                    args[key] = redactor(str(args[key]))
         conscious = _build_conscious_from_args(store, args)
         assembler = Assembler(store=store, config=config)
         raw_result_summary = args.get("result_summary")
@@ -2444,9 +2509,15 @@ def make_handlers(
                 raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is in the reserved skill-cache namespace")
             if getattr(ref_chunk, "scope", "pipeline") != "global" and ref_chunk.pipeline_id != conscious.pipeline_id:
                 raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is outside this turn's pipeline")
-            result_full = ref_chunk.content
-            # An over-cap result_ref needs no copy: the chunk is its own original.
-            raw_ref_ids = [ref_id] if len(result_full) > config_result_cap else []
+            raw_loaded = ref_chunk.content
+            if redactor is not None:
+                result_full = redactor(raw_loaded)
+                # Only point at the original chunk if redaction left it unchanged.
+                raw_ref_ids = [ref_id] if (result_full == raw_loaded and len(result_full) > config_result_cap) else []
+            else:
+                result_full = raw_loaded
+                # An over-cap result_ref needs no copy: the chunk is its own original.
+                raw_ref_ids = [ref_id] if len(result_full) > config_result_cap else []
         else:
             result_full = result_summary
         result_truncated = len(result_full) > config_result_cap
@@ -2512,7 +2583,7 @@ def make_handlers(
         for item in list(args.get("memory_chunks", []) or []):
             if not isinstance(item, dict):
                 raise ValueError("ncp_post_turn: memory_chunks items must be objects")
-            chunk, demoted = _validated_batch_chunk(item, conscious=conscious)
+            chunk, demoted = _validated_batch_chunk(item, conscious=conscious, redactor=redactor)
             memory_chunks.append(chunk)
             if demoted:
                 demoted_chunk_ids.append(chunk.chunk_id)
@@ -2598,8 +2669,21 @@ def make_handlers(
             _prune_sessions()
             return effective
 
-    def _skill_recall(query_str: str, k: int, pipeline_id: str | None) -> list[SubconsciousChunk]:
-        hits = recall_skills(query_str, k=k, store=store, config=config, pipeline_id=pipeline_id)
+    def _skill_recall(
+        query_str: str,
+        k: int,
+        pipeline_id: str | None,
+        *,
+        access_filter: object | None = None,
+    ) -> list[SubconsciousChunk]:
+        hits = recall_skills(
+            query_str,
+            k=k,
+            store=store,
+            config=config,
+            pipeline_id=pipeline_id,
+            access_filter=access_filter,
+        )
         # Only chunks the skill cache itself wrote; manifests are bookkeeping.
         return [
             chunk for chunk in hits
@@ -2624,19 +2708,30 @@ def make_handlers(
             fetch_diversity_limit: int | None = max(1, int(args["diversity_limit"])) if "diversity_limit" in args else None  # type: ignore[arg-type]
         except (ValueError, TypeError):
             fetch_diversity_limit = None
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
         query_extra: dict = {}
         if fetch_diversity_limit is not None:
             query_extra["diversity_limit"] = fetch_diversity_limit
+        if access_filter is not None:
+            query_extra["access_filter"] = access_filter
         if args.get("src") == "skill_ref":
             # Cached skills live in zone="proven"; the generic query below only
             # reads zone="working", so route them through the skill recall.
             if not skill_cache_on:
                 return {"result": "ncp_fetch:no_results skill_cache_disabled"}
-            skill_hits = _skill_recall(query_str, k, effective_pipeline_id)
+            skill_hits = _skill_recall(
+                query_str, k, effective_pipeline_id, access_filter=access_filter
+            )
             if not skill_hits:
                 return {"result": "ncp_fetch:no_results query_too_specific_or_layer_empty"}
             return {"result": _encode_fetch_results(skill_hits)}
         chunks = store.query(text=query_str, k=k, layer=layer, pipeline_id=effective_pipeline_id, **query_extra)
+        if access_filter is not None:
+            chunks = [c for c in chunks if access_filter.allows_chunk(c)]
         if not chunks:
             return {"result": "ncp_fetch:no_results query_too_specific_or_layer_empty"}
         return {"result": _encode_fetch_results(chunks)}
@@ -3473,6 +3568,11 @@ def make_handlers(
                 "disabled": True,
                 "reason": "memoization_disabled",
             }
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
         sig = _memo_signature_from_args(args)
         # Use the telemetry-neutral peek here, not `store.lookup_memo` — the
         # latter unconditionally counts a hit as soon as a fresh row exists,
@@ -3484,13 +3584,16 @@ def make_handlers(
         cfg = config
         usable = False
         if memo is not None:
+            from ncp.api import _memo_allowed_by_policy
+
+            policy_ok = _memo_allowed_by_policy(store, memo, access_filter)
             gated = cfg is not None and memo_ineligibility(
                 memo,
                 min_outcome=cfg.memoization_min_outcome,
                 allow_unverified=cfg.memoization_allow_unverified,
                 require_result=False,
             ) is not None
-            if not gated:
+            if policy_ok and not gated:
                 usable = True
                 result = {"found": True, "memo": dict(memo)}
         if usable:
@@ -3563,6 +3666,19 @@ def make_handlers(
         pipeline_id = args.get("pipeline_id")
         if pipeline_id is not None:
             pipeline_id = str(pipeline_id)
+        signature = args.get("signature")
+        verified = _verify_authorship(
+            store,
+            identity_id=written_by,
+            content=content,
+            pipeline_id=pipeline_id,
+            signature=None if signature is None else str(signature),
+        )
+        if require_signatures and not verified:
+            raise ValueError(
+                "ncp_remember rejected: require_signatures is enabled and authorship "
+                "could not be verified (missing/invalid signature or revoked identity)."
+            )
         try:
             max_atoms = min(50, max(1, int(args.get("max_atoms", 8))))
         except (TypeError, ValueError):
@@ -3574,8 +3690,9 @@ def make_handlers(
             pipeline_id=pipeline_id,
             written_by=written_by,
             max_atoms=max_atoms,
+            verified=verified,
         )
-        return {
+        payload: dict[str, object] = {
             "remembered": True,
             "source_chunk_id": result.source_chunk.chunk_id,
             "atom_chunk_ids": [atom.chunk_id for atom in result.atoms],
@@ -3584,6 +3701,9 @@ def make_handlers(
             "filtered": result.filtered,
             "reduction_ratio": round(result.reduction_ratio, 3) if result.filtered else None,
         }
+        if signature is not None:
+            payload["verified"] = verified
+        return payload
 
     def _handle_recall(args: dict[str, object]) -> object:
         from ncp.memory import recall
@@ -3597,7 +3717,20 @@ def make_handlers(
         except (TypeError, ValueError):
             k = 5
         mode = str(args.get("mode", "auto"))
-        hits = recall(query, store=store, config=config, pipeline_id=pipeline_id, k=k, mode=mode)
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
+        hits = recall(
+            query,
+            store=store,
+            config=config,
+            pipeline_id=pipeline_id,
+            k=k,
+            mode=mode,
+            access_filter=access_filter,
+        )
         lines = [f"ncp_recall:results k:{len(hits)}"]
         for chunk in hits:
             lines.append(
@@ -3606,6 +3739,26 @@ def make_handlers(
             )
             lines.append(f"  {chunk.content}")
         return {"result": "\n".join(lines)}
+
+    def _handle_explain_chunk(args: dict[str, object]) -> object:
+        from ncp.provenance import explain_chunk
+
+        chunk_id = str(args["chunk_id"])
+        try:
+            max_depth = min(32, max(0, int(args.get("max_depth", 8))))
+        except (TypeError, ValueError):
+            max_depth = 8
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
+        return explain_chunk(
+            store,
+            chunk_id,
+            max_depth=max_depth,
+            access_filter=access_filter,
+        ).to_dict()
 
     def _handle_improve(args: dict[str, object]) -> object:
         from ncp.memory import improve
@@ -3640,6 +3793,7 @@ def make_handlers(
         "ncp_remember": _handle_remember,
         "ncp_recall": _handle_recall,
         "ncp_improve": _handle_improve,
+        "ncp_explain_chunk": _handle_explain_chunk,
     }
     if config is not None and config.ontology.enabled:
         # Opt-in: only an enabled [ontology] builds the facade (and so creates
@@ -3864,13 +4018,17 @@ def _write_is_grounded(
     cross-pipeline hole this check exists to close, so it isn't given a free
     pass just because one side is unscoped.
     """
-    if will_produce_raw_ref:
+    src = str(args.get("src", ""))
+    if will_produce_raw_ref and src == "tool_result":
         return True
     evidence_id = args.get("evidence_id")
     if not evidence_id:
         return False
     chunks = store.get_chunks_by_ids([str(evidence_id)])
-    return any(chunk.pipeline_id == pipeline_id for chunk in chunks)
+    return any(
+        chunk.pipeline_id == pipeline_id and float(chunk.base_trust) >= 0.5
+        for chunk in chunks
+    )
 
 
 def _grounded_trust_from_args(

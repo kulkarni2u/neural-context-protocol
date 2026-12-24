@@ -7,16 +7,25 @@ Assessment of NCP v1.7.1 (PRs #58 and #59) against two inputs:
 
 Status: **Done** (in v1.7.1, tested) · **Partial** · **Missing**.
 
-> **v1.9.7 status update:** The table below captures the v1.7.1 baseline.
-> As of v1.9.7, **P1-A (Structured outcome evidence)** shipped via optional
-> outcome context fields (`pipeline_id`, `task`, `slot`, `model`, `benchmark`,
-> `split`, `eval_source` in `self_report`/`verifier`/`human`, `output_tokens`,
-> `input_tokens`, `turns`) and migration 020; **P1-B (Versioned procedures)**
-> shipped via guarded pruning, stale-head checks, `reject`/`rollback` status
-> lifecycle, holdout split selection, candidate comparison, and improvement
-> problem/attempt tables (`docs/NCP_SELF_IMPROVEMENT.md`). **P0-A**
-> (authorization-scoped `ContextPolicy` access filter) and **P0-C** (read-only
-> `explain(chunk_id)` provenance walk) remain open.
+> **Branch status update:** On `feat/next-phase-matrix`, **P0-A**
+> (`ContextPolicy.access` pre-ranking filter across stores, `Assembler`,
+> `api.{get_context,run,stream}`, `_usable_memo`, `ncp_fetch`, `ncp_recall`,
+> `ncp_lookup_memo`), **P0-B** (`MemoryPolicy` derivation invariants in
+> `ncp/memory_policy.py`, all 3 store backends' `write`/`async_write`,
+> `_handle_write_memory` explicit `derived_from`/`caused_by` edges,
+> `decisions.py`, and scope-isolated `cluster_by_tags`), **P0-C** (read-only
+> `explain_chunk` in `ncp/provenance.py`, `ncp.api.explain_chunk`,
+> `ncp explain --chunk`, `ncp_explain_chunk`, plus `raw_ref`/`source_refs`
+> read-back parity on `pgvector`/`pgvector_async`), **P0-D**
+> (`tests/test_cross_session_poisoning.py`), **P1-A** (v1.9.7), **P1-B**
+> (v1.9.7), **P1-C** (`classify_outcome_failure`/`build_failure_report` in
+> `ncp/eval.py`), **P1 Native-memory benchmark** (`native_memory` and
+> `token_matched_filler` arms + 95% Wilson CIs + paired comparisons in
+> `benchmarks/task_success/run.py`), **P1 High-fan-in benchmark** (concurrency,
+> provenance-integrity, and scoped-retrieval checks in
+> `benchmarks/fanin_reduce`), **Handoff #8** (`response_max_tokens` refit before
+> streaming in `ncp/mcp/server.py` and `tests/test_response_budget.py`), and
+> **P2 Provider interop** (`tests/test_mcp_schema_contract.py`) are done.
 
 ## 1. Pending-handoff items
 
@@ -32,41 +41,28 @@ Status: **Done** (in v1.7.1, tested) · **Partial** · **Missing**.
 | 4e | Fan-in merges before contradiction | Done | `consolidation.py::claim_polarity`, `same_claim_shape`, `_mergeable` | Polarity is a cue heuristic. Numeric value changes are never merged or deduped. Non-numeric value conflicts ("Monday" vs "Friday") are no longer deduped at write time (`claim_value_substitutions`, used by `is_near_duplicate`), but consolidation and fan-in merging still use the looser `same_claim_shape` and can merge them. |
 | 5 | Provider cache/usage accounting | Done | `adapters/base.py::TokenUsage`, openai/anthropic/gemini | Cohere/Mistral/Ollama report no cache fields, so nothing to split there. |
 | 6 | Streaming usage + whisper acks | Done | `openai.py` `include_usage`; `_finish_turn` acks | Anthropic already read final usage; usage now resets per request. |
-| 7 | ContextPolicy runtime | Mostly done (PR #58 + identity on `NCPResponse`) | `context_policy.py`, `api.py` | `ncp_fetch`, decisions, memo and whisper reads ignore policy. The policy is **not** an authorization boundary (see Plan P0-A). |
-| 8 | Final response budgets / compact MCP mode | Done | `mcp/response_budget.py`, `Assembler.refit` | Streamed responses honor `compact` but not `response_max_tokens`. |
+| 7 | ContextPolicy runtime | Done | `context_policy.py`, `api.py`, `assembler.py`, `mcp/server.py`, stores | Optional `access` section enforces pre-ranking auth scope across retrieval, expansion, recent refs, cold-start, `ncp_fetch`, `ncp_recall`, and memo lookup. |
+| 8 | Final response budgets / compact MCP mode | Done | `mcp/response_budget.py`, `Assembler.refit`, `mcp/server.py` | `fit_response` runs before streaming (`tests/test_response_budget.py::test_stream_budget_refits_before_emitting_sections`). |
 | 9 | Stable prompt-cache prefixes | Done | Anthropic breakpoint before `[NCP:WHISPERS]`; `tests/test_prompt_prefix_stability.py` | Chunk `score` includes a recency term, shown to one decimal; stable across 50 min in the test, but it can tick over long gaps. |
 | 10 | Cost-per-success / memo fast-path benchmarks | Done | `benchmarks/memo_reuse` (CI gate) | Simulated provider and synthetic corpus; a live-provider run is still needed for real dollar figures. It also exposed the value-correction dedup bug, now fixed. |
 
 ## 2. Next-phase plan (P0–P2)
 
-| Recommendation | Status | Existing implementation | Actual gap | Smallest viable change | Risk | Tests | PR |
-|---|---|---|---|---|---|---|---|
-| P0-A ContextPolicy as **authorization scope** | Missing (only ranking/budget tuning exists) | `context_policy.py` (retrieval/budget/distillation overrides); pipeline scoping via `pipeline_id`/`scope='global'` in store SQL | No repo/task-family/role/environment applicability; no trust floor or provenance requirement; graph expansion, `ncp_fetch`, memo and skill-cache reads are not policy-scoped | Add an `access` section (allowed pipelines, min trust, required `src`/verified) enforced as a **pre-ranking filter** in one shared helper used by retrieval, `_expand_edges`, `ncp_fetch` and memo lookup | High: wrong filter = silent recall loss; must stay opt-in | Per-path tests showing a high-relevance out-of-scope chunk never surfaces, including via graph expansion | **1st** |
-| P0-B MemoryPolicy | Missing | Pieces: `require_signatures`, `require_grounded_high_trust`, `src` trust table, consolidation, `refine.py` | No single policy for write eligibility, scope inheritance, promotion, sharing, expiry | Start with an invariant check: derived chunks (`caused_by`/consolidation keeper) cannot exceed the max trust or widen the scope of their sources | Medium | Derivation, consolidation and promotion tests | 2nd |
-| P0-C Provenance & lineage | Partial | `caused_by`, `evidence_id`, `raw_ref`, `supersedes`, chunk edges, `chunk_aliases` (new) | No `explain(chunk_id)` that walks to source evidence and reports expired/superseded/contradicted sources | Read-only `ncp explain` / tool walking existing edges | Low | Walk/expiry/supersession tests | 3rd |
-| P0-D Cross-session poisoning suite | Partial | `test_protocol_security_posture.py` checks docs; data-not-instructions note in AGENTS.md | No end-to-end inject → persist/consolidate → new session → retrieve → assert no authority gain/scope escape | Test-only PR, built after P0-A so scope escapes have something to assert against | Low | The suite itself | With 1st/2nd |
-| P1-A Structured outcome evidence | Partial | `OutcomeRecord` (turn/chunk ids, success, weight, note); evidence attribution (new) | No agent/model/policy version, verification source, tokens/cost/latency; no reported-vs-verified distinction | Add optional fields + `verification` enum (`agent_reported`/`independent`), with a migration | Low, additive | Round-trip on 3 backends | 4th |
-| P1-B Versioned procedures | Partial | `refine.py` procedure chains, propose/apply/rollback | No capability id/version, status lifecycle or outcome history | Add status + version metadata on procedure heads | Low | Lifecycle tests | 5th |
-| P1-C Failure-aware offline eval | Missing | `ncp/eval.py`, benchmarks | No failure attribution taxonomy | Offline-only report over recorded outcomes + evidence attribution | Low | Fixture-based | Later |
-| P1 Native-memory benchmark | Missing | `benchmarks/task_success`, matched-budget efficacy | No native-memory or token-matched-filler arms, no CIs | Add arms to the existing task-success harness | Low (benchmark only) | Reproducible run | Later |
-| P1 High-fan-in benchmark | Partial | `benchmarks/fanin_reduce` | No concurrency, provenance-integrity or scoped-retrieval checks | Extend the existing harness | Low | — | Later |
-| P2 Retrieval/token efficiency | Partial | MMR, distillation, budget fitting | See handoff 8–10 | — | — | — | After P0 |
-| P2 Provider interoperability | Partial | Provider adapters, MCP schemas | Tool schemas are not versioned contracts (no schema snapshot test) | Snapshot test over `TOOLS` | Low | Snapshot | Later |
-| Storage parity | Ongoing | SQLite / sync / async PG parity tests | Each change on this branch ships 3-backend tests | — | — | — | — |
+| Recommendation | Status | Implementation | Notes / remaining gap |
+|---|---|---|---|
+| P0-A ContextPolicy as **authorization scope** | **Done** | `ncp/context_policy.py` (`AccessPolicy`, `AccessFilter`), SQL/pre-ranking filters in all 3 stores, `Assembler`, `api.py`, `mcp/server.py` | Empty/omitted `access` preserves policy `sha256`. |
+| P0-B MemoryPolicy | **Done** | `ncp/memory_policy.py`, `_assert_edge_targets_owned` (all 3 stores), `mcp/server.py::_handle_write_memory`, `decisions.py`, `consolidation.py::cluster_by_tags` | Derived chunks (`caused_by`/`derived_from`) cannot exceed max source `base_trust` or widen `scope`; consolidation clusters isolate `scope`. Does not clamp on `evidence_id` alone (`TestGroundedClaims`). |
+| P0-C Provenance & lineage | **Done** | `ncp/provenance.py::explain_chunk`, `ncp.api.explain_chunk`, `ncp explain --chunk`, `ncp_explain_chunk` | Raw unfiltered record + alias reads in SQLite and sync PG; `raw_ref`/`source_refs` read-back parity fixed on sync & async PG; respects `ContextPolicy.access` redaction. |
+| P0-D Cross-session poisoning suite | **Done** | `tests/test_cross_session_poisoning.py` | End-to-end checks across all read paths, derivation clamps, consolidation scope isolation, memo gating, and `explain_chunk`. |
+| P1-A Structured outcome evidence | **Done** | `OutcomeRecord` context fields, `eval_source`, migration 020 | Shipped in v1.9.7. |
+| P1-B Versioned procedures | **Done** | `ncp/refine.py`, `ncp/improvement.py` | Shipped in v1.9.7. |
+| P1-C Failure-aware offline eval | **Done** | `ncp/eval.py` (`classify_outcome_failure`, `build_failure_report`), `tests/test_failure_eval.py` | Offline taxonomy over stored outcomes + lineage. |
+| P1 Native-memory benchmark | **Done** | `benchmarks/task_success/run.py` | Adds `native_memory` and `token_matched_filler` arms, 95% Wilson CIs, and paired comparisons vs NCP. |
+| P1 High-fan-in benchmark | **Done** | `ncp/benchmarks.py::run_fanin_reduce_benchmark` | Adds concurrency, provenance-integrity, and scoped-retrieval checks. |
+| P2 Retrieval/token efficiency | Partial | MMR, distillation, budget fitting | Live-provider dollar run for `memo_reuse` requires API keys. |
+| P2 Provider interoperability | **Done** | `tests/test_mcp_schema_contract.py` | Snapshots required fields and properties for every tool in `MCP_TOOLS`. |
+| Storage parity | Ongoing | SQLite / sync / async PG parity tests | Changes on this branch mirror across all 3 backends (PG live test requires running Postgres). |
 
-## 3. Recommended next PR (not started; needs approval)
+## 3. Summary
 
-**P0-A: policy-scoped access filter, enforced before ranking.**
-
-- *Approach:* an optional `access` section on a context policy, with
-  `pipelines`, `min_trust`, `require_verified` and `allowed_src`. It compiles
-  to one deterministic predicate. Every read path applies it to candidates
-  before scoring: hybrid retrieval, edge expansion, recent refs, `ncp_fetch`
-  and memo lookup. No policy means no filter, so default behavior does not
-  change.
-- *Acceptance:* a chunk that fails the predicate never appears in context,
-  `ncp_fetch` results, expansion results or memo hits. This holds even when
-  it is the top lexical/vector match or a direct graph neighbour. Tests run
-  on all three backends.
-- *Compatibility:* additive config. The policy `sha256` changes only for
-  policies that set `access`.
+All actionable P0, P1, and P2 schema-contract items in the matrix are now implemented on `feat/next-phase-matrix`. Remaining external/manual follow-ups are live-provider dollar runs (requiring API keys) and running the live `pgvector` integration job against Postgres in CI.

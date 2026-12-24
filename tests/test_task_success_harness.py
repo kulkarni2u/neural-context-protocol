@@ -80,7 +80,14 @@ def test_run_task_success_mock_artifact_schema(tmp_path: Path) -> None:
     rows = artifact["rows"]
     assert rows
 
-    conditions = {"ncp", "sliding_window", "raw_replay", "plain_rag"}
+    conditions = {
+        "ncp",
+        "sliding_window",
+        "raw_replay",
+        "plain_rag",
+        "native_memory",
+        "token_matched_filler",
+    }
     by_task: dict[str, set[str]] = {}
     for row in rows:
         for key in (

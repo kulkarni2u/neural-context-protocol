@@ -29,6 +29,7 @@ import anyio
 import structlog
 
 from ncp.config import NCPConfig
+from ncp.memory_policy import SourceAuthority, clamp_chunk_to_sources
 from ncp.stores.base import (
     FORGET_TOMBSTONE_EXPIRES_AT,
     BaseStore,
@@ -58,6 +59,7 @@ from ncp.stores.pgvector import (
 )
 from ncp.stores.redis_coordination import AsyncRedisCoordination
 from ncp.stores.retrieval import (
+    RetrievalPolicy,
     apply_diversity_limit,
     blend_trust,
     build_lexical_candidates,
@@ -147,6 +149,7 @@ class AsyncPgvectorStore(BaseStore):
         coordination: AsyncRedisCoordination | None = None,
         embedding_adapter: object | None = None,
         ivfflat_probes: int = 10,
+        retrieval_policy: RetrievalPolicy | None = None,
         config: NCPConfig | None = None,
     ) -> None:
         self.dsn = dsn
@@ -171,6 +174,7 @@ class AsyncPgvectorStore(BaseStore):
         # when no embedding adapter is configured. In-memory only, not
         # persisted -- consumed by benchmarks/costs accounting.
         self._embedding_calls_tokens_est: int = 0
+        self._retrieval_fallback_count: int = 0
         self._ivfflat_probes = ivfflat_probes
         self._apool: Any = None
         self._init_lock = anyio.Lock()
@@ -194,10 +198,24 @@ class AsyncPgvectorStore(BaseStore):
             ) from exc
 
         from ncp.config import load_config
+        from ncp.stores.rerank import Reranker
         try:
-            self.config = config or load_config()
+            cfg = config or load_config()
+            self.config = cfg
+            self.reranker = Reranker(cfg)
+            self.retrieval_policy = retrieval_policy or RetrievalPolicy(
+                generation_penalty_base=cfg.retrieval_generation_penalty_base
+            )
         except Exception:
             self.config = None
+            self.retrieval_policy = retrieval_policy or DEFAULT_RETRIEVAL_POLICY
+
+            class DummyConfig:
+                rerank_enabled = False
+                rerank_provider = "local"
+                rerank_model = None
+                values: dict = {}
+            self.reranker = Reranker(DummyConfig())  # type: ignore[arg-type]
 
     # ------------------------------------------------------------------
     # Pool lifecycle
@@ -466,7 +484,7 @@ class AsyncPgvectorStore(BaseStore):
             if not allow_duplicate and await self._async_is_duplicate(conn, chunk):
                 return False
             backfilled_edges = backfill_edges_for_chunk(chunk)
-            await self._async_assert_edge_targets_owned(conn, chunk, backfilled_edges)
+            chunk = await self._async_assert_edge_targets_owned(conn, chunk, backfilled_edges)
             async with conn.cursor() as cur:
                 await cur.execute(
                     self._sql(
@@ -476,10 +494,10 @@ class AsyncPgvectorStore(BaseStore):
                             written_by, caused_by, conscious_hash, evidence_id, version, supersedes,
                             source_refs, schema_version, created_at, base_trust, generation,
                             result_confidence, result_attempts, conditions, valid_while, expiry,
-                            owner, meta, embedding, valid_from, valid_to, superseded_by
+                            owner, meta, embedding, verified, valid_from, valid_to, superseded_by
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                         )
                         ON CONFLICT (chunk_id) DO UPDATE SET
                             pipeline_id = EXCLUDED.pipeline_id,
@@ -508,6 +526,7 @@ class AsyncPgvectorStore(BaseStore):
                             owner = EXCLUDED.owner,
                             meta = EXCLUDED.meta,
                             embedding = EXCLUDED.embedding,
+                            verified = EXCLUDED.verified,
                             valid_from = EXCLUDED.valid_from
                         WHERE {prefix}chunks.src IS NOT DISTINCT FROM EXCLUDED.src
                             AND {prefix}chunks.written_by IS NOT DISTINCT FROM EXCLUDED.written_by
@@ -542,6 +561,7 @@ class AsyncPgvectorStore(BaseStore):
                         chunk.owner,
                         json.dumps({"raw_ref": chunk.raw_ref} if chunk.raw_ref else {}),
                         embedding_val,
+                        bool(chunk.verified),
                         chunk.valid_from,
                         chunk.valid_to,
                         chunk.superseded_by,
@@ -558,6 +578,7 @@ class AsyncPgvectorStore(BaseStore):
                 )
                 if allowed:
                     await self._async_upsert_chunk_edges_rows(conn, allowed)
+            await self._async_clamp_forward_derivation_children(conn, chunk.chunk_id)
             if self.config is not None and self.config.infer_edges:
                 inferred_edges = infer_edges_for_chunk(
                     chunk,
@@ -887,6 +908,79 @@ class AsyncPgvectorStore(BaseStore):
             rows = await self._async_apply_bitemporal_filter(conn, rows, as_of=as_of)
         return [self._row_to_chunk(row) for row in rows]
 
+    async def async_get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        tombstoned_ids: set[str] = set()
+        rows: list[dict[str, Any]] = []
+        async with self._aconnect() as conn:
+            for offset in range(0, len(unique_ids), 500):
+                batch = unique_ids[offset : offset + 500]
+                placeholders = ",".join(["%s"] * len(batch))
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        self._sql(
+                            f"SELECT chunk_id FROM {{schema}}.{{prefix}}tombstones"
+                            f" WHERE chunk_id IN ({placeholders})"
+                        ),
+                        tuple(batch),
+                    )
+                    for r in await self._afetchall(cur):
+                        tombstoned_ids.add(str(r["chunk_id"]))
+                    await cur.execute(
+                        self._sql(
+                            f"SELECT * FROM {{schema}}.{{prefix}}chunks"
+                            f" WHERE chunk_id IN ({placeholders})"
+                        ),
+                        tuple(batch),
+                    )
+                    rows.extend(await self._afetchall(cur))
+        for row in rows:
+            chunk = self._row_to_chunk(row)
+            out[chunk.chunk_id] = {
+                "chunk": chunk,
+                "tombstoned": chunk.chunk_id in tombstoned_ids,
+            }
+        for cid in tombstoned_ids:
+            out.setdefault(cid, {"chunk": None, "tombstoned": True})
+        return out
+
+    async def async_get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        from ncp.stores.calibration import MAX_ALIAS_DEPTH
+
+        aliases: dict[str, str] = {}
+        async with self._aconnect() as conn:
+            frontier = list(unique_ids)
+            seen: set[str] = set()
+            for _ in range(MAX_ALIAS_DEPTH):
+                if not frontier:
+                    break
+                seen.update(frontier)
+                ph = ",".join(["%s"] * len(frontier))
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        self._sql(
+                            f"SELECT alias_id, target_id FROM {{schema}}.{{prefix}}chunk_aliases"
+                            f" WHERE alias_id IN ({ph})"
+                        ),
+                        tuple(frontier),
+                    )
+                    rows = await self._afetchall(cur)
+                next_frontier: list[str] = []
+                for row in rows:
+                    loser = str(row["alias_id"])
+                    keeper = str(row["target_id"])
+                    aliases[loser] = keeper
+                    if keeper not in seen:
+                        next_frontier.append(keeper)
+                frontier = next_frontier
+        return aliases
+
     async def _async_query_vector(
         self,
         *,
@@ -900,6 +994,7 @@ class AsyncPgvectorStore(BaseStore):
         zone: str,
         diversity_limit: int = 2,
         as_of: float | None = None,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         if embedding is None:
             if self._embedding_adapter is not None:
@@ -929,17 +1024,36 @@ class AsyncPgvectorStore(BaseStore):
         if scope is not None:
             where_clauses.append("scope = %s")
             where_params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(placeholder="%s")
+            where_clauses.extend(af_clauses)
+            where_params.extend(af_params)
+        now = time.time()
         # WI-006: exclude expired chunks from vector retrieval.
         where_clauses.append("(expiry IS NULL OR expiry > %s)")
-        where_params.append(time.time())
+        where_params.append(now)
+        # CAP-C5: push bi-temporal visibility into SQL before ORDER BY ... LIMIT.
+        if as_of is None:
+            where_clauses.append("superseded_by IS NULL AND (valid_to IS NULL OR valid_to > %s)")
+            where_params.append(now)
+        else:
+            where_clauses.append(
+                "created_at <= %s AND (valid_from IS NULL OR valid_from <= %s)"
+                " AND (valid_to IS NULL OR valid_to > %s)"
+            )
+            where_params.extend([as_of, as_of, as_of])
 
         result_limit = normalize_result_limit(k)
         limit = result_limit * 4
         all_params = tuple([embedding_str] + where_params + [embedding_str, limit])
 
+        blended_trust: dict[str, float] | None = None
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("SET LOCAL ivfflat.probes = %s", (self._ivfflat_probes,))
+                await cur.execute(
+                    "SELECT set_config('ivfflat.probes', %s, true)",
+                    (str(int(self._ivfflat_probes)),),
+                )
                 await cur.execute(
                     self._sql(
                         "SELECT *, (embedding <=> %s::vector) AS vec_distance"
@@ -954,16 +1068,48 @@ class AsyncPgvectorStore(BaseStore):
 
             rows = [self._normalize_row(r, description) for r in raw_rows]
             rows = await self._async_apply_bitemporal_filter(conn, rows, as_of=as_of)
+            if rows and self.config is not None and self.config.reputation_weight > 0.0:
+                authors = {str(r["written_by"]) for r in rows}
+                rep_data = await self._aload_reputation(conn, authors)
+                rw = self.config.reputation_weight
+                blended_trust = {
+                    str(row["chunk_id"]): blend_trust(
+                        float(row["base_trust"]),
+                        rep_data.get(str(row["written_by"])),
+                        rw,
+                    )
+                    for row in rows
+                }
+
+        policy = self.retrieval_policy
         results: list[SubconsciousChunk] = []
         for row in rows:
-            score = score_vector_distance(
-                None if row.get("vec_distance") is None else float(row["vec_distance"])
+            if row.get("vec_distance") is None:
+                continue
+            vector_normalized = score_vector_distance(float(row["vec_distance"]))
+            cid = str(row["chunk_id"])
+            base_trust = float(row.get("base_trust", 0.7))
+            bt = blended_trust.get(cid, base_trust) if blended_trust is not None else base_trust
+            age_seconds = max(0.0, now - float(row["created_at"])) if row.get("created_at") is not None else 0.0
+            score = policy.score_with_vector(
+                bm25_normalized=0.0,
+                vector_normalized=vector_normalized,
+                age_seconds=age_seconds,
+                base_trust=bt,
+                generation=int(row.get("generation") or 0),
+                vector_mix=1.0,
+                written_at_drift=float(row["written_at_drift"]) if row.get("written_at_drift") is not None else 0.0,
             )
             if score < min_score:
                 continue
             chunk = self._row_to_chunk(row)
             chunk.relevance = max(0.0, min(1.0, score))
             results.append(chunk)
+
+        results.sort(key=lambda c: c.relevance, reverse=True)
+
+        if self.reranker is not None and self.reranker.enabled:
+            results = self.reranker.rerank(text, results)
 
         results = apply_diversity_limit(
             results,
@@ -1004,8 +1150,10 @@ class AsyncPgvectorStore(BaseStore):
         retrieval_mode: str = "hybrid",
         embedding: list[float] | None = None,
         diversity_limit: int = 2,
+        fallback_to_trust_recency: bool = False,
         as_of: float | None = None,
         allow_embedding: bool = True,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         """Query chunks using native async DB I/O; score computation stays synchronous."""
         _VALID_RETRIEVAL_MODES = ("hybrid", "trust_recency", "vector")
@@ -1027,6 +1175,7 @@ class AsyncPgvectorStore(BaseStore):
                 zone=zone,
                 diversity_limit=diversity_limit,
                 as_of=as_of,
+                access_filter=access_filter,
             )
         if allow_embedding and embedding is None and self._embedding_adapter is not None:
             embedding = await self._try_embed(text, pipeline_id=pipeline_id, op="query")
@@ -1045,6 +1194,10 @@ class AsyncPgvectorStore(BaseStore):
         if scope is not None:
             clauses.append("scope = %s")
             params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(placeholder="%s")
+            clauses.extend(af_clauses)
+            params.extend(af_params)
         # WI-006: never surface chunks whose expiry has passed.
         clauses.append("(expiry IS NULL OR expiry > %s)")
         params.append(time.time())
@@ -1067,7 +1220,7 @@ class AsyncPgvectorStore(BaseStore):
         if not rows:
             return []
 
-        policy = DEFAULT_RETRIEVAL_POLICY
+        policy = self.retrieval_policy
         now = time.time()
         candidates: list[SubconsciousChunk] = []
         result_limit = normalize_result_limit(k)
@@ -1115,15 +1268,15 @@ class AsyncPgvectorStore(BaseStore):
             )
 
             for row, lexical_candidate in zip(rows, lexical_candidates, strict=True):
-                age_s = max(0.0, now - float(row["created_at"]))
-                if lexical_candidate.lexical_signal is None:
-                    continue
                 vector_score = self._vector_similarity_score(
                     query_embedding=embedding,
                     row_embedding=row.get("embedding"),
                 )
+                if lexical_candidate.lexical_signal is None and vector_score is None:
+                    continue
+                age_s = max(0.0, now - float(row["created_at"]))
                 h = policy.score_with_vector(
-                    bm25_normalized=lexical_candidate.lexical_signal,
+                    bm25_normalized=lexical_candidate.lexical_signal or 0.0,
                     vector_normalized=vector_score,
                     age_seconds=age_s,
                     base_trust=_bt(row),
@@ -1137,6 +1290,31 @@ class AsyncPgvectorStore(BaseStore):
                 candidates.append(chunk)
 
         ranked = sorted(candidates, key=lambda c: c.relevance, reverse=True)
+
+        if fallback_to_trust_recency and retrieval_mode == "hybrid" and len(candidates) == 0:
+            fallback_candidates: list[SubconsciousChunk] = []
+            for row in rows:
+                age_seconds = max(0.0, now - float(row["created_at"]))
+                score = policy.score_no_bm25(
+                    age_seconds=age_seconds,
+                    base_trust=_bt(row),
+                    generation=int(row["generation"]),
+                    written_at_drift=float(row["written_at_drift"]) if row.get("written_at_drift") is not None else 0.0,
+                )
+                if score < min_score:
+                    continue
+                chunk = self._row_to_chunk(row)
+                chunk.relevance = max(0.0, min(1.0, score * 0.5))
+                fallback_candidates.append(chunk)
+            fallback_candidates.sort(key=lambda c: c.relevance, reverse=True)
+            ranked = ranked + fallback_candidates
+            if fallback_candidates:
+                self._retrieval_fallback_count += 1
+
+        if self.reranker is not None and self.reranker.enabled:
+            candidates_to_rerank = ranked[:result_limit * 4]
+            ranked = self.reranker.rerank(text, candidates_to_rerank)
+
         results = apply_diversity_limit(
             ranked,
             k=result_limit,
@@ -1717,7 +1895,124 @@ class AsyncPgvectorStore(BaseStore):
             allowed = await self._async_filter_edges_by_pipeline_ownership(conn, edges)
             if not allowed:
                 return 0
-            return await self._async_upsert_chunk_edges_rows(conn, allowed)
+            count = await self._async_upsert_chunk_edges_rows(conn, allowed)
+            deriv_src_ids = [
+                edge.src_chunk_id
+                for edge in allowed
+                if edge.edge_type in {"caused_by", "derived_from"}
+            ]
+            if deriv_src_ids:
+                await self._async_reclamp_derivation_for_chunks(conn, deriv_src_ids)
+            return count
+
+    async def _async_reclamp_derivation_for_chunks(
+        self,
+        connection: Any,
+        chunk_ids: Sequence[str],
+    ) -> None:
+        from ncp.memory_policy import enforce_derivation_invariants
+
+        unique_ids = list(dict.fromkeys(cid for cid in chunk_ids if cid))
+        if not unique_ids:
+            return
+        async with connection.cursor() as cur:
+            await cur.execute(
+                self._sql(
+                    "SELECT chunk_id, pipeline_id, base_trust, scope, caused_by"
+                    " FROM {schema}.{prefix}chunks WHERE chunk_id = ANY(%s)"
+                ),
+                (unique_ids,),
+            )
+            child_rows = await self._afetchall(cur)
+            if not child_rows:
+                return
+            await cur.execute(
+                self._sql(
+                    "SELECT src_chunk_id, dst_chunk_id FROM {schema}.{prefix}chunk_edges"
+                    " WHERE src_chunk_id = ANY(%s) AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                (unique_ids,),
+            )
+            edge_rows = await self._afetchall(cur)
+            targets_by_child: dict[str, set[str]] = {}
+            all_targets: set[str] = set()
+            for row in child_rows:
+                cid = str(row["chunk_id"])
+                if row["caused_by"] and str(row["caused_by"]) != cid:
+                    t = str(row["caused_by"])
+                    targets_by_child.setdefault(cid, set()).add(t)
+                    all_targets.add(t)
+            for row in edge_rows:
+                src, dst = str(row["src_chunk_id"]), str(row["dst_chunk_id"])
+                if dst != src:
+                    targets_by_child.setdefault(src, set()).add(dst)
+                    all_targets.add(dst)
+            if not all_targets:
+                return
+            await cur.execute(
+                self._sql(
+                    "SELECT chunk_id, pipeline_id, base_trust, scope"
+                    " FROM {schema}.{prefix}chunks WHERE chunk_id = ANY(%s)"
+                ),
+                (list(all_targets),),
+            )
+            target_map = {str(r["chunk_id"]): r for r in await self._afetchall(cur)}
+            for child in child_rows:
+                cid = str(child["chunk_id"])
+                tids = targets_by_child.get(cid)
+                if not tids:
+                    continue
+                sources = [
+                    SourceAuthority(
+                        chunk_id=tid,
+                        base_trust=float(target_map[tid]["base_trust"]),
+                        scope="global" if str(target_map[tid]["scope"]) == "global" else "pipeline",
+                    )
+                    for tid in tids
+                    if tid in target_map and target_map[tid]["pipeline_id"] == child["pipeline_id"]
+                ]
+                if not sources:
+                    continue
+                outcome = enforce_derivation_invariants(
+                    base_trust=float(child["base_trust"]),
+                    scope="global" if str(child["scope"]) == "global" else "pipeline",
+                    sources=sources,
+                )
+                if outcome.clamped_trust or outcome.clamped_scope:
+                    await cur.execute(
+                        self._sql(
+                            "UPDATE {schema}.{prefix}chunks SET base_trust = %s, scope = %s"
+                            " WHERE chunk_id = %s"
+                        ),
+                        (outcome.base_trust, outcome.scope, cid),
+                    )
+
+    async def _async_clamp_forward_derivation_children(
+        self,
+        connection: Any,
+        target_chunk_id: str,
+    ) -> None:
+        async with connection.cursor() as cur:
+            await cur.execute(
+                self._sql(
+                    "SELECT chunk_id FROM {schema}.{prefix}chunks"
+                    " WHERE caused_by = %s AND chunk_id != %s"
+                ),
+                (target_chunk_id, target_chunk_id),
+            )
+            scalar_children = await self._afetchall(cur)
+            await cur.execute(
+                self._sql(
+                    "SELECT src_chunk_id AS chunk_id FROM {schema}.{prefix}chunk_edges"
+                    " WHERE dst_chunk_id = %s AND src_chunk_id != %s"
+                    " AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                (target_chunk_id, target_chunk_id),
+            )
+            edge_children = await self._afetchall(cur)
+        child_ids = [str(r["chunk_id"]) for r in (*scalar_children, *edge_children)]
+        if child_ids:
+            await self._async_reclamp_derivation_for_chunks(connection, child_ids)
 
     async def _async_filter_edges_by_pipeline_ownership(
         self, connection: Any, edges: Sequence[ChunkEdge]
@@ -1749,25 +2044,55 @@ class AsyncPgvectorStore(BaseStore):
         connection: Any,
         chunk: SubconsciousChunk,
         edges: Sequence[ChunkEdge],
-    ) -> None:
-        target_ids = list({edge.dst_chunk_id for edge in edges})
-        if not target_ids:
-            return
+    ) -> SubconsciousChunk:
         async with connection.cursor() as cur:
             await cur.execute(
                 self._sql(
-                    "SELECT chunk_id, pipeline_id FROM {schema}.{prefix}chunks"
+                    "SELECT dst_chunk_id FROM {schema}.{prefix}chunk_edges"
+                    " WHERE src_chunk_id = %s AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                (chunk.chunk_id,),
+            )
+            existing_deriv_rows = await self._afetchall(cur)
+            existing_deriv_ids = {
+                str(r["dst_chunk_id"])
+                for r in existing_deriv_rows
+                if str(r["dst_chunk_id"]) != chunk.chunk_id
+            }
+            derivation_ids = {
+                edge.dst_chunk_id for edge in edges if edge.edge_type in {"caused_by", "derived_from"}
+            } | existing_deriv_ids
+            target_ids = list({edge.dst_chunk_id for edge in edges} | existing_deriv_ids)
+            if not target_ids:
+                return chunk
+            await cur.execute(
+                self._sql(
+                    "SELECT chunk_id, pipeline_id, base_trust, scope FROM {schema}.{prefix}chunks"
                     " WHERE chunk_id = ANY(%s)"
                 ),
                 (target_ids,),
             )
             rows = await self._afetchall(cur)
+        ownership_ids = {edge.dst_chunk_id for edge in edges}
+        derivation_sources: list[SourceAuthority] = []
         for row in rows:
-            if row["pipeline_id"] != chunk.pipeline_id:
+            row_id = str(row["chunk_id"])
+            if row_id in ownership_ids and row["pipeline_id"] != chunk.pipeline_id:
                 raise ValueError(
                     "edge target pipeline mismatch for "
                     f"chunk_id={chunk.chunk_id}: target={row['chunk_id']}"
                 )
+            if row_id in derivation_ids and row["pipeline_id"] == chunk.pipeline_id:
+                derivation_sources.append(
+                    SourceAuthority(
+                        chunk_id=row_id,
+                        base_trust=float(row["base_trust"]),
+                        scope="global" if str(row["scope"]) == "global" else "pipeline",
+                    )
+                )
+        if derivation_sources:
+            chunk, _ = clamp_chunk_to_sources(chunk, derivation_sources)
+        return chunk
 
     async def async_get_chunk_edges(  # type: ignore[override]
         self,
@@ -3063,6 +3388,20 @@ class AsyncPgvectorStore(BaseStore):
 
     def _row_to_chunk(self, row: dict[str, Any]) -> SubconsciousChunk:
         created_at = float(row["created_at"])
+        raw_meta = row.get("meta")
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) and raw_meta else (raw_meta if isinstance(raw_meta, dict) else {})
+        raw_source_refs = row.get("source_refs")
+        source_refs = (
+            json.loads(raw_source_refs)
+            if isinstance(raw_source_refs, str) and raw_source_refs
+            else (list(raw_source_refs) if isinstance(raw_source_refs, list) else [])
+        )
+        raw_conditions = row.get("conditions")
+        conditions = (
+            [str(item) for item in json.loads(raw_conditions)]
+            if isinstance(raw_conditions, str) and raw_conditions
+            else ([str(item) for item in raw_conditions] if isinstance(raw_conditions, list) else [])
+        )
         return SubconsciousChunk(
             chunk_id=str(row["chunk_id"]),
             layer=str(row["layer"]),
@@ -3077,7 +3416,7 @@ class AsyncPgvectorStore(BaseStore):
             written_at_drift=float(row["written_at_drift"]) if row.get("written_at_drift") is not None else 0.0,
             result_confidence=row.get("result_confidence"),
             result_attempts=row.get("result_attempts"),
-            conditions=[],
+            conditions=conditions,
             valid_while=row.get("valid_while"),
             expiry=row.get("expiry"),
             owner=row.get("owner"),
@@ -3087,10 +3426,14 @@ class AsyncPgvectorStore(BaseStore):
             zone=str(row.get("zone", "working")),
             schema_version=int(row.get("schema_version", 1)),
             supersedes=row.get("supersedes"),
-            source_refs=[],
+            source_refs=source_refs,
+            raw_ref=meta.get("raw_ref") if isinstance(meta, dict) else None,
             age_seconds=max(0.0, time.time() - created_at),
+            retrieval_count=int(row["retrieval_count"]) if row.get("retrieval_count") is not None else 0,
+            last_retrieved_at=float(row["last_retrieved_at"]) if row.get("last_retrieved_at") is not None else None,
             dissent_count=int(row.get("dissent_count") or 0),
             verified=bool(row.get("verified")) if row.get("verified") is not None else False,
+            embedding=self._decode_embedding(row.get("embedding")),
             valid_from=float(row["valid_from"]) if row.get("valid_from") is not None else None,
             valid_to=float(row["valid_to"]) if row.get("valid_to") is not None else None,
             superseded_by=row.get("superseded_by"),
@@ -3518,9 +3861,21 @@ class AsyncPgvectorStore(BaseStore):
                 desc = cur.description
 
             all_chunks = [self._row_to_chunk(self._normalize_row(r, desc)) for r in rows]
+            now = time.time()
+            unexpired = [c for c in all_chunks if c.expiry is None or c.expiry > now]
+            report.skipped += len(all_chunks) - len(unexpired)
+            all_chunks = unexpired
             # Historical (superseded / expired) versions are never merge candidates.
-            all_chunks, historical = split_current_and_historical(all_chunks)
+            all_chunks, historical = split_current_and_historical(all_chunks, now=now)
             report.skipped += len(historical)
+            exempt_skill_ids = registered_skill_chunk_ids(
+                (c.chunk_id, c.conditions) for c in all_chunks if c.src == "skill_ref"
+            )
+            protected_ids = {
+                c.chunk_id
+                for c in all_chunks
+                if c.src == "user_verified" or c.chunk_id in exempt_skill_ids
+            }
             eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
             report.skipped += len(all_chunks) - len(eligible)
             clusters = cluster_by_tags(eligible)
@@ -3529,6 +3884,27 @@ class AsyncPgvectorStore(BaseStore):
             for cluster in clusters:
                 candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
                 for keeper, losers in candidates:
+                    group = [keeper, *losers]
+                    protected_in_group = [c for c in group if c.chunk_id in protected_ids]
+                    if protected_in_group:
+                        if keeper.chunk_id not in protected_ids:
+                            keeper = max(
+                                protected_in_group,
+                                key=lambda c: (
+                                    1 if c.src == "user_verified" else 0,
+                                    c.base_trust,
+                                    -c.age_seconds,
+                                ),
+                            )
+                        losers = [
+                            c
+                            for c in group
+                            if c.chunk_id != keeper.chunk_id and c.chunk_id not in protected_ids
+                        ]
+                        report.skipped += sum(1 for c in protected_in_group if c.chunk_id != keeper.chunk_id)
+                        if not losers:
+                            report.skipped += 1
+                            continue
                     loser_ids = [c.chunk_id for c in losers]
                     report.merge_log.append({
                         "kept": keeper.chunk_id,
@@ -3539,6 +3915,12 @@ class AsyncPgvectorStore(BaseStore):
                     })
                     if not dry_run:
                         async with conn.cursor() as cur:
+                            prior_supersedes = parse_supersedes_ids(keeper.supersedes)
+                            merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
+                            supersedes_json = json.dumps(merged_supersedes)
+                            new_gen = keeper.generation + 1
+                            total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
+                            total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
                             for loser_id in loser_ids:
                                 await cur.execute(
                                     self._sql(
@@ -3554,6 +3936,13 @@ class AsyncPgvectorStore(BaseStore):
                                         " SET superseded_by = %s WHERE superseded_by = %s"
                                     ),
                                     (keeper.chunk_id, loser_id),
+                                )
+                                await cur.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks"
+                                        " SET caused_by = %s WHERE caused_by = %s AND chunk_id != %s"
+                                    ),
+                                    (keeper.chunk_id, loser_id, keeper.chunk_id),
                                 )
                                 await cur.execute(
                                     self._sql(
@@ -3577,15 +3966,14 @@ class AsyncPgvectorStore(BaseStore):
                                     ),
                                     (loser_id, keeper.chunk_id, EQUIVALENT_CONSOLIDATION, keeper.pipeline_id, time.time()),
                                 )
-                            supersedes_json = json.dumps(loser_ids)
-                            new_gen = keeper.generation + 1
                             await cur.execute(
                                 self._sql(
                                     "UPDATE {schema}.{prefix}chunks"
-                                    " SET generation = %s, supersedes = %s"
+                                    " SET generation = %s, supersedes = %s,"
+                                    " dissent_count = %s, retrieval_count = %s"
                                     " WHERE chunk_id = %s"
                                 ),
-                                (new_gen, supersedes_json, keeper.chunk_id),
+                                (new_gen, supersedes_json, total_dissent, total_retrieval, keeper.chunk_id),
                             )
                     report.merged += 1
                     report.tombstoned += len(loser_ids)

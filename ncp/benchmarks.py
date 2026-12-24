@@ -634,6 +634,79 @@ def run_fanin_reduce_benchmark(
         round(same_topic_pairs / contradiction_count, 4) if contradiction_count else None
     )
 
+    # High-fan-in checks (next-phase matrix P1):
+    # 1. Concurrency: parallel writes from worker threads lose zero chunks (run-scoped ids).
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    from ncp.context_policy import AccessFilter
+    from ncp.memory_policy import assert_keeper_invariants
+    from ncp.stores.consolidation import cluster_by_tags, find_merge_candidates
+
+    run_nonce = uuid4().hex[:8]
+    conc_pipeline = f"{pipeline_id}_conc_{run_nonce}"
+    conc_count = min(16, max(4, workers // 2))
+    conc_ids = [f"fanin_conc_{run_nonce}_{i}" for i in range(conc_count)]
+
+    def _write_concurrent(idx: int) -> bool:
+        return store.write(
+            SubconsciousChunk(
+                chunk_id=conc_ids[idx],
+                layer="episodic",
+                content=f"concurrent fan-in worker {idx} nonce {run_nonce} marker {idx * 17}",
+                src="tool_result",
+                written_by=f"conc_worker_{idx}",
+                pipeline_id=conc_pipeline,
+                base_trust=0.75,
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        conc_results = list(pool.map(_write_concurrent, range(conc_count)))
+    conc_persisted = len(store.get_chunks_by_ids(conc_ids))
+    concurrency_ok = all(conc_results) and conc_persisted == conc_count
+
+    # 2. Provenance integrity: every merge keeper obeys trust/scope bounds vs all cluster sources.
+    provenance_ok = True
+    checked_clusters = 0
+    for cluster in cluster_by_tags(list(default_result.chunks)):
+        for keeper, losers in find_merge_candidates(cluster, similarity_threshold=0.6):
+            checked_clusters += 1
+            try:
+                assert_keeper_invariants(keeper, [keeper, *losers])
+            except ValueError:
+                provenance_ok = False
+                break
+        if not provenance_ok:
+            break
+
+    # 3. Scoped retrieval: a global-scope foreign-pipeline chunk would surface without AccessFilter,
+    #    so AccessFilter(pipelines={pipeline_id}) must actually block it.
+    foreign_pipeline = f"{pipeline_id}_foreign_{run_nonce}"
+    foreign_id = f"fanin_foreign_global_{run_nonce}"
+    topic_query = " ".join(f"{t.topic} {t.claims[0]}" for t in _FANIN_TOPICS)
+    store.write(
+        SubconsciousChunk(
+            chunk_id=foreign_id,
+            layer="episodic",
+            content=f"{topic_query} foreign global secret leak",
+            src="user_verified",
+            base_trust=0.99,
+            verified=True,
+            written_by="foreign_worker",
+            pipeline_id=foreign_pipeline,
+            scope="global",
+        )
+    )
+    scoped_hits = store.query(
+        topic_query,
+        k=max(4, k),
+        pipeline_id=pipeline_id,
+        access_filter=AccessFilter(pipelines=frozenset({pipeline_id})),
+    )
+    scoped_retrieval_ok = all(
+        c.chunk_id != foreign_id and c.pipeline_id == pipeline_id for c in scoped_hits
+    )
+
     return {
         "benchmark": "fanin_reduce",
         "pipeline_id": pipeline_id,
@@ -672,6 +745,11 @@ def run_fanin_reduce_benchmark(
                 "fanin_dropped_malformed_count": reduced_result.fanin_dropped_malformed_count,
             },
         },
+        "checks": {
+            "concurrency": {"ok": concurrency_ok, "attempted": conc_count, "persisted": conc_persisted},
+            "provenance_integrity": {"ok": provenance_ok, "checked_clusters": checked_clusters},
+            "scoped_retrieval": {"ok": scoped_retrieval_ok, "foreign_leaked": not scoped_retrieval_ok},
+        },
         "summary": {
             "token_reduction_vs_raw_dump": _reduction_ratio(raw_dump_tokens, reduced_tokens),
             "cost_reduction_usd_vs_raw_dump": round(raw_dump_cost - reduced_cost, 6),
@@ -683,10 +761,16 @@ def run_fanin_reduce_benchmark(
             "contradiction_same_topic_fraction": contradiction_same_topic_fraction,
             "merged_near_duplicates": reduced_result.fanin_merged_count,
             "malformed_dropped": reduced_result.fanin_dropped_malformed_count,
+            "concurrency_ok": concurrency_ok,
+            "provenance_integrity_ok": provenance_ok,
+            "scoped_retrieval_ok": scoped_retrieval_ok,
             "pass": (
                 reduced_tokens < raw_dump_tokens
                 and reduced_result.fanin_merged_count > 0
                 and wasted_duplicate_slots > 0
+                and concurrency_ok
+                and provenance_ok
+                and scoped_retrieval_ok
             ),
         },
     }

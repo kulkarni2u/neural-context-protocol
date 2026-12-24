@@ -193,6 +193,20 @@ class _FakeCursor:
         if "SELECT model, COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd_total FROM" in normalized:
             self._rows = self._cost_group_rows("model", params)
             return
+        if "SELECT dst_chunk_id FROM" in normalized and "chunk_edges" in normalized:
+            self._rows = []
+            return
+        if "SELECT chunk_id FROM" in normalized and "WHERE caused_by = %s" in normalized:
+            target_id = str(params[0])
+            self._rows = [
+                {"chunk_id": row["chunk_id"]}
+                for row in self._db.chunks.values()
+                if row.get("caused_by") == target_id and row.get("chunk_id") != target_id
+            ]
+            return
+        if "SELECT src_chunk_id AS chunk_id FROM" in normalized and "chunk_edges" in normalized:
+            self._rows = []
+            return
         if "SELECT turn_id, pipeline_id, agent_id, model, input_tokens, output_tokens," in normalized:
             self._rows = self._recent_cost_rows(params)
             return
@@ -470,7 +484,7 @@ class _FakeRedisClient:
         self.expirations: dict[str, int] = {}
 
     def hset(self, key: str, mapping: dict[str, str]) -> None:
-        self.hashes[key] = dict(mapping)
+        self.hashes.setdefault(key, {}).update(mapping)
 
     def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))

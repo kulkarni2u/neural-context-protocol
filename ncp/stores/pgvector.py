@@ -18,6 +18,7 @@ import weakref
 from uuid import uuid4
 
 from ncp.config import NCPConfig
+from ncp.memory_policy import SourceAuthority, clamp_chunk_to_sources
 from ncp.stores.base import (
     FORGET_TOMBSTONE_EXPIRES_AT,
     BaseStore,
@@ -262,9 +263,9 @@ CREATE TABLE IF NOT EXISTS {schema}.{prefix}outcomes (
     turn_id TEXT,
     chunk_ids TEXT NOT NULL DEFAULT '[]',
     success INTEGER NOT NULL,
-    weight REAL NOT NULL DEFAULT 1.0,
+    weight DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     note TEXT,
-    created_at REAL NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
     consumed INTEGER NOT NULL DEFAULT 0
 );
 
@@ -752,7 +753,7 @@ class PgvectorStore(BaseStore):
             if not allow_duplicate and self._is_duplicate(connection, chunk):
                 return False
             backfilled_edges = backfill_edges_for_chunk(chunk)
-            self._assert_edge_targets_owned(connection, chunk, backfilled_edges)
+            chunk = self._assert_edge_targets_owned(connection, chunk, backfilled_edges)
             cursor = connection.cursor()
             try:
                 embedding_val = (
@@ -854,6 +855,7 @@ class PgvectorStore(BaseStore):
                 allowed = self._filter_edges_by_pipeline_ownership(connection, backfilled_edges)
                 if allowed:
                     self._upsert_chunk_edges_rows(connection, allowed)
+            self._clamp_forward_derivation_children(connection, chunk.chunk_id)
             if self.config is not None and self.config.infer_edges:
                 inferred_edges = infer_edges_for_chunk(
                     chunk,
@@ -930,6 +932,7 @@ class PgvectorStore(BaseStore):
         fallback_to_trust_recency: bool = False,
         as_of: float | None = None,
         allow_embedding: bool = True,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         _VALID_RETRIEVAL_MODES = ("hybrid", "trust_recency", "vector")
         if retrieval_mode not in _VALID_RETRIEVAL_MODES:
@@ -944,6 +947,7 @@ class PgvectorStore(BaseStore):
                 text=text, embedding=embedding, k=k, min_score=min_score,
                 layer=layer, pipeline_id=pipeline_id, scope=scope, zone=zone,
                 diversity_limit=diversity_limit, as_of=as_of,
+                access_filter=access_filter,
             )
         if allow_embedding and embedding is None and self._embedding_adapter is not None:
             embedding = self._try_embed(text, pipeline_id=pipeline_id, op="query")
@@ -958,6 +962,7 @@ class PgvectorStore(BaseStore):
                 scope=scope,
                 zone=zone,
                 as_of=as_of,
+                access_filter=access_filter,
             )
         if not rows:
             return []
@@ -1009,16 +1014,16 @@ class PgvectorStore(BaseStore):
             )
 
             for row, lexical_candidate in zip(rows, lexical_candidates, strict=True):
-                if lexical_candidate.lexical_signal is None:
-                    continue
-
-                age_seconds = max(0.0, now - float(row["created_at"]))
                 vector_score = self._vector_similarity_score(
                     query_embedding=embedding,
                     row_embedding=row.get("embedding"),
                 )
+                if lexical_candidate.lexical_signal is None and vector_score is None:
+                    continue
+
+                age_seconds = max(0.0, now - float(row["created_at"]))
                 hybrid_score = policy.score_with_vector(
-                    bm25_normalized=lexical_candidate.lexical_signal,
+                    bm25_normalized=lexical_candidate.lexical_signal or 0.0,
                     vector_normalized=vector_score,
                     age_seconds=age_seconds,
                     base_trust=_bt(row),
@@ -1101,6 +1106,7 @@ class PgvectorStore(BaseStore):
         diversity_limit: int = 2,
         blended_trust: dict[str, float] | None = None,
         as_of: float | None = None,
+        access_filter: Any | None = None,
     ) -> list[SubconsciousChunk]:
         if embedding is None:
             if self._embedding_adapter is not None:
@@ -1127,9 +1133,24 @@ class PgvectorStore(BaseStore):
         if scope is not None:
             where_clauses.append("scope = %s")
             where_params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(placeholder="%s")
+            where_clauses.extend(af_clauses)
+            where_params.extend(af_params)
+        now = time.time()
         # WI-006: exclude expired chunks from vector retrieval.
         where_clauses.append("(expiry IS NULL OR expiry > %s)")
-        where_params.append(time.time())
+        where_params.append(now)
+        # CAP-C5: push bi-temporal visibility into SQL before ORDER BY ... LIMIT.
+        if as_of is None:
+            where_clauses.append("superseded_by IS NULL AND (valid_to IS NULL OR valid_to > %s)")
+            where_params.append(now)
+        else:
+            where_clauses.append(
+                "created_at <= %s AND (valid_from IS NULL OR valid_from <= %s)"
+                " AND (valid_to IS NULL OR valid_to > %s)"
+            )
+            where_params.extend([as_of, as_of, as_of])
 
         # Always fetch k*4 to give the diversity loop enough candidates.
         result_limit = normalize_result_limit(k)
@@ -1140,7 +1161,10 @@ class PgvectorStore(BaseStore):
         with self._connect() as connection:
             cursor = connection.cursor()
             try:
-                cursor.execute("SET LOCAL ivfflat.probes = %s", (self._ivfflat_probes,))
+                cursor.execute(
+                    "SELECT set_config('ivfflat.probes', %s, true)",
+                    (str(int(self._ivfflat_probes)),),
+                )
                 cursor.execute(
                     self._sql(
                         "SELECT *, (embedding <=> %s::vector) AS vec_distance"
@@ -1154,17 +1178,45 @@ class PgvectorStore(BaseStore):
             finally:
                 self._close_cursor(cursor)
             rows = self._apply_bitemporal_filter(connection, rows, as_of=as_of)
+            if blended_trust is None and rows and self.config is not None and self.config.reputation_weight > 0.0:
+                authors = {str(r["written_by"]) for r in rows}
+                rep_data = self._load_reputation(connection, authors)
+                rw = self.config.reputation_weight
+                blended_trust = {
+                    str(row["chunk_id"]): blend_trust(
+                        float(row["base_trust"]),
+                        rep_data.get(str(row["written_by"])),
+                        rw,
+                    )
+                    for row in rows
+                }
 
+        policy = self.retrieval_policy
         results: list[SubconsciousChunk] = []
         for row in rows:
-            score = score_vector_distance(
-                None if row.get("vec_distance") is None else float(row["vec_distance"])
+            if row.get("vec_distance") is None:
+                continue
+            vector_normalized = score_vector_distance(float(row["vec_distance"]))
+            cid = str(row["chunk_id"])
+            base_trust = float(row.get("base_trust", 0.7))
+            bt = blended_trust.get(cid, base_trust) if blended_trust is not None else base_trust
+            age_seconds = max(0.0, now - float(row["created_at"])) if row.get("created_at") is not None else 0.0
+            score = policy.score_with_vector(
+                bm25_normalized=0.0,
+                vector_normalized=vector_normalized,
+                age_seconds=age_seconds,
+                base_trust=bt,
+                generation=int(row.get("generation") or 0),
+                vector_mix=1.0,
+                written_at_drift=float(row["written_at_drift"]) if row.get("written_at_drift") is not None else 0.0,
             )
             if score < min_score:
                 continue
             chunk = self._row_to_chunk(row)
             chunk.relevance = max(0.0, min(1.0, score))
             results.append(chunk)
+
+        results.sort(key=lambda c: c.relevance, reverse=True)
 
         if self.reranker is not None and self.reranker.enabled:
             results = self.reranker.rerank(text, results)
@@ -1296,7 +1348,132 @@ class PgvectorStore(BaseStore):
             allowed = self._filter_edges_by_pipeline_ownership(connection, edges)
             if not allowed:
                 return 0
-            return self._upsert_chunk_edges_rows(connection, allowed)
+            count = self._upsert_chunk_edges_rows(connection, allowed)
+            deriv_src_ids = [
+                edge.src_chunk_id
+                for edge in allowed
+                if edge.edge_type in {"caused_by", "derived_from"}
+            ]
+            if deriv_src_ids:
+                self._reclamp_derivation_for_chunks(connection, deriv_src_ids)
+            return count
+
+    def _reclamp_derivation_for_chunks(
+        self,
+        connection: Any,
+        chunk_ids: Sequence[str],
+    ) -> None:
+        from ncp.memory_policy import enforce_derivation_invariants
+
+        unique_ids = list(dict.fromkeys(cid for cid in chunk_ids if cid))
+        if not unique_ids:
+            return
+        ph = ",".join(["%s"] * len(unique_ids))
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                self._sql(
+                    f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by"
+                    f" FROM {{schema}}.{{prefix}}chunks WHERE chunk_id IN ({ph})"
+                ),
+                unique_ids,
+            )
+            child_rows = self._fetchall(cursor)
+            if not child_rows:
+                return
+            cursor.execute(
+                self._sql(
+                    f"SELECT src_chunk_id, dst_chunk_id FROM {{schema}}.{{prefix}}chunk_edges"
+                    f" WHERE src_chunk_id IN ({ph}) AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                unique_ids,
+            )
+            edge_rows = self._fetchall(cursor)
+            targets_by_child: dict[str, set[str]] = {}
+            all_targets: set[str] = set()
+            for row in child_rows:
+                cid = str(row["chunk_id"])
+                if row["caused_by"] and str(row["caused_by"]) != cid:
+                    t = str(row["caused_by"])
+                    targets_by_child.setdefault(cid, set()).add(t)
+                    all_targets.add(t)
+            for row in edge_rows:
+                src, dst = str(row["src_chunk_id"]), str(row["dst_chunk_id"])
+                if dst != src:
+                    targets_by_child.setdefault(src, set()).add(dst)
+                    all_targets.add(dst)
+            if not all_targets:
+                return
+            tph = ",".join(["%s"] * len(all_targets))
+            cursor.execute(
+                self._sql(
+                    f"SELECT chunk_id, pipeline_id, base_trust, scope"
+                    f" FROM {{schema}}.{{prefix}}chunks WHERE chunk_id IN ({tph})"
+                ),
+                list(all_targets),
+            )
+            target_map = {str(r["chunk_id"]): r for r in self._fetchall(cursor)}
+            for child in child_rows:
+                cid = str(child["chunk_id"])
+                tids = targets_by_child.get(cid)
+                if not tids:
+                    continue
+                sources = [
+                    SourceAuthority(
+                        chunk_id=tid,
+                        base_trust=float(target_map[tid]["base_trust"]),
+                        scope="global" if str(target_map[tid]["scope"]) == "global" else "pipeline",
+                    )
+                    for tid in tids
+                    if tid in target_map and target_map[tid]["pipeline_id"] == child["pipeline_id"]
+                ]
+                if not sources:
+                    continue
+                outcome = enforce_derivation_invariants(
+                    base_trust=float(child["base_trust"]),
+                    scope="global" if str(child["scope"]) == "global" else "pipeline",
+                    sources=sources,
+                )
+                if outcome.clamped_trust or outcome.clamped_scope:
+                    cursor.execute(
+                        self._sql(
+                            "UPDATE {schema}.{prefix}chunks SET base_trust = %s, scope = %s"
+                            " WHERE chunk_id = %s"
+                        ),
+                        (outcome.base_trust, outcome.scope, cid),
+                    )
+        finally:
+            self._close_cursor(cursor)
+
+    def _clamp_forward_derivation_children(
+        self,
+        connection: Any,
+        target_chunk_id: str,
+    ) -> None:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                self._sql(
+                    "SELECT chunk_id FROM {schema}.{prefix}chunks"
+                    " WHERE caused_by = %s AND chunk_id != %s"
+                ),
+                (target_chunk_id, target_chunk_id),
+            )
+            scalar_children = self._fetchall(cursor)
+            cursor.execute(
+                self._sql(
+                    "SELECT src_chunk_id AS chunk_id FROM {schema}.{prefix}chunk_edges"
+                    " WHERE dst_chunk_id = %s AND src_chunk_id != %s"
+                    " AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                (target_chunk_id, target_chunk_id),
+            )
+            edge_children = self._fetchall(cursor)
+        finally:
+            self._close_cursor(cursor)
+        child_ids = [str(r["chunk_id"]) for r in (*scalar_children, *edge_children)]
+        if child_ids:
+            self._reclamp_derivation_for_chunks(connection, child_ids)
 
     def _filter_edges_by_pipeline_ownership(
         self, connection: Any, edges: Sequence[ChunkEdge]
@@ -1329,16 +1506,32 @@ class PgvectorStore(BaseStore):
         connection: Any,
         chunk: SubconsciousChunk,
         edges: Sequence[ChunkEdge],
-    ) -> None:
-        target_ids = list({edge.dst_chunk_id for edge in edges})
-        if not target_ids:
-            return
-        placeholders = ",".join(["%s"] * len(target_ids))
+    ) -> SubconsciousChunk:
         cursor = connection.cursor()
         try:
             cursor.execute(
                 self._sql(
-                    f"SELECT chunk_id, pipeline_id FROM {{schema}}.{{prefix}}chunks"
+                    "SELECT dst_chunk_id FROM {schema}.{prefix}chunk_edges"
+                    " WHERE src_chunk_id = %s AND edge_type IN ('caused_by', 'derived_from')"
+                ),
+                (chunk.chunk_id,),
+            )
+            existing_deriv_rows = self._fetchall(cursor)
+            existing_deriv_ids = {
+                str(r["dst_chunk_id"])
+                for r in existing_deriv_rows
+                if str(r["dst_chunk_id"]) != chunk.chunk_id
+            }
+            derivation_ids = {
+                edge.dst_chunk_id for edge in edges if edge.edge_type in {"caused_by", "derived_from"}
+            } | existing_deriv_ids
+            target_ids = list({edge.dst_chunk_id for edge in edges} | existing_deriv_ids)
+            if not target_ids:
+                return chunk
+            placeholders = ",".join(["%s"] * len(target_ids))
+            cursor.execute(
+                self._sql(
+                    f"SELECT chunk_id, pipeline_id, base_trust, scope FROM {{schema}}.{{prefix}}chunks"
                     f" WHERE chunk_id IN ({placeholders})"
                 ),
                 target_ids,
@@ -1346,12 +1539,26 @@ class PgvectorStore(BaseStore):
             rows = self._fetchall(cursor)
         finally:
             self._close_cursor(cursor)
+        ownership_ids = {edge.dst_chunk_id for edge in edges}
+        derivation_sources: list[SourceAuthority] = []
         for row in rows:
-            if row["pipeline_id"] != chunk.pipeline_id:
+            row_id = str(row["chunk_id"])
+            if row_id in ownership_ids and row["pipeline_id"] != chunk.pipeline_id:
                 raise ValueError(
                     "edge target pipeline mismatch for "
                     f"chunk_id={chunk.chunk_id}: target={row['chunk_id']}"
                 )
+            if row_id in derivation_ids and row["pipeline_id"] == chunk.pipeline_id:
+                derivation_sources.append(
+                    SourceAuthority(
+                        chunk_id=row_id,
+                        base_trust=float(row["base_trust"]),
+                        scope="global" if str(row["scope"]) == "global" else "pipeline",
+                    )
+                )
+        if derivation_sources:
+            chunk, _ = clamp_chunk_to_sources(chunk, derivation_sources)
+        return chunk
 
     def get_chunk_edges(
         self,
@@ -2779,6 +2986,85 @@ class PgvectorStore(BaseStore):
             rows = self._apply_bitemporal_filter(connection, rows, as_of=as_of)
         return [self._row_to_chunk(row) for row in rows]
 
+    def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        tombstoned_ids: set[str] = set()
+        rows: list[dict[str, Any]] = []
+        with self._connect() as connection:
+            for offset in range(0, len(unique_ids), 500):
+                batch = unique_ids[offset : offset + 500]
+                placeholders = ",".join(["%s"] * len(batch))
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(
+                        self._sql(
+                            f"SELECT chunk_id FROM {{schema}}.{{prefix}}tombstones"
+                            f" WHERE chunk_id IN ({placeholders})"
+                        ),
+                        tuple(batch),
+                    )
+                    for r in self._fetchall(cursor):
+                        tombstoned_ids.add(str(r["chunk_id"]))
+                    cursor.execute(
+                        self._sql(
+                            f"SELECT * FROM {{schema}}.{{prefix}}chunks"
+                            f" WHERE chunk_id IN ({placeholders})"
+                        ),
+                        tuple(batch),
+                    )
+                    rows.extend(self._fetchall(cursor))
+                finally:
+                    self._close_cursor(cursor)
+        for row in rows:
+            chunk = self._row_to_chunk(row)
+            out[chunk.chunk_id] = {
+                "chunk": chunk,
+                "tombstoned": chunk.chunk_id in tombstoned_ids,
+            }
+        for cid in tombstoned_ids:
+            out.setdefault(cid, {"chunk": None, "tombstoned": True})
+        return out
+
+    def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}
+        from ncp.stores.calibration import MAX_ALIAS_DEPTH
+        aliases: dict[str, str] = {}
+        with self._connect() as connection:
+            frontier = list(unique_ids)
+            seen: set[str] = set()
+            for _ in range(MAX_ALIAS_DEPTH):
+                if not frontier:
+                    break
+                seen.update(frontier)
+                ph = ",".join(["%s"] * len(frontier))
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(
+                        self._sql(
+                            f"SELECT alias_id, target_id"
+                            f" FROM {{schema}}.{{prefix}}chunk_aliases"
+                            f" WHERE alias_id IN ({ph})"
+                        ),
+                        tuple(frontier),
+                    )
+                    rows = self._fetchall(cursor)
+                finally:
+                    self._close_cursor(cursor)
+                next_frontier: list[str] = []
+                for row in rows:
+                    loser = str(row["alias_id"])
+                    keeper = str(row["target_id"])
+                    aliases[loser] = keeper
+                    if keeper not in seen:
+                        next_frontier.append(keeper)
+                frontier = next_frontier
+        return aliases
+
     def get_working_zone(
         self,
         *,
@@ -3359,9 +3645,21 @@ class PgvectorStore(BaseStore):
                 self._close_cursor(cursor)
 
             all_chunks = [self._row_to_chunk(row) for row in rows]
+            now = time.time()
+            unexpired = [c for c in all_chunks if c.expiry is None or c.expiry > now]
+            report.skipped += len(all_chunks) - len(unexpired)
+            all_chunks = unexpired
             # Historical (superseded / expired) versions are never merge candidates.
-            all_chunks, historical = split_current_and_historical(all_chunks)
+            all_chunks, historical = split_current_and_historical(all_chunks, now=now)
             report.skipped += len(historical)
+            exempt_skill_ids = registered_skill_chunk_ids(
+                (c.chunk_id, c.conditions) for c in all_chunks if c.src == "skill_ref"
+            )
+            protected_ids = {
+                c.chunk_id
+                for c in all_chunks
+                if c.src == "user_verified" or c.chunk_id in exempt_skill_ids
+            }
             eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
             report.skipped += len(all_chunks) - len(eligible)
             clusters = cluster_by_tags(eligible)
@@ -3370,6 +3668,27 @@ class PgvectorStore(BaseStore):
             for cluster in clusters:
                 candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
                 for keeper, losers in candidates:
+                    group = [keeper, *losers]
+                    protected_in_group = [c for c in group if c.chunk_id in protected_ids]
+                    if protected_in_group:
+                        if keeper.chunk_id not in protected_ids:
+                            keeper = max(
+                                protected_in_group,
+                                key=lambda c: (
+                                    1 if c.src == "user_verified" else 0,
+                                    c.base_trust,
+                                    -c.age_seconds,
+                                ),
+                            )
+                        losers = [
+                            c
+                            for c in group
+                            if c.chunk_id != keeper.chunk_id and c.chunk_id not in protected_ids
+                        ]
+                        report.skipped += sum(1 for c in protected_in_group if c.chunk_id != keeper.chunk_id)
+                        if not losers:
+                            report.skipped += 1
+                            continue
                     loser_ids = [c.chunk_id for c in losers]
                     report.merge_log.append({
                         "kept": keeper.chunk_id,
@@ -3381,6 +3700,12 @@ class PgvectorStore(BaseStore):
                     if not dry_run:
                         cursor = connection.cursor()
                         try:
+                            prior_supersedes = parse_supersedes_ids(keeper.supersedes)
+                            merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
+                            supersedes_json = json.dumps(merged_supersedes)
+                            new_gen = keeper.generation + 1
+                            total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
+                            total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
                             for loser_id in loser_ids:
                                 cursor.execute(
                                     self._sql("DELETE FROM {schema}.{prefix}chunks WHERE chunk_id = %s"),
@@ -3393,6 +3718,13 @@ class PgvectorStore(BaseStore):
                                         " SET superseded_by = %s WHERE superseded_by = %s"
                                     ),
                                     (keeper.chunk_id, loser_id),
+                                )
+                                cursor.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks"
+                                        " SET caused_by = %s WHERE caused_by = %s AND chunk_id != %s"
+                                    ),
+                                    (keeper.chunk_id, loser_id, keeper.chunk_id),
                                 )
                                 cursor.execute(
                                     self._sql(
@@ -3415,13 +3747,12 @@ class PgvectorStore(BaseStore):
                                     ),
                                     (loser_id, keeper.chunk_id, EQUIVALENT_CONSOLIDATION, keeper.pipeline_id, time.time()),
                                 )
-                            supersedes_json = json.dumps(loser_ids)
-                            new_gen = keeper.generation + 1
                             cursor.execute(
                                 self._sql(
-                                    "UPDATE {schema}.{prefix}chunks SET generation = %s, supersedes = %s WHERE chunk_id = %s"
+                                    "UPDATE {schema}.{prefix}chunks SET generation = %s, supersedes = %s,"
+                                    " dissent_count = %s, retrieval_count = %s WHERE chunk_id = %s"
                                 ),
-                                (new_gen, supersedes_json, keeper.chunk_id),
+                                (new_gen, supersedes_json, total_dissent, total_retrieval, keeper.chunk_id),
                             )
                         finally:
                             self._close_cursor(cursor)
@@ -4367,6 +4698,7 @@ class PgvectorStore(BaseStore):
         scope: str | None,
         zone: str,
         as_of: float | None = None,
+        access_filter: Any | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["zone = %s"]
         params: list[object] = [zone]
@@ -4381,6 +4713,10 @@ class PgvectorStore(BaseStore):
         if scope is not None:
             clauses.append("scope = %s")
             params.append(scope)
+        if access_filter is not None:
+            af_clauses, af_params = access_filter.sql_clauses(placeholder="%s")
+            clauses.extend(af_clauses)
+            params.extend(af_params)
         # WI-006: never surface chunks whose expiry has passed.
         clauses.append("(expiry IS NULL OR expiry > %s)")
         params.append(time.time())
@@ -4645,6 +4981,8 @@ class PgvectorStore(BaseStore):
 
     def _row_to_chunk(self, row: dict[str, Any]) -> SubconsciousChunk:
         created_at = float(row["created_at"])
+        raw_meta = row.get("meta")
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) and raw_meta else (raw_meta if isinstance(raw_meta, dict) else {})
         return SubconsciousChunk(
             chunk_id=str(row["chunk_id"]),
             layer=str(row["layer"]),
@@ -4670,9 +5008,13 @@ class PgvectorStore(BaseStore):
             schema_version=int(row["schema_version"]),
             supersedes=row["supersedes"],
             source_refs=self._decode_json_list(row["source_refs"]),
+            raw_ref=meta.get("raw_ref") if isinstance(meta, dict) else None,
             age_seconds=max(0.0, time.time() - created_at),
+            retrieval_count=int(row["retrieval_count"]) if row.get("retrieval_count") is not None else 0,
+            last_retrieved_at=float(row["last_retrieved_at"]) if row.get("last_retrieved_at") is not None else None,
             dissent_count=int(row["dissent_count"]) if row.get("dissent_count") is not None else 0,
             verified=bool(row.get("verified")) if row.get("verified") is not None else False,
+            embedding=self._decode_embedding(row.get("embedding")),
             valid_from=float(row["valid_from"]) if row.get("valid_from") is not None else None,
             valid_to=float(row["valid_to"]) if row.get("valid_to") is not None else None,
             superseded_by=row.get("superseded_by"),

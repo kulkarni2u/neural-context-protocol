@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import math
 import tempfile
+from typing import Any, Literal
 
 from ncp.api import agent as make_agent
 from ncp.assembler import Assembler
@@ -57,6 +58,11 @@ __all__ = [
     "matched_budget_conditions",
     "PairedResult",
     "paired_comparison",
+    "FailureCategory",
+    "FailureAttribution",
+    "FailureReport",
+    "classify_outcome_failure",
+    "build_failure_report",
 ]
 
 
@@ -329,3 +335,194 @@ def paired_comparison(a: Sequence[float], b: Sequence[float]) -> PairedResult:
         tail = sum(math.comb(m, i) for i in range(k + 1)) / 2**m
         p = min(1.0, 2 * tail)
     return PairedResult(n, mean, low, high, wins, losses, ties, p)
+
+
+# ---------------------------------------------------------------------------
+# Failure-aware offline evaluation (P1-C)
+# ---------------------------------------------------------------------------
+
+FailureCategory = Literal[
+    "retrieval_miss",
+    "low_trust_source",
+    "contradicted_source",
+    "expired_or_superseded_source",
+    "missing_source",
+    "unattributed_failure",
+]
+
+
+@dataclass(frozen=True)
+class FailureAttribution:
+    """Offline classification of a single failed ``OutcomeRecord``."""
+
+    outcome_id: str
+    turn_id: str | None
+    category: FailureCategory
+    chunk_ids: tuple[str, ...]
+    eval_source: str
+    detail: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "outcome_id": self.outcome_id,
+            "turn_id": self.turn_id,
+            "category": self.category,
+            "chunk_ids": list(self.chunk_ids),
+            "eval_source": self.eval_source,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class FailureReport:
+    """Aggregate offline report over recorded outcomes and chunk provenance."""
+
+    total_outcomes: int
+    success_count: int
+    failure_count: int
+    by_category: dict[str, int]
+    by_eval_source: dict[str, int]
+    attributions: tuple[FailureAttribution, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "total_outcomes": self.total_outcomes,
+            "success_count": self.success_count,
+            "failure_count": self.failure_count,
+            "by_category": dict(self.by_category),
+            "by_eval_source": dict(self.by_eval_source),
+            "attributions": [a.to_dict() for a in self.attributions],
+        }
+
+
+def classify_outcome_failure(
+    outcome: Any,
+    store: Any,
+    *,
+    now: float | None = None,
+    min_trust_threshold: float = 0.5,
+) -> FailureAttribution:
+    """Classify a failed ``OutcomeRecord`` using chunk lineage (offline-only).
+
+    Runs privileged (no ``access_filter``) over the local store so offline
+    operators can diagnose failures across expired, superseded, tombstoned,
+    contradicted, and low-trust ancestors.
+    """
+    from ncp.provenance import explain_chunk
+
+    chunk_ids = tuple(str(cid) for cid in getattr(outcome, "chunk_ids", ()))
+    outcome_id = str(getattr(outcome, "outcome_id", ""))
+    turn_id = getattr(outcome, "turn_id", None)
+    eval_source = str(getattr(outcome, "eval_source", "self_report"))
+
+    if not chunk_ids:
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="retrieval_miss",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail="failed outcome attributed no retrieved chunks",
+        )
+
+    explanations = [
+        explain_chunk(store, cid, max_depth=4, now=now)
+        for cid in chunk_ids
+    ]
+
+    if any(not exp.found or exp.has_missing_source or exp.has_tombstoned_source for exp in explanations):
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="missing_source",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail="one or more attributed chunks or their sources are missing or tombstoned",
+        )
+    if any(exp.root_contradicted or exp.has_contradicted_source for exp in explanations):
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="contradicted_source",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail="attributed chunk or ancestor has a contradicts edge",
+        )
+    if any(
+        exp.has_expired_source
+        or exp.has_superseded_source
+        or (exp.nodes and (exp.nodes[0].expired or exp.nodes[0].superseded))
+        for exp in explanations
+    ):
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="expired_or_superseded_source",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail="attributed chunk or ancestor is expired or superseded",
+        )
+    low_trust_ids = sorted(
+        {
+            node.chunk_id
+            for exp in explanations
+            for node in exp.nodes
+            if node.base_trust is not None and float(node.base_trust) < min_trust_threshold
+        }
+    )
+    if low_trust_ids:
+        return FailureAttribution(
+            outcome_id=outcome_id,
+            turn_id=turn_id,
+            category="low_trust_source",
+            chunk_ids=chunk_ids,
+            eval_source=eval_source,
+            detail=f"attributed chunk(s) or ancestor(s) below trust threshold {min_trust_threshold}: {','.join(low_trust_ids)}",
+        )
+    return FailureAttribution(
+        outcome_id=outcome_id,
+        turn_id=turn_id,
+        category="unattributed_failure",
+        chunk_ids=chunk_ids,
+        eval_source=eval_source,
+        detail="attributed chunks were present, current, uncontradicted, and above trust threshold",
+    )
+
+
+def build_failure_report(
+    store: Any,
+    *,
+    outcomes: Sequence[Any] | None = None,
+    now: float | None = None,
+    min_trust_threshold: float = 0.5,
+    limit: int = 500,
+) -> FailureReport:
+    """Build an aggregate offline failure-attribution report from stored outcomes."""
+    records = list(outcomes) if outcomes is not None else list(store.list_outcomes(limit=limit))
+    success_count = 0
+    attributions: list[FailureAttribution] = []
+    by_category: dict[str, int] = {}
+    by_eval_source: dict[str, int] = {}
+
+    for rec in records:
+        if bool(getattr(rec, "success", False)):
+            success_count += 1
+            continue
+        attr = classify_outcome_failure(
+            rec,
+            store,
+            now=now,
+            min_trust_threshold=min_trust_threshold,
+        )
+        attributions.append(attr)
+        by_category[attr.category] = by_category.get(attr.category, 0) + 1
+        by_eval_source[attr.eval_source] = by_eval_source.get(attr.eval_source, 0) + 1
+
+    return FailureReport(
+        total_outcomes=len(records),
+        success_count=success_count,
+        failure_count=len(attributions),
+        by_category=dict(sorted(by_category.items())),
+        by_eval_source=dict(sorted(by_eval_source.items())),
+        attributions=tuple(attributions),
+    )
