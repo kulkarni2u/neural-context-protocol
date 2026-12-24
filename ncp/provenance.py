@@ -71,7 +71,8 @@ class ProvenanceNode:
     @property
     def flags(self) -> list[str]:
         out: list[str] = []
-        if not self.exists:
+        # A consolidated loser is merged into its keeper, not missing.
+        if not self.exists and not self.aliased_to:
             out.append("missing")
         if self.redacted:
             out.append("redacted")
@@ -79,7 +80,8 @@ class ProvenanceNode:
             out.append("expired")
         if self.superseded:
             out.append("superseded")
-        if self.tombstoned:
+        # A merged loser's tombstone is consolidation bookkeeping, not a removal.
+        if self.tombstoned and not (self.aliased_to and not self.exists):
             out.append("tombstoned")
         if self.contradicted_by:
             out.append("contradicted")
@@ -257,10 +259,14 @@ def _build_node(
 
 
 def _detect_directed_cycle(links: list[ProvenanceLink]) -> bool:
-    """True iff the non-contradicts lineage links contain a true directed cycle."""
+    """True iff the lineage links contain a true directed cycle.
+
+    ``contradicts`` is not lineage, and ``aliased_to`` only closes the loop with
+    a keeper's own ``supersedes`` record of the loser it absorbed.
+    """
     adj: dict[str, list[str]] = {}
     for lnk in links:
-        if lnk.relation == "contradicts":
+        if lnk.relation in ("contradicts", "aliased_to"):
             continue
         adj.setdefault(lnk.src_chunk_id, []).append(lnk.dst_chunk_id)
     state: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=done
@@ -290,12 +296,17 @@ def explain_chunk(
     now: float | None = None,
     access_filter: AccessFilter | None = None,
     visible_pipelines: Iterable[str] | None = None,
+    relations: Iterable[str] | None = None,
 ) -> ChunkExplanation:
     """Walk provenance and lineage edges for ``chunk_id`` (read-only).
 
     Chunks rejected by ``access_filter`` or outside ``visible_pipelines``
     (global-scope chunks are always inside) are reported exactly like ids that
     do not exist, so the result never confirms that they do.
+
+    ``relations`` limits the walk to those link relations; consolidation
+    aliases (``aliased_to``) are always followed. ``contradicted_by`` lists
+    chunks in a ``contradicts`` dispute with the node, in either direction.
     """
     if not chunk_id or not isinstance(chunk_id, str):
         raise ValueError("chunk_id must be a non-empty string")
@@ -308,10 +319,10 @@ def explain_chunk(
     nodes: list[ProvenanceNode] = []
     links: list[ProvenanceLink] = []
     seen_links: set[tuple[str, str, str]] = set()
-    outgoing_sources: dict[str, set[str]] = {}
     max_depth_reached = False
 
     visible = None if visible_pipelines is None else frozenset(visible_pipelines)
+    followed = None if relations is None else frozenset(relations) | {"aliased_to"}
     restricted = visible is not None or access_filter is not None
 
     def _allows(chunk: SubconsciousChunk) -> bool:
@@ -347,7 +358,7 @@ def explain_chunk(
             batch_ids, edge_types=["contradicts"], direction="in", limit=edge_limit
         )
 
-        # Group outgoing edges and incoming contradicts edges by node id.
+        # Group outgoing edges, and contradicts edges of either direction, by node id.
         out_by_src: dict[str, list[ChunkEdge]] = {}
         for edge in out_edges:
             out_by_src.setdefault(edge.src_chunk_id, []).append(edge)
@@ -360,18 +371,18 @@ def explain_chunk(
                 contradicts_by_id.setdefault(edge.src_chunk_id, set()).add(edge.dst_chunk_id)
 
         contra_records: dict[str, dict[str, Any]] = dict(records)
-        if restricted and contradicts_by_id:
+        if restricted:
             allowed_batch_ids = [
                 cid for cid, _ in level_items if (records.get(cid) or {}).get("chunk") is not None
             ]
-            missing_neighbor_ids = sorted(
-                {
-                    nid
-                    for cid in allowed_batch_ids
-                    for nid in contradicts_by_id.get(cid, set())
-                    if nid not in contra_records
-                }
+            neighbor_ids = {nid for cid in allowed_batch_ids for nid in contradicts_by_id.get(cid, set())}
+            neighbor_ids.update(
+                edge.dst_chunk_id
+                for cid in allowed_batch_ids
+                for edge in out_by_src.get(cid, [])
+                if edge.edge_type == "contradicts"
             )
+            missing_neighbor_ids = sorted(neighbor_ids - contra_records.keys())
             if missing_neighbor_ids:
                 contra_records.update(_fetch_raw_records(store, missing_neighbor_ids))
 
@@ -403,8 +414,18 @@ def explain_chunk(
             )
             nodes.append(node)
 
-            # Never traverse outgoing links from a missing (or hidden) node.
             if not node.exists:
+                # Never traverse outgoing links from a missing (or hidden)
+                # node, except from a merged loser to its keeper. The hop costs
+                # no depth: both ids name the same memory.
+                if aliased_to is not None:
+                    link_key = (cid, aliased_to, "aliased_to")
+                    if link_key not in seen_links:
+                        seen_links.add(link_key)
+                        links.append(ProvenanceLink(src_chunk_id=cid, dst_chunk_id=aliased_to, relation="aliased_to"))
+                    if aliased_to not in enqueued:
+                        enqueued.add(aliased_to)
+                        queue.appendleft((aliased_to, depth))
                 continue
 
             chunk: SubconsciousChunk = record["chunk"]  # type: ignore[index]
@@ -431,12 +452,12 @@ def explain_chunk(
                     next_targets.append((edge.dst_chunk_id, edge.edge_type, float(edge.weight)))
 
             for dst, rel, weight in next_targets:
+                if followed is not None and rel not in followed:
+                    continue
                 link_key = (cid, dst, rel)
                 if link_key not in seen_links:
                     seen_links.add(link_key)
                     links.append(ProvenanceLink(src_chunk_id=cid, dst_chunk_id=dst, relation=rel, weight=weight))
-                if rel != "contradicts":
-                    outgoing_sources.setdefault(cid, set()).add(dst)
                 if dst in enqueued:
                     continue
                 if depth >= max_depth:
@@ -445,15 +466,22 @@ def explain_chunk(
                 enqueued.add(dst)
                 queue.append((dst, depth + 1))
 
+    # Merged losers are neither sources themselves nor give their keeper one.
+    merged = {n.chunk_id for n in nodes if not n.exists and n.aliased_to}
+    has_source = {
+        lnk.src_chunk_id for lnk in links if lnk.relation != "contradicts" and lnk.dst_chunk_id not in merged
+    }
     root_sources = sorted(
-        n.chunk_id
-        for n in nodes
-        if n.chunk_id != chunk_id and not outgoing_sources.get(n.chunk_id)
+        n.chunk_id for n in nodes if n.chunk_id not in has_source | merged | {chunk_id}
     )
     source_nodes = [n for n in nodes if n.chunk_id != chunk_id]
-    root_node = nodes[0] if nodes else None
-    found = bool(root_node is not None and root_node.exists)
-    root_contradicted = bool(root_node is not None and root_node.contradicted_by)
+    # A merged loser is explained by the keeper that now stands for it.
+    root_ids = {chunk_id}
+    if chunk_id in merged:
+        root_ids.add(str(nodes[0].aliased_to))
+    root_nodes = [n for n in nodes if n.chunk_id in root_ids]
+    found = any(n.exists for n in root_nodes)
+    root_contradicted = any(bool(n.contradicted_by) for n in root_nodes)
     return ChunkExplanation(
         chunk_id=chunk_id,
         found=found,
@@ -464,8 +492,8 @@ def explain_chunk(
         has_expired_source=any(n.expired for n in source_nodes),
         has_superseded_source=any(n.superseded for n in source_nodes),
         has_contradicted_source=any(bool(n.contradicted_by) for n in source_nodes),
-        has_tombstoned_source=any(n.tombstoned for n in source_nodes),
-        has_missing_source=any(not n.exists for n in source_nodes),
+        has_tombstoned_source=any(n.tombstoned and n.chunk_id not in merged for n in source_nodes),
+        has_missing_source=any(not n.exists and n.chunk_id not in merged for n in source_nodes),
         has_redacted_source=any(n.redacted for n in source_nodes),
         cycle_detected=_detect_directed_cycle(links),
         max_depth_reached=max_depth_reached,

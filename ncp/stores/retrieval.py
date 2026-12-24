@@ -13,6 +13,7 @@ after fusion so old derived chunks are demoted regardless of signal mix.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from typing import Callable, TYPE_CHECKING, TypeVar
@@ -268,6 +269,34 @@ def score_vector_distance(distance: float | None) -> float:
         distance = 1.0
     bounded = max(0.0, float(distance))
     return 1.0 / (1.0 + bounded)
+
+
+# Every pgvector ``chunks`` column except ``embedding``. A 1536-d vector is ~20KB
+# of text per row, so ranking queries compute distance in SQL and leave it behind.
+PG_CHUNK_COLUMNS = (
+    "chunk_id, pipeline_id, scope, zone, layer, chunk_type, content, src, written_by,"
+    " caused_by, conscious_hash, evidence_id, version, supersedes, source_refs,"
+    " schema_version, created_at, base_trust, generation, result_confidence,"
+    " result_attempts, conditions, valid_while, expiry, owner, meta, retrieval_count,"
+    " last_retrieved_at, written_at_drift, dissent_count, verified, valid_from,"
+    " valid_to, superseded_by"
+)
+
+
+def parse_pgvector_text(body: str) -> list[float]:
+    """Parse pgvector's ``[x,y,...]`` text form."""
+    return [float(item) for item in json.loads(body)]
+
+
+def similarity_from_cosine_distance(distance: float | None) -> float | None:
+    """Map pgvector ``<=>`` to the [0, 1] hybrid vector signal.
+
+    NULL (no stored vector) and NaN (zero vector) yield no signal.
+    """
+    if distance is None or math.isnan(float(distance)):
+        return None
+    cosine = max(-1.0, min(1.0, 1.0 - float(distance)))
+    return (cosine + 1.0) / 2.0
 
 
 def normalize_result_limit(k: int) -> int:

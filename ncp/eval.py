@@ -38,14 +38,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import math
+import re
 import tempfile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ncp.api import agent as make_agent
 from ncp.assembler import Assembler
 from ncp.stores.sqlite import SQLiteStore
 from ncp.tokens import estimate_tokens
 from ncp.types import BudgetContext, SubconsciousChunk
+
+if TYPE_CHECKING:
+    from ncp.provenance import ChunkExplanation
 
 __all__ = [
     "NEGATION_MARKERS",
@@ -351,6 +355,15 @@ FailureCategory = Literal[
 ]
 
 
+# Relations along which a chunk's content rests on another. ``supersedes`` and
+# ``raw_ref`` point at replaced or unfiltered text, which is not evidence.
+_EVIDENCE_RELATIONS = frozenset({"caused_by", "evidence_id", "derived_from", "source_ref"})
+# ``evidence_id``/``source_refs`` are free-form (URLs, files, log ids). An id
+# with no trace in the store is only a missing chunk if NCP generated it.
+_GENERATED_CHUNK_ID = re.compile(r"(?:sub|raw)_[0-9a-f]{8,}")
+_LINEAGE_DEPTH = 32
+
+
 @dataclass(frozen=True)
 class FailureAttribution:
     """Offline classification of a single failed ``OutcomeRecord``."""
@@ -426,42 +439,28 @@ def classify_outcome_failure(
         )
 
     explanations = [
-        explain_chunk(store, cid, max_depth=4, now=now)
+        explain_chunk(store, cid, max_depth=_LINEAGE_DEPTH, now=now, relations=_EVIDENCE_RELATIONS)
         for cid in chunk_ids
     ]
 
-    if any(not exp.found or exp.has_missing_source or exp.has_tombstoned_source for exp in explanations):
+    def _attribute(category: FailureCategory, detail: str) -> FailureAttribution:
         return FailureAttribution(
             outcome_id=outcome_id,
             turn_id=turn_id,
-            category="missing_source",
+            category=category,
             chunk_ids=chunk_ids,
             eval_source=eval_source,
-            detail="one or more attributed chunks or their sources are missing or tombstoned",
+            detail=detail,
         )
-    if any(exp.root_contradicted or exp.has_contradicted_source for exp in explanations):
-        return FailureAttribution(
-            outcome_id=outcome_id,
-            turn_id=turn_id,
-            category="contradicted_source",
-            chunk_ids=chunk_ids,
-            eval_source=eval_source,
-            detail="attributed chunk or ancestor has a contradicts edge",
-        )
-    if any(
-        exp.has_expired_source
-        or exp.has_superseded_source
-        or (exp.nodes and (exp.nodes[0].expired or exp.nodes[0].superseded))
-        for exp in explanations
-    ):
-        return FailureAttribution(
-            outcome_id=outcome_id,
-            turn_id=turn_id,
-            category="expired_or_superseded_source",
-            chunk_ids=chunk_ids,
-            eval_source=eval_source,
-            detail="attributed chunk or ancestor is expired or superseded",
-        )
+
+    if any(_has_lost_source(exp) for exp in explanations):
+        return _attribute("missing_source", "one or more attributed chunks or their sources are missing or tombstoned")
+    # An edge reads "src contradicts dst": only the dst side is under dispute.
+    lineage = sorted({node.chunk_id for exp in explanations for node in exp.nodes if node.exists})
+    if lineage and store.get_chunk_edges(lineage, edge_types=["contradicts"], direction="in"):
+        return _attribute("contradicted_source", "attributed chunk or ancestor is contradicted")
+    if any(node.expired or node.superseded for exp in explanations for node in exp.nodes):
+        return _attribute("expired_or_superseded_source", "attributed chunk or ancestor is expired or superseded")
     low_trust_ids = sorted(
         {
             node.chunk_id
@@ -471,21 +470,36 @@ def classify_outcome_failure(
         }
     )
     if low_trust_ids:
-        return FailureAttribution(
-            outcome_id=outcome_id,
-            turn_id=turn_id,
-            category="low_trust_source",
-            chunk_ids=chunk_ids,
-            eval_source=eval_source,
-            detail=f"attributed chunk(s) or ancestor(s) below trust threshold {min_trust_threshold}: {','.join(low_trust_ids)}",
+        return _attribute(
+            "low_trust_source",
+            f"attributed chunk(s) or ancestor(s) below trust threshold {min_trust_threshold}: {','.join(low_trust_ids)}",
         )
-    return FailureAttribution(
-        outcome_id=outcome_id,
-        turn_id=turn_id,
-        category="unattributed_failure",
-        chunk_ids=chunk_ids,
-        eval_source=eval_source,
-        detail="attributed chunks were present, current, uncontradicted, and above trust threshold",
+    if any(exp.max_depth_reached for exp in explanations):
+        return _attribute(
+            "unattributed_failure",
+            f"no cause found within lineage depth {_LINEAGE_DEPTH}; deeper ancestors were not checked",
+        )
+    return _attribute(
+        "unattributed_failure",
+        "attributed chunks were present, current, uncontradicted, and above trust threshold",
+    )
+
+
+def _has_lost_source(explanation: ChunkExplanation) -> bool:
+    """True if the chunk, or a chunk its evidence rests on, is gone."""
+    if not explanation.found:
+        return True
+    # These relations (and an alias) always name a chunk, unlike free-form refs.
+    chunk_refs = {
+        link.dst_chunk_id
+        for link in explanation.links
+        if link.relation in ("caused_by", "derived_from", "aliased_to")
+    }
+    return explanation.has_tombstoned_source or any(
+        not node.exists
+        and not node.aliased_to
+        and (node.chunk_id in chunk_refs or _GENERATED_CHUNK_ID.fullmatch(node.chunk_id) is not None)
+        for node in explanation.nodes[1:]
     )
 
 

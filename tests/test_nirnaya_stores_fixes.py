@@ -257,7 +257,7 @@ def test_sqlite_consolidate_unions_supersedes_sums_counts_and_repoints_caused_by
     assert int(keeper["retrieval_count"]) == 8
     assert int(keeper["dissent_count"]) == 3
     assert child["caused_by"] == "c_keep"
-    assert keeper["caused_by"] == "c_lose"
+    assert keeper["caused_by"] is None  # its source was merged away
 
 
 # ---------------------------------------------------------------------------

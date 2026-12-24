@@ -46,6 +46,7 @@ from ncp.stores.consolidation import (
     cluster_by_tags,
     find_merge_candidates,
     is_near_duplicate,
+    merged_dissent_count,
     split_current_and_historical,
 )
 from ncp.stores.graph import (
@@ -58,14 +59,17 @@ from ncp.stores.graph import (
 )
 from ncp.stores.redis_coordination import RedisCoordination
 from ncp.stores.retrieval import (
+    PG_CHUNK_COLUMNS,
     DEFAULT_RETRIEVAL_POLICY,
     RetrievalPolicy,
     apply_diversity_limit,
     blend_trust,
     build_lexical_candidates,
     normalize_result_limit,
+    parse_pgvector_text,
     score_trust_recency_candidate,
     score_vector_distance,
+    similarity_from_cosine_distance,
 )
 from ncp.tokens import estimate_tokens
 from ncp.stores import overview_sql, task_sql
@@ -194,6 +198,9 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_chunks_layer
     ON {schema}.{prefix}chunks(layer);
 CREATE INDEX IF NOT EXISTS {prefix}idx_chunks_created
     ON {schema}.{prefix}chunks(created_at);
+
+CREATE INDEX IF NOT EXISTS {prefix}idx_chunks_caused_by
+    ON {schema}.{prefix}chunks(caused_by) WHERE caused_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS {prefix}idx_chunks_embedding
     ON {schema}.{prefix}chunks
     USING ivfflat (embedding vector_cosine_ops)
@@ -749,7 +756,9 @@ class PgvectorStore(BaseStore):
             raise ValueError(f"embedding must have 1536 dimensions, got {len(chunk.embedding)}")
         with self._connect() as connection:
             self._soft_gc(connection)
-            if self._is_forgotten(connection, chunk.chunk_id):
+            if self._is_forgotten(connection, chunk.chunk_id) or self._is_merged_away(
+                connection, chunk.chunk_id
+            ):
                 return False
             self._assert_src_immutable(connection, chunk)
             if not allow_duplicate and self._is_duplicate(connection, chunk):
@@ -965,6 +974,8 @@ class PgvectorStore(BaseStore):
                 zone=zone,
                 as_of=as_of,
                 access_filter=access_filter,
+                with_embedding=False,
+                distance_to=embedding if retrieval_mode == "hybrid" else None,
             )
         if not rows:
             return []
@@ -1016,10 +1027,7 @@ class PgvectorStore(BaseStore):
             )
 
             for row, lexical_candidate in zip(rows, lexical_candidates, strict=True):
-                vector_score = self._vector_similarity_score(
-                    query_embedding=embedding,
-                    row_embedding=row.get("embedding"),
-                )
+                vector_score = self._row_vector_score(row, embedding)
                 if lexical_candidate.lexical_signal is None and vector_score is None:
                     continue
 
@@ -1082,10 +1090,11 @@ class PgvectorStore(BaseStore):
                         self._sql(
                             "UPDATE {schema}.{prefix}chunks"
                             " SET retrieval_count = retrieval_count + 1, last_retrieved_at = %s"
-                            " WHERE chunk_id = ANY(%s)"
+                            " WHERE chunk_id = ANY(%s) RETURNING chunk_id, embedding"
                         ),
                         (now, chunk_ids),
                     )
+                    self._attach_embeddings(results, self._fetchall(cursor))
                 finally:
                     self._close_cursor(cursor)
             for chunk in results:
@@ -1169,7 +1178,7 @@ class PgvectorStore(BaseStore):
                 )
                 cursor.execute(
                     self._sql(
-                        "SELECT *, (embedding <=> %s::vector) AS vec_distance"
+                        f"SELECT {PG_CHUNK_COLUMNS}, (embedding <=> %s::vector) AS vec_distance"
                         f" FROM {{schema}}.{{prefix}}chunks"
                         f" WHERE {' AND '.join(where_clauses)}"
                         " ORDER BY embedding <=> %s::vector LIMIT %s"
@@ -1240,10 +1249,11 @@ class PgvectorStore(BaseStore):
                         self._sql(
                             "UPDATE {schema}.{prefix}chunks"
                             " SET retrieval_count = retrieval_count + 1, last_retrieved_at = %s"
-                            " WHERE chunk_id = ANY(%s)"
+                            " WHERE chunk_id = ANY(%s) RETURNING chunk_id, embedding"
                         ),
                         (now, chunk_ids),
                     )
+                    self._attach_embeddings(results, self._fetchall(cursor))
                 finally:
                     self._close_cursor(cursor)
             for chunk in results:
@@ -1965,6 +1975,43 @@ class PgvectorStore(BaseStore):
             finally:
                 self._close_cursor(cursor)
         return self._row_to_outcome(rows[0]) if rows else None
+
+    def list_outcomes(
+        self,
+        *,
+        chunk_ids: Sequence[str] | None = None,
+        consumed: bool | None = None,
+        limit: int = 200,
+    ) -> list[OutcomeRecord]:
+        """Newest-first outcomes, read-only; mirrors ``SQLiteStore.list_outcomes``."""
+        where = "" if consumed is None else "WHERE consumed = %s"
+        params: list[object] = [] if consumed is None else [1 if consumed else 0]
+        # chunk_ids is a JSON text column, so membership is filtered here over a
+        # bounded window.
+        scan_limit = max(1, min(2000, int(limit) * 10 if chunk_ids is not None else int(limit)))
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        f"SELECT * FROM {{schema}}.{{prefix}}outcomes {where}"
+                        " ORDER BY created_at DESC LIMIT %s"
+                    ),
+                    (*params, scan_limit),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        wanted = set(chunk_ids) if chunk_ids is not None else None
+        results: list[OutcomeRecord] = []
+        for row in rows:
+            record = self._row_to_outcome(row)
+            if wanted is not None and wanted.isdisjoint(record.chunk_ids):
+                continue
+            results.append(record)
+            if len(results) >= limit:
+                break
+        return results
 
     # ── improvement records (v1.9.7) ──────────────────────────────────────
 
@@ -3744,7 +3791,26 @@ class PgvectorStore(BaseStore):
                             merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
                             supersedes_json = json.dumps(merged_supersedes)
                             new_gen = keeper.generation + 1
-                            total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
+                            dissenters: dict[str, set[str]] = {}
+                            for cid in [keeper.chunk_id, *loser_ids]:
+                                cursor.execute(
+                                    self._sql(
+                                        "SELECT identity_id FROM {schema}.{prefix}dissent_log WHERE chunk_id = %s"
+                                    ),
+                                    (cid,),
+                                )
+                                dissenters[cid] = {str(r["identity_id"]) for r in self._fetchall(cursor)}
+                            total_dissent = merged_dissent_count(
+                                {c.chunk_id: c.dissent_count for c in (keeper, *losers)}, dissenters
+                            )
+                            if keeper.caused_by in loser_ids:
+                                # A deleted source must not stay referenced by its keeper.
+                                cursor.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks SET caused_by = NULL WHERE chunk_id = %s"
+                                    ),
+                                    (keeper.chunk_id,),
+                                )
                             total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
                             rederived: list[str] = []
                             for loser_id in loser_ids:
@@ -3779,11 +3845,26 @@ class PgvectorStore(BaseStore):
                                 cursor.execute(
                                     self._sql(
                                         "DELETE FROM {schema}.{prefix}chunk_edges"
-                                        " WHERE dst_chunk_id = %s AND src_chunk_id != %s"
+                                        " WHERE dst_chunk_id = %s"
                                         " AND edge_type IN ('caused_by', 'derived_from')"
                                     ),
-                                    (loser_id, keeper.chunk_id),
+                                    (loser_id,),
                                 )
+                                # Dissent history follows the content, so a dissenter
+                                # cannot penalise the keeper a second time.
+                                if dissenters[loser_id]:
+                                    cursor.execute(
+                                        self._sql(
+                                            "INSERT INTO {schema}.{prefix}dissent_log (chunk_id, identity_id, created_at)"
+                                            " SELECT %s, identity_id, created_at FROM {schema}.{prefix}dissent_log"
+                                            " WHERE chunk_id = %s ON CONFLICT DO NOTHING"
+                                        ),
+                                        (keeper.chunk_id, loser_id),
+                                    )
+                                    cursor.execute(
+                                        self._sql("DELETE FROM {schema}.{prefix}dissent_log WHERE chunk_id = %s"),
+                                        (loser_id,),
+                                    )
                                 cursor.execute(
                                     self._sql(
                                         "UPDATE {schema}.{prefix}chunks"
@@ -4766,7 +4847,19 @@ class PgvectorStore(BaseStore):
         zone: str,
         as_of: float | None = None,
         access_filter: Any | None = None,
+        with_embedding: bool = True,
+        distance_to: list[float] | None = None,
     ) -> list[dict[str, Any]]:
+        """Rows visible to a query, newest first.
+
+        ``with_embedding=False`` leaves the vectors in the database;
+        ``distance_to`` adds their cosine distance to it as ``vec_distance``.
+        """
+        columns = "*" if with_embedding else PG_CHUNK_COLUMNS
+        select_params: list[object] = []
+        if distance_to is not None:
+            columns += ", (embedding <=> %s::vector) AS vec_distance"
+            select_params.append("[" + ",".join(str(f) for f in distance_to) + "]")
         clauses = ["zone = %s"]
         params: list[object] = [zone]
         if layer is not None:
@@ -4791,9 +4884,10 @@ class PgvectorStore(BaseStore):
         try:
             cursor.execute(
                 self._sql(
-                    f"SELECT * FROM {{schema}}.{{prefix}}chunks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
+                    f"SELECT {columns} FROM {{schema}}.{{prefix}}chunks"
+                    f" WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
                 ),
-                tuple(params),
+                tuple(select_params + params),
             )
             rows = self._fetchall(cursor)
         finally:
@@ -5108,11 +5202,32 @@ class PgvectorStore(BaseStore):
             if not text:
                 return None
             if text.startswith("[") and text.endswith("]"):
-                body = text[1:-1].strip()
-                if not body:
-                    return []
-                return [float(item.strip()) for item in body.split(",")]
+                return parse_pgvector_text(text)
         return None
+
+    def _row_vector_score(
+        self, row: dict[str, Any], query_embedding: list[float] | None
+    ) -> float | None:
+        if query_embedding is None:
+            return None
+        if "vec_distance" in row:
+            return similarity_from_cosine_distance(row["vec_distance"])
+        return self._vector_similarity_score(
+            query_embedding=query_embedding, row_embedding=row.get("embedding")
+        )
+
+    def _attach_embeddings(
+        self, results: list[SubconsciousChunk], rows: list[dict[str, Any]]
+    ) -> None:
+        """Set ``chunk.embedding`` on returned results (MMR selection reads it)."""
+        by_id = {
+            str(row["chunk_id"]): row["embedding"]
+            for row in rows
+            if "chunk_id" in row and "embedding" in row
+        }
+        for chunk in results:
+            if chunk.chunk_id in by_id:
+                chunk.embedding = self._decode_embedding(by_id[chunk.chunk_id])
 
     def _vector_similarity_score(
         self,
@@ -5209,6 +5324,21 @@ class PgvectorStore(BaseStore):
             for row in rows
             if row.get("chunk_id") not in superseded
         )
+
+    def _is_merged_away(self, connection: Any, chunk_id: str) -> bool:
+        """True when consolidation retired ``chunk_id``; see ``SQLiteStore._is_merged_away``."""
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                self._sql(
+                    "SELECT 1 FROM {schema}.{prefix}chunk_aliases WHERE alias_id = %s"
+                    " AND NOT EXISTS (SELECT 1 FROM {schema}.{prefix}chunks WHERE chunk_id = %s)"
+                ),
+                (chunk_id, chunk_id),
+            )
+            return cursor.fetchone() is not None
+        finally:
+            self._close_cursor(cursor)
 
     def vacuum(self, older_than_seconds: float, dry_run: bool = False) -> dict[str, int]:
         """Delete aged rows from append-only tables; mirrors ``SQLiteStore.vacuum``."""

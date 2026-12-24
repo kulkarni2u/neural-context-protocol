@@ -198,6 +198,7 @@ EXPECTED_TOOL_CONTRACTS: dict[str, dict[str, list[str]]] = {
             "action",
             "agent_id",
             "content_hash",
+            "context_policy",
             "detail",
             "k",
             "pipeline_id",

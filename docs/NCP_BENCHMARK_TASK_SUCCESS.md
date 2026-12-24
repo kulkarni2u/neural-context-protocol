@@ -5,7 +5,10 @@ This benchmark complements the deterministic token-accounting benchmarks
 (`benchmarks/coding_pipeline/`, `benchmarks/needle/`) and the single-scenario
 live-provider benchmark (`benchmarks/efficacy/`) with a multi-task harness
 that evaluates **whether the facts a task needs survive into a context built
-under a fixed token budget**, across three context-construction conditions:
+under a fixed token budget**. It measures retrieval versus truncation, not
+NCP-specific features (trust weighting, supersession, whispers,
+consolidation), and plain BM25 retrieval ties NCP on it (see
+[Plain RAG arm](#plain-rag-arm)). Context-construction conditions:
 
 - `ncp` — scripted multi-agent turns are written into a fresh SQLite store
   as chunks (varying `base_trust`/`src` per writer, as in real usage), and
@@ -15,6 +18,10 @@ under a fixed token budget**, across three context-construction conditions:
   `B` estimated tokens. A fixed recency window with no retrieval.
 - `raw_replay` — the full, unbounded transcript. A reference condition,
   **exempt from the budget** and labeled `"unbounded": true` in the artifact.
+- `plain_rag` — BM25 top-k over the raw turns packed into `B`.
+- `native_memory` — **control**: most-recent `[src]`-prefixed notes within `B`.
+- `token_matched_filler` — **control**: non-key filler turns only, capped at
+  the token count `ncp` used.
 
 ## Tasks
 
@@ -48,8 +55,7 @@ Scoring is deterministic and mirrors `benchmarks/efficacy/run.py`:
   `benchmarks/efficacy/run.py` imports `score_response` from
   `benchmarks.task_success.tasks` rather than reimplementing it, so there is
   exactly one negation-scoring implementation across both benchmarks.
-- The three matched-budget conditions (`ncp`, `sliding_window`,
-  `raw_replay`) are also built from public helpers —
+- The `ncp`, `sliding_window` and `raw_replay` conditions are also built from public helpers —
   `ncp.eval.ncp_condition`, `sliding_window_condition`, and
   `raw_replay_condition` (or `matched_budget_conditions` for all three at
   once). An external eval harness can reuse the same matched-budget
@@ -74,15 +80,16 @@ approved-path slug and answers either
 
 **What mock mode shows:** whether the planted approved-path fact survived
 into a context built under the matched token budget `B`, for each of the
-three conditions. This is **context adequacy**, not model task success.
+conditions. This is **context adequacy**, not model task success.
 
 **What mock mode does NOT show:** whether a real model, given an adequate
 context, would actually reason correctly, follow the instruction, or avoid
 the dead ends. That requires live mode.
 
-A mock-mode `pass` gate is reported: `ncp success rate >= sliding_window
-success rate AND ncp success rate >= 0.75`. This gate can run in CI without
-API keys.
+A mock-mode `pass` gate is reported: `ncp success rate >=` each of
+`sliding_window`, `plain_rag`, `native_memory` and `token_matched_filler`, and
+`>= 0.75`. Ties pass, so a passing gate is not evidence that NCP beats plain
+BM25 retrieval. This gate can run in CI without API keys.
 
 ### Live mode (requires API keys)
 
@@ -104,13 +111,17 @@ distributions are expected with a reasoning model in the loop).
 
 ## Matched-budget rationale
 
-All three conditions are evaluated at the same nominal token budget `B`
+All budgeted conditions are evaluated at the same nominal token budget `B`
 (default 400, `--budget`), except `raw_replay` which is reported but exempt
 from the budget (and labeled `"unbounded": true`) — it represents the
 floor/reference of "what if nothing were dropped." Comparing `ncp` against
 `sliding_window` at the *same* `B` isolates the effect of **how** the budget
 is spent (relevance-based retrieval vs. fixed recency) rather than *how much*
 budget is available.
+
+`sliding_window` and `plain_rag` sum per-entry token estimates and do not count
+the joining newlines, so their reported `context_tokens` can exceed `B` by a few
+tokens. `native_memory` and `token_matched_filler` never exceed it.
 
 ## Running it
 
@@ -135,7 +146,15 @@ The artifact is printed to stdout as JSON with:
   `unbounded`, `success`, `failure_type`, `response_excerpt`
 - `summary.by_condition`: `success_rate`, `n`, `median_context_tokens` per
   condition
-- `summary.pass`: the mock-mode pass gate (`null` in live mode)
+- `summary.pass`, `summary.gate_checks`: the mock-mode pass gate and its named
+  conditions (`null` in live mode); `summary.plain_rag_verdict` states how
+  `ncp` compares with `plain_rag` in that run
+- `scope_note`: what the benchmark does and does not measure
+- `paired_vs_ncp`: per-condition `ncp - baseline` paired comparison. When all
+  paired differences are identical, the t-interval is degenerate:
+  `ci_degenerate` is `true` and `ci95_low`/`ci95_high` are `null`. This is the
+  case for every arm in the default mock run, so it carries no interval
+  estimate
 
 ## Current result
 
@@ -146,7 +165,7 @@ Observed on November 17, 2026 (mock provider, default budget 400, all 12 tasks):
 - `ncp` success rate: `1.0` (12/12), median context tokens `341.5`
 - `sliding_window` success rate: `0.0` (0/12), median context tokens `399`
 - `raw_replay` success rate: `1.0` (12/12, unbounded), median context tokens `806`
-- pass gate (`ncp >= sliding_window` and `ncp >= 0.75`): `true`
+- pass gate: `true` (`ncp` ties `plain_rag` at 1.0)
 
 ### Plain RAG arm
 
@@ -171,8 +190,8 @@ sufficient. This benchmark therefore shows NCP beats recency, not that NCP
 beats retrieval; it does not exercise trust weighting or negation handling
 (mock scoring ignores the rejected paths). At budgets of 300 and above NCP used fewer
 tokens than plain RAG for the same success (536 vs 783 at budget 800); at 150 and 200 it fills
-more of the budget than plain RAG (140 vs 132, 187 vs 175). No gate
-on plain RAG is asserted.
+more of the budget than plain RAG (140 vs 132, 187 vs 175). The gate
+requires only `ncp >= plain_rag`, which a tie satisfies.
 
 ## Interpretation
 

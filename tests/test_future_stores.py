@@ -83,7 +83,9 @@ class _FakeCursor:
         if "INSERT INTO" in normalized and "chunks (" in normalized:
             self._insert_chunk(params)
             return
-        if "SELECT * FROM" in normalized and "chunks WHERE" in normalized and "ORDER BY created_at DESC" in normalized:
+        if normalized.startswith("SELECT ") and "chunks WHERE" in normalized and "ORDER BY created_at DESC" in normalized:
+            if "AS vec_distance" in normalized:
+                params = params[1:]  # the query vector; the fake scores stored rows in Python
             self._rows = self._select_chunks(normalized, params, desc=True)
             return
         if "SELECT COUNT(*) AS count FROM" in normalized and "chunks WHERE" in normalized and "zone" in normalized:
@@ -99,6 +101,9 @@ class _FakeCursor:
             row = self._db.tombstones.get(str(params[0]))
             forgotten = row is not None and float(row["expires_at"]) >= float(params[1])
             self._rows = [{"?column?": 1}] if forgotten else []
+            return
+        if "chunk_aliases WHERE alias_id = %s" in normalized:
+            self._rows = []  # the fake never consolidates
             return
         if "DELETE FROM" in normalized and "chunks WHERE chunk_id = %s" in normalized:
             self._db.chunks.pop(str(params[0]), None)

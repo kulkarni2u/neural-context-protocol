@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import inspect
 import logging
 from pathlib import Path
 import time
@@ -95,6 +96,18 @@ def _procedure_root_id(*, pipeline_id: str | None, key: str) -> str:
     """
     basis = f"{pipeline_id or ''}|{key}"
     return f"proc_{hashlib.sha256(basis.encode()).hexdigest()[:16]}"
+
+
+def _supersede_override(store: BaseStore) -> dict[str, bool]:
+    """``override_verified=True`` for stores whose ``supersede`` accepts it.
+
+    Third-party stores written against the older signature have no
+    ``user_verified`` refusal to override.
+    """
+    parameters = inspect.signature(store.supersede).parameters.values()
+    if any(p.name == "override_verified" or p.kind is p.VAR_KEYWORD for p in parameters):
+        return {"override_verified": True}
+    return {}
 
 
 def _normalize_note(note: str) -> str:
@@ -883,7 +896,7 @@ def apply_refinement(
             )
 
     if not store.supersede(
-        candidate.supersedes, candidate.chunk_id, override_verified=True
+        candidate.supersedes, candidate.chunk_id, **_supersede_override(store)
     ):
         raise ValueError(
             f"could not adopt '{chunk_id}': predecessor '{candidate.supersedes}' not found "

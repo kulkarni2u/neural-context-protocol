@@ -315,7 +315,9 @@ def _str_or_none(value: object) -> str | None:
 
 # Set by ``check_call`` for pipeline-limited principals; see ``check_call``.
 VISIBLE_PIPELINES_ARG = "_visible_pipelines"
-_VISIBILITY_TOOLS = frozenset({"ncp_explain_chunk", "ncp_write_memory", "ncp_post_turn"})
+_VISIBILITY_TOOLS = frozenset(
+    {"ncp_explain_chunk", "ncp_write_memory", "ncp_post_turn", "ncp_record_decision"}
+)
 
 
 class ToolAuthorizer:

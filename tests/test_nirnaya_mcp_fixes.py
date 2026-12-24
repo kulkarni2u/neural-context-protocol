@@ -281,7 +281,7 @@ def test_write_memory_clamps_caused_by_and_edges_across_pipelines(tmp_path: Path
                     "chunk_id": "derived_same_caused_by",
                     "content": "claims high trust via same-pipeline caused_by",
                     "layer": "semantic",
-                    "src": "user_verified",
+                    "src": "tool_result",
                     "pipeline_id": "pipe_main",
                     "caused_by": "low_same_pipe",
                 },
@@ -300,7 +300,7 @@ def test_write_memory_clamps_caused_by_and_edges_across_pipelines(tmp_path: Path
                     "chunk_id": "derived_same_edge",
                     "content": "claims high trust via same-pipeline derived_from edge",
                     "layer": "semantic",
-                    "src": "user_verified",
+                    "src": "tool_result",
                     "pipeline_id": "pipe_main",
                     "edges": [{"dst": "low_same_pipe", "type": "derived_from"}],
                 },
@@ -336,7 +336,7 @@ def test_write_memory_clamps_caused_by_and_edges_across_pipelines(tmp_path: Path
                     "chunk_id": "derived_cross_caused_by",
                     "content": "claims high trust via cross-pipeline caused_by",
                     "layer": "semantic",
-                    "src": "user_verified",
+                    "src": "tool_result",
                     "pipeline_id": "pipe_main",
                     "caused_by": "low_other_pipe",
                 },
@@ -352,7 +352,7 @@ def test_write_memory_clamps_caused_by_and_edges_across_pipelines(tmp_path: Path
                     "chunk_id": "derived_cross_edge",
                     "content": "claims high trust via cross-pipeline derived_from edge",
                     "layer": "semantic",
-                    "src": "user_verified",
+                    "src": "tool_result",
                     "pipeline_id": "pipe_main",
                     "edges": [{"dst": "low_other_pipe", "type": "derived_from"}],
                 },
@@ -407,7 +407,7 @@ def test_post_turn_batch_clamps_caused_by_across_pipelines(tmp_path: Path) -> No
                             "chunk_id": "batch_derived_same",
                             "content": "derived batch claim same pipeline",
                             "layer": "semantic",
-                            "src": "user_verified",
+                            "src": "tool_result",
                             "caused_by": "weak_same",
                         }
                     ],
@@ -449,7 +449,7 @@ def test_post_turn_batch_clamps_caused_by_across_pipelines(tmp_path: Path) -> No
                             "chunk_id": "batch_derived_cross",
                             "content": "derived batch claim cross pipeline",
                             "layer": "semantic",
-                            "src": "user_verified",
+                            "src": "tool_result",
                             "caused_by": "weak_foreign",
                         }
                     ],
@@ -468,14 +468,15 @@ def test_post_turn_batch_clamps_caused_by_across_pipelines(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_named_session_get_context_does_not_reset_default_session(tmp_path: Path) -> None:
+def test_named_session_get_context_resets_default_but_not_other_sessions(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "ncp.db")
     handlers = make_handlers(store)
 
-    # Consume all 3 fetches on the default session.
+    # Consume all 3 fetches on the default session and on a named one.
     for i in range(3):
-        res = _content(_handle_request(_call("ncp_fetch", {"query": "x"}, req_id=i + 1), handlers))
-        assert res["result"].startswith("ncp_fetch:")
+        for args in ({"query": "x"}, {"query": "x", "session_id": "sess_other"}):
+            res = _content(_handle_request(_call("ncp_fetch", args, req_id=i + 1), handlers))
+            assert res["result"].startswith("ncp_fetch:")
 
     # Another session calls ncp_get_context.
     _content(
@@ -496,12 +497,15 @@ def test_named_session_get_context_does_not_reset_default_session(tmp_path: Path
         )
     )
 
-    # Default session must still be at limit 3.
-    err = _error_message(_handle_request(_call("ncp_fetch", {"query": "x"}, req_id=11), handlers))
+    # An identity-less fetch starts the new turn fresh; the other named session does not.
+    res = _content(_handle_request(_call("ncp_fetch", {"query": "x"}, req_id=11), handlers))
+    assert res["result"].startswith("ncp_fetch:")
+    other = {"query": "x", "session_id": "sess_other"}
+    err = _error_message(_handle_request(_call("ncp_fetch", other, req_id=12), handlers))
     assert "limit reached" in err.lower()
 
 
-def test_coordination_reset_only_resets_target_session(tmp_path: Path) -> None:
+def test_coordination_reset_covers_target_and_default_session(tmp_path: Path) -> None:
     reset_calls: list[tuple[str, str | None]] = []
 
     class _Coord:
@@ -536,8 +540,7 @@ def test_coordination_reset_only_resets_target_session(tmp_path: Path) -> None:
             handlers,
         )
     )
-    assert reset_calls == [("sess_a", "pipe_1")]
-    assert all(sid != DEFAULT_FETCH_SESSION_ID for sid, _ in reset_calls)
+    assert reset_calls == [(DEFAULT_FETCH_SESSION_ID, "pipe_1"), ("sess_a", "pipe_1")]
 
 
 # ---------------------------------------------------------------------------

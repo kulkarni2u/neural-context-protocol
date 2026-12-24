@@ -5,6 +5,10 @@ a derived chunk (linked via ``caused_by`` or ``derived_from``, or a
 consolidation keeper) cannot exceed the maximum ``base_trust`` of its sources
 or widen ``scope`` beyond its sources (``pipeline`` cannot become ``global``).
 
+Exception: a ``src="user_verified"`` chunk carries a human's authority of its
+own. It keeps the trust and scope it was written with, whatever its sources are
+and whether they are written before or after it.
+
 Note: ``evidence_id`` alone is intentionally NOT treated as derivation so
 grounded high-tier claims referencing a lower-trust evidence chunk keep their
 own ``src`` tier (see ``TestGroundedClaims``).
@@ -88,7 +92,11 @@ def clamp_chunk_to_sources(
     chunk: SubconsciousChunk,
     sources: Sequence[SourceAuthority] | Sequence[SubconsciousChunk],
 ) -> tuple[SubconsciousChunk, DerivationOutcome]:
-    """Return ``(chunk, outcome)`` clamped to ``sources``' trust and scope bounds."""
+    """Return ``(chunk, outcome)`` clamped to ``sources``' trust and scope bounds.
+
+    A ``user_verified`` chunk is returned unchanged: its sources never lower its
+    trust or narrow its scope.
+    """
     auth_sources: list[SourceAuthority] = [
         source_authority_from_chunk(s) if isinstance(s, SubconsciousChunk) else s
         for s in sources
@@ -96,7 +104,7 @@ def clamp_chunk_to_sources(
     outcome = enforce_derivation_invariants(
         base_trust=chunk.base_trust,
         scope=chunk.scope,
-        sources=auth_sources,
+        sources=[] if chunk.src == "user_verified" else auth_sources,
     )
     if not outcome.clamped_trust and not outcome.clamped_scope:
         return chunk, outcome

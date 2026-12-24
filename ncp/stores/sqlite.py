@@ -41,6 +41,7 @@ from ncp.stores.consolidation import (
     cluster_by_tags,
     find_merge_candidates,
     is_near_duplicate,
+    merged_dissent_count,
     split_current_and_historical,
 )
 from ncp.stores.graph import (
@@ -242,6 +243,8 @@ CREATE TABLE IF NOT EXISTS cost_log (
 CREATE INDEX IF NOT EXISTS idx_chunks_pipeline ON chunks(pipeline_id, scope, zone);
 CREATE INDEX IF NOT EXISTS idx_chunks_layer ON chunks(layer);
 CREATE INDEX IF NOT EXISTS idx_chunks_created ON chunks(created_at);
+-- Every write looks up its derivation children by caused_by.
+CREATE INDEX IF NOT EXISTS idx_chunks_caused_by ON chunks(caused_by) WHERE caused_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_whispers_target ON whispers(target, expires_at);
 CREATE INDEX IF NOT EXISTS idx_whispers_pipeline ON whispers(pipeline_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_whisper_deliveries_agent ON whisper_deliveries(agent_id, whisper_id);
@@ -626,6 +629,7 @@ class SQLiteStore(BaseStore):
         "improvement_problems",
         "improvement_attempts",
         "idx_chunks_expiry",
+        "idx_chunks_caused_by",
         "idx_turns_expires",
         "idx_tombstones_expires",
         "idx_whispers_expires",
@@ -774,7 +778,9 @@ class SQLiteStore(BaseStore):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._soft_gc(connection)
-            if self._is_forgotten(connection, chunk.chunk_id):
+            if self._is_forgotten(connection, chunk.chunk_id) or self._is_merged_away(
+                connection, chunk.chunk_id
+            ):
                 return False
             self._assert_src_immutable(connection, chunk)
             if not allow_duplicate and self._is_duplicate(connection, chunk):
@@ -3044,7 +3050,24 @@ class SQLiteStore(BaseStore):
                         merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
                         supersedes_json = json.dumps(merged_supersedes)
                         new_gen = keeper.generation + 1
-                        total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
+                        merged_ids = [keeper.chunk_id, *loser_ids]
+                        dissenters: dict[str, set[str]] = {
+                            cid: {
+                                str(row["identity_id"])
+                                for row in connection.execute(
+                                    "SELECT identity_id FROM dissent_log WHERE chunk_id = ?", (cid,)
+                                ).fetchall()
+                            }
+                            for cid in merged_ids
+                        }
+                        total_dissent = merged_dissent_count(
+                            {c.chunk_id: c.dissent_count for c in (keeper, *losers)}, dissenters
+                        )
+                        if keeper.caused_by in loser_ids:
+                            # A deleted source must not stay referenced by its keeper.
+                            connection.execute(
+                                "UPDATE chunks SET caused_by = NULL WHERE chunk_id = ?", (keeper.chunk_id,)
+                            )
                         total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
                         rederived: list[str] = []
                         for loser_id in loser_ids:
@@ -3069,10 +3092,19 @@ class SQLiteStore(BaseStore):
                                 (keeper.chunk_id, loser_id, keeper.chunk_id, keeper.chunk_id),
                             )
                             connection.execute(
-                                "DELETE FROM chunk_edges WHERE dst_chunk_id = ? AND src_chunk_id != ?"
+                                "DELETE FROM chunk_edges WHERE dst_chunk_id = ?"
                                 " AND edge_type IN ('caused_by', 'derived_from')",
-                                (loser_id, keeper.chunk_id),
+                                (loser_id,),
                             )
+                            # Dissent history follows the content, so a dissenter
+                            # cannot penalise the keeper a second time.
+                            if dissenters[loser_id]:
+                                connection.execute(
+                                    "INSERT OR IGNORE INTO dissent_log (chunk_id, identity_id, created_at)"
+                                    " SELECT ?, identity_id, created_at FROM dissent_log WHERE chunk_id = ?",
+                                    (keeper.chunk_id, loser_id),
+                                )
+                                connection.execute("DELETE FROM dissent_log WHERE chunk_id = ?", (loser_id,))
                             connection.execute(
                                 "UPDATE chunks SET caused_by = ? WHERE caused_by = ? AND chunk_id != ?",
                                 (keeper.chunk_id, loser_id, keeper.chunk_id),
@@ -5318,6 +5350,18 @@ class SQLiteStore(BaseStore):
         return connection.execute(
             "SELECT 1 FROM tombstones WHERE chunk_id = ? AND expires_at >= ?",
             (chunk_id, FORGET_TOMBSTONE_EXPIRES_AT),
+        ).fetchone() is not None
+
+    def _is_merged_away(self, connection: sqlite3.Connection, chunk_id: str) -> bool:
+        """True when consolidation retired ``chunk_id`` into a keeper.
+
+        Its alias credits outcomes to the keeper, so nobody may take the id
+        again: the alias records no author to check a re-write against.
+        """
+        return connection.execute(
+            "SELECT 1 FROM chunk_aliases WHERE alias_id = ?"
+            " AND NOT EXISTS (SELECT 1 FROM chunks WHERE chunk_id = ?)",
+            (chunk_id, chunk_id),
         ).fetchone() is not None
 
     def _forget_targets(

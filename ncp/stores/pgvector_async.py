@@ -61,13 +61,16 @@ from ncp.stores.pgvector import (
 )
 from ncp.stores.redis_coordination import AsyncRedisCoordination
 from ncp.stores.retrieval import (
+    PG_CHUNK_COLUMNS,
     RetrievalPolicy,
     apply_diversity_limit,
     blend_trust,
     build_lexical_candidates,
     normalize_result_limit,
+    parse_pgvector_text,
     score_trust_recency_candidate,
     score_vector_distance,
+    similarity_from_cosine_distance,
 )
 from ncp.stores.calibration import (
     EQUIVALENT_CONSOLIDATION,
@@ -83,6 +86,7 @@ from ncp.stores.consolidation import (
     cluster_by_tags,
     find_merge_candidates,
     is_near_duplicate,
+    merged_dissent_count,
     split_current_and_historical,
 )
 from ncp.tokens import estimate_tokens
@@ -480,7 +484,9 @@ class AsyncPgvectorStore(BaseStore):
         )
         async with self._aconnect() as conn:
             await self._async_soft_gc(conn)
-            if await self._async_is_forgotten(conn, chunk.chunk_id):
+            if await self._async_is_forgotten(conn, chunk.chunk_id) or await self._async_is_merged_away(
+                conn, chunk.chunk_id
+            ):
                 return False
             await self._async_assert_src_immutable(conn, chunk)
             if not allow_duplicate and await self._async_is_duplicate(conn, chunk):
@@ -600,6 +606,18 @@ class AsyncPgvectorStore(BaseStore):
             if self.max_working_chunks_per_pipeline > 0 and chunk.zone == "working":
                 await self._async_enforce_retention(conn, pipeline_id=chunk.pipeline_id)
         return True
+
+    async def _async_is_merged_away(self, conn: Any, chunk_id: str) -> bool:
+        """True when consolidation retired ``chunk_id``; see ``SQLiteStore._is_merged_away``."""
+        async with conn.cursor() as cur:
+            await cur.execute(
+                self._sql(
+                    "SELECT 1 FROM {schema}.{prefix}chunk_aliases WHERE alias_id = %s"
+                    " AND NOT EXISTS (SELECT 1 FROM {schema}.{prefix}chunks WHERE chunk_id = %s)"
+                ),
+                (chunk_id, chunk_id),
+            )
+            return await cur.fetchone() is not None
 
     async def _async_edge_inference_candidates(
         self, conn: Any, chunk: SubconsciousChunk, *, limit: int
@@ -1058,7 +1076,7 @@ class AsyncPgvectorStore(BaseStore):
                 )
                 await cur.execute(
                     self._sql(
-                        "SELECT *, (embedding <=> %s::vector) AS vec_distance"
+                        f"SELECT {PG_CHUNK_COLUMNS}, (embedding <=> %s::vector) AS vec_distance"
                         f" FROM {{schema}}.{{prefix}}chunks"
                         f" WHERE {' AND '.join(where_clauses)}"
                         " ORDER BY embedding <=> %s::vector LIMIT %s"
@@ -1129,10 +1147,11 @@ class AsyncPgvectorStore(BaseStore):
                         self._sql(
                             "UPDATE {schema}.{prefix}chunks"
                             " SET retrieval_count = retrieval_count + 1, last_retrieved_at = %s"
-                            " WHERE chunk_id = ANY(%s)"
+                            " WHERE chunk_id = ANY(%s) RETURNING chunk_id, embedding"
                         ),
                         (now, chunk_ids),
                     )
+                    self._attach_embeddings(results, await self._afetchall(cur))
             for chunk in results:
                 chunk.retrieval_count += 1
                 chunk.last_retrieved_at = now
@@ -1203,12 +1222,16 @@ class AsyncPgvectorStore(BaseStore):
         # WI-006: never surface chunks whose expiry has passed.
         clauses.append("(expiry IS NULL OR expiry > %s)")
         params.append(time.time())
+        columns = PG_CHUNK_COLUMNS
+        if retrieval_mode == "hybrid" and embedding is not None:
+            columns += ", (embedding <=> %s::vector) AS vec_distance"
+            params.insert(0, "[" + ",".join(str(f) for f in embedding) + "]")
 
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     self._sql(
-                        f"SELECT * FROM {{schema}}.{{prefix}}chunks"
+                        f"SELECT {columns} FROM {{schema}}.{{prefix}}chunks"
                         f" WHERE {' AND '.join(clauses)}"
                         " ORDER BY created_at DESC"
                     ),
@@ -1270,10 +1293,7 @@ class AsyncPgvectorStore(BaseStore):
             )
 
             for row, lexical_candidate in zip(rows, lexical_candidates, strict=True):
-                vector_score = self._vector_similarity_score(
-                    query_embedding=embedding,
-                    row_embedding=row.get("embedding"),
-                )
+                vector_score = self._row_vector_score(row, embedding)
                 if lexical_candidate.lexical_signal is None and vector_score is None:
                     continue
                 age_s = max(0.0, now - float(row["created_at"]))
@@ -1333,10 +1353,11 @@ class AsyncPgvectorStore(BaseStore):
                         self._sql(
                             "UPDATE {schema}.{prefix}chunks"
                             " SET retrieval_count = retrieval_count + 1, last_retrieved_at = %s"
-                            " WHERE chunk_id = ANY(%s)"
+                            " WHERE chunk_id = ANY(%s) RETURNING chunk_id, embedding"
                         ),
                         (now, chunk_ids),
                     )
+                    self._attach_embeddings(results, await self._afetchall(cur))
             for chunk in results:
                 chunk.retrieval_count += 1
                 chunk.last_retrieved_at = now
@@ -2460,6 +2481,50 @@ class AsyncPgvectorStore(BaseStore):
                 rows = await self._afetchall(cur)
         return PgvectorStore._row_to_outcome(rows[0]) if rows else None
 
+    def list_outcomes(
+        self,
+        *,
+        chunk_ids: Sequence[str] | None = None,
+        consumed: bool | None = None,
+        limit: int = 200,
+    ) -> list[OutcomeRecord]:
+        self._not_implemented("list_outcomes")
+        return []  # unreachable
+
+    async def async_list_outcomes(
+        self,
+        *,
+        chunk_ids: Sequence[str] | None = None,
+        consumed: bool | None = None,
+        limit: int = 200,
+    ) -> list[OutcomeRecord]:
+        """Newest-first outcomes, read-only; mirrors ``PgvectorStore.list_outcomes``."""
+        from ncp.stores.pgvector import PgvectorStore
+
+        where = "" if consumed is None else "WHERE consumed = %s"
+        params: list[object] = [] if consumed is None else [1 if consumed else 0]
+        scan_limit = max(1, min(2000, int(limit) * 10 if chunk_ids is not None else int(limit)))
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        f"SELECT * FROM {{schema}}.{{prefix}}outcomes {where}"
+                        " ORDER BY created_at DESC LIMIT %s"
+                    ),
+                    (*params, scan_limit),
+                )
+                rows = await self._afetchall(cur)
+        wanted = set(chunk_ids) if chunk_ids is not None else None
+        results: list[OutcomeRecord] = []
+        for row in rows:
+            record = PgvectorStore._row_to_outcome(row)
+            if wanted is not None and wanted.isdisjoint(record.chunk_ids):
+                continue
+            results.append(record)
+            if len(results) >= limit:
+                break
+        return results
+
     # ── improvement records (v1.9.7) ──────────────────────────────────────
 
     async def _aresolve_problem_row(self, cur: Any, problem_id: str) -> dict[str, Any] | None:
@@ -3491,11 +3556,32 @@ class AsyncPgvectorStore(BaseStore):
             if not text:
                 return None
             if text.startswith("[") and text.endswith("]"):
-                body = text[1:-1].strip()
-                if not body:
-                    return []
-                return [float(item.strip()) for item in body.split(",")]
+                return parse_pgvector_text(text)
         return None
+
+    def _row_vector_score(
+        self, row: dict[str, Any], query_embedding: list[float] | None
+    ) -> float | None:
+        if query_embedding is None:
+            return None
+        if "vec_distance" in row:
+            return similarity_from_cosine_distance(row["vec_distance"])
+        return self._vector_similarity_score(
+            query_embedding=query_embedding, row_embedding=row.get("embedding")
+        )
+
+    def _attach_embeddings(
+        self, results: list[SubconsciousChunk], rows: list[dict[str, Any]]
+    ) -> None:
+        """Set ``chunk.embedding`` on returned results (MMR selection reads it)."""
+        by_id = {
+            str(row["chunk_id"]): row["embedding"]
+            for row in rows
+            if "chunk_id" in row and "embedding" in row
+        }
+        for chunk in results:
+            if chunk.chunk_id in by_id:
+                chunk.embedding = self._decode_embedding(by_id[chunk.chunk_id])
 
     def _vector_similarity_score(
         self,
@@ -3959,7 +4045,26 @@ class AsyncPgvectorStore(BaseStore):
                             merged_supersedes = list(dict.fromkeys([*prior_supersedes, *loser_ids]))
                             supersedes_json = json.dumps(merged_supersedes)
                             new_gen = keeper.generation + 1
-                            total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
+                            dissenters: dict[str, set[str]] = {}
+                            for cid in [keeper.chunk_id, *loser_ids]:
+                                await cur.execute(
+                                    self._sql(
+                                        "SELECT identity_id FROM {schema}.{prefix}dissent_log WHERE chunk_id = %s"
+                                    ),
+                                    (cid,),
+                                )
+                                dissenters[cid] = {str(r["identity_id"]) for r in await self._afetchall(cur)}
+                            total_dissent = merged_dissent_count(
+                                {c.chunk_id: c.dissent_count for c in (keeper, *losers)}, dissenters
+                            )
+                            if keeper.caused_by in loser_ids:
+                                # A deleted source must not stay referenced by its keeper.
+                                await cur.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunks SET caused_by = NULL WHERE chunk_id = %s"
+                                    ),
+                                    (keeper.chunk_id,),
+                                )
                             total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
                             rederived: list[str] = []
                             for loser_id in loser_ids:
@@ -3997,11 +4102,26 @@ class AsyncPgvectorStore(BaseStore):
                                 await cur.execute(
                                     self._sql(
                                         "DELETE FROM {schema}.{prefix}chunk_edges"
-                                        " WHERE dst_chunk_id = %s AND src_chunk_id != %s"
+                                        " WHERE dst_chunk_id = %s"
                                         " AND edge_type IN ('caused_by', 'derived_from')"
                                     ),
-                                    (loser_id, keeper.chunk_id),
+                                    (loser_id,),
                                 )
+                                # Dissent history follows the content, so a dissenter
+                                # cannot penalise the keeper a second time.
+                                if dissenters[loser_id]:
+                                    await cur.execute(
+                                        self._sql(
+                                            "INSERT INTO {schema}.{prefix}dissent_log (chunk_id, identity_id, created_at)"
+                                            " SELECT %s, identity_id, created_at FROM {schema}.{prefix}dissent_log"
+                                            " WHERE chunk_id = %s ON CONFLICT DO NOTHING"
+                                        ),
+                                        (keeper.chunk_id, loser_id),
+                                    )
+                                    await cur.execute(
+                                        self._sql("DELETE FROM {schema}.{prefix}dissent_log WHERE chunk_id = %s"),
+                                        (loser_id,),
+                                    )
                                 await cur.execute(
                                     self._sql(
                                         "UPDATE {schema}.{prefix}chunks"

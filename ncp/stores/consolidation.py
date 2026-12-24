@@ -94,6 +94,20 @@ def bm25_similarity(text_a: str, text_b: str, corpus_size: int) -> float:
 _bm25_similarity = bm25_similarity
 
 
+def merged_dissent_count(counts: dict[str, int], dissenters: dict[str, set[str]]) -> int:
+    """``dissent_count`` for a consolidation keeper.
+
+    ``counts`` and ``dissenters`` hold each merged chunk's counter and the
+    identities ``dissent_log`` records against it. An identity counts once
+    across the whole group, so dissenting against several near-duplicates cannot
+    stack penalties. Counts with no log row (anonymous dissent) are all kept.
+    """
+    logged = {cid: min(count, len(dissenters.get(cid, ()))) for cid, count in counts.items()}
+    unlogged = sum(counts.values()) - sum(logged.values())
+    identities: set[str] = set().union(*dissenters.values()) if dissenters else set()
+    return unlogged + min(sum(logged.values()), len(identities))
+
+
 def select_authoritative(candidates: list[SubconsciousChunk]) -> SubconsciousChunk:
     """Pick the chunk to keep: highest base_trust, tie-break by lowest age_seconds (newest)."""
     return max(candidates, key=lambda c: (c.base_trust, -c.age_seconds))

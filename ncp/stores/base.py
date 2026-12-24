@@ -1423,8 +1423,10 @@ class BaseStore(ABC):
             diversity_limit=diversity_limit,
             allow_embedding=allow_embedding,
             as_of=as_of,
-            access_filter=access_filter,
         )
+        # Only when set: third-party ``query`` overrides predate ``access_filter``.
+        if access_filter is not None:
+            fn.keywords["access_filter"] = access_filter
         return await anyio.to_thread.run_sync(fn)
 
     async def async_emit_whisper(self, whisper: Whisper) -> None:

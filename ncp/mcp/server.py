@@ -31,7 +31,7 @@ from ncp.mcp.response_budget import compact_telemetry, context_sha256, fit_respo
 from ncp.budget import BudgetSnapshot, evaluate_budget
 from ncp.chunker import filter_content
 from ncp.config import NCPConfig, load_config
-from ncp.context_policy import ContextPolicyError, resolve_context_policy
+from ncp.context_policy import AccessFilter, ContextPolicyError, resolve_context_policy
 from ncp.drift import EmbeddingAdapter, compute_drift
 from ncp.ontology.enrichment import build_enricher
 from ncp.ontology.facade import (
@@ -45,6 +45,7 @@ from ncp.principals import (
     AuthorizationError,
     Principal,
     PrincipalRegistry,
+    VISIBLE_PIPELINES_ARG,
     ToolAuthorizer,
     authorize_events,
     authorize_read,
@@ -77,6 +78,8 @@ from ncp.skill_cache import (
     list_skills,
     recall_skills,
     registered_skill_info,
+    SkillInfo,
+    _complete_manifest_rows,
 )
 from ncp.stores.base import BaseStore, NCPStoreError
 from ncp.tasks import TaskService, TaskSettings
@@ -477,13 +480,14 @@ MCP_TOOLS: list[dict[str, object]] = [
             "properties": {
                 "action": {"type": "string", "enum": ["get", "recall", "list"]},
                 "skill_id": {"type": "string", "description": "get: <namespace>/<name>."},
-                "content_hash": {"type": "string", "description": "get: pin a version (default newest)."},
+                "content_hash": {"type": "string", "description": "get: pin version."},
                 "detail": {"type": "string", "enum": ["full", "outline"], "description": "get: full (default) or outline (headings, first lines, code signatures)."},
                 "query": {"type": "string", "description": "recall."},
-                "k": {"type": "integer", "description": "recall: max 4."},
+                "k": {"type": "integer", "description": "max 4."},
                 "pipeline_id": {"type": "string"},
                 "agent_id": {"type": "string"},
                 "session_id": {"type": "string"},
+                "context_policy": {"type": "string"},
             },
             "required": ["action"],
         },
@@ -1671,10 +1675,11 @@ def make_handlers(
                 prior = sessions.get(session_id)
                 if prior is not None and time.monotonic() - prior.last_access <= _FETCH_SESSION_TTL_SECONDS:
                     prior_delivered = dict(prior.delivered)
-        # Without an explicit session_id the client may go on to fetch with no
-        # identity args at all, so that turn also resets the default session.
-        # Named sessions never touch it, or each other.
-        reset_ids = {session_id} if explicit_session else {session_id, DEFAULT_FETCH_SESSION_ID}
+        # A client may pass session_id here and still fetch with no identity
+        # args at all, so every turn also resets the default session. Named
+        # sessions never reset each other, and principals never use the
+        # default key (check_call binds their session_id).
+        reset_ids = {session_id, DEFAULT_FETCH_SESSION_ID}
         if coordination is not None and hasattr(coordination, "reset_fetch_session"):
             for reset_id in sorted(reset_ids):
                 coordination.reset_fetch_session(reset_id, pipeline_id=normalized_pipeline_id)
@@ -1710,23 +1715,8 @@ def make_handlers(
                 )
             except ValueError:
                 found = None
-            if found is not None and access_filter is not None:
-                # Check access_filter against the skill's underlying chunk metadata.
-                # Fail closed if the manifest chunk id is missing or unresolvable.
-                skill_ok = True
-                manifest_chunk_id = getattr(found, "manifest_chunk_id", None)
-                if access_filter.allowed_src is not None and "skill_ref" not in access_filter.allowed_src:
-                    skill_ok = False
-                elif not manifest_chunk_id:
-                    skill_ok = False
-                else:
-                    recs = store.get_chunk_records_by_ids([manifest_chunk_id])
-                    rec = recs.get(manifest_chunk_id)
-                    mchunk = rec.get("chunk") if rec is not None else None
-                    if mchunk is None or not access_filter.allows_chunk(mchunk):
-                        skill_ok = False
-                if not skill_ok:
-                    found = None
+            if found is not None and access_filter is not None and not _skill_allowed(found, access_filter):
+                found = None
             if found is None:
                 missing_skills.append(skill_id)
             else:
@@ -2536,14 +2526,19 @@ def make_handlers(
             result_full = str(args["result_full"])
         elif args.get("result_ref") is not None:
             ref_id = str(args["result_ref"])
-            found = store.get_chunks_by_ids([ref_id])
-            if not found:
-                raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is not a stored chunk")
-            ref_chunk = found[0]
+            # Checked on the id alone, before the lookup, so it says nothing
+            # about whether the chunk exists.
             if is_reserved_skill_identity(chunk_id=ref_id):
                 raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is in the reserved skill-cache namespace")
-            if getattr(ref_chunk, "scope", "pipeline") != "global" and ref_chunk.pipeline_id != conscious.pipeline_id:
-                raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is outside this turn's pipeline")
+            found = store.get_chunks_by_ids([ref_id])
+            ref_chunk = found[0] if found else None
+            # One message for unknown and out-of-pipeline ids: no existence oracle.
+            if ref_chunk is None or (
+                getattr(ref_chunk, "scope", "pipeline") != "global" and ref_chunk.pipeline_id != conscious.pipeline_id
+            ):
+                raise ValueError(
+                    f"ncp_post_turn: result_ref {ref_id!r} is not a stored chunk in this turn's pipeline"
+                )
             raw_loaded = ref_chunk.content
             if redactor is not None:
                 result_full = redactor(raw_loaded)
@@ -2709,7 +2704,7 @@ def make_handlers(
         k: int,
         pipeline_id: str | None,
         *,
-        access_filter: object | None = None,
+        access_filter: AccessFilter | None = None,
     ) -> list[SubconsciousChunk]:
         hits = recall_skills(
             query_str,
@@ -2720,10 +2715,40 @@ def make_handlers(
             access_filter=access_filter,
         )
         # Only chunks the skill cache itself wrote; manifests are bookkeeping.
-        return [
+        hits = [
             chunk for chunk in hits
             if chunk.written_by.startswith(SKILL_AUTHOR_PREFIX) and "manifest" not in chunk.conditions
         ]
+        if access_filter is None:
+            return hits
+        return [chunk for chunk in hits if _skill_section_allowed(chunk, pipeline_id, access_filter)]
+
+    def _skill_allowed(info: SkillInfo, access_filter: AccessFilter) -> bool:
+        """Check a policy's access rules against the skill's manifest chunk.
+
+        Fails closed if the manifest chunk id is missing or unresolvable.
+        """
+        if access_filter.allowed_src is not None and "skill_ref" not in access_filter.allowed_src:
+            return False
+        manifest_chunk_id = getattr(info, "manifest_chunk_id", None)
+        if not manifest_chunk_id:
+            return False
+        rec = store.get_chunk_records_by_ids([manifest_chunk_id]).get(manifest_chunk_id)
+        mchunk = rec.get("chunk") if rec is not None else None
+        return mchunk is not None and access_filter.allows_chunk(mchunk)
+
+    def _skill_section_allowed(
+        chunk: SubconsciousChunk, pipeline_id: str | None, access_filter: AccessFilter
+    ) -> bool:
+        skill_id = chunk.written_by[len(SKILL_AUTHOR_PREFIX):]
+        prefixes = [c.partition(":")[2] for c in chunk.conditions if c.startswith("hash:")]
+        return bool(prefixes) and any(
+            info.content_hash.startswith(prefixes[0])
+            and info.scope == chunk.scope
+            and info.pipeline_id == chunk.pipeline_id
+            and _skill_allowed(info, access_filter)
+            for info in _complete_manifest_rows(skill_id, store, pipeline_id)
+        )
 
     def _handle_fetch(args: dict[str, object]) -> object:
         session_id = _session_id_from_args(args)
@@ -2777,8 +2802,15 @@ def make_handlers(
         action = str(args.get("action", ""))
         raw_pipeline = args.get("pipeline_id")
         pipeline_id = None if raw_pipeline is None else str(raw_pipeline)
+        policy_name = args.get("context_policy")
+        if policy_name is not None and config is None:
+            raise ContextPolicyError("context_policy requires a loaded NCP config")
+        policy = resolve_context_policy(config, policy_name) if config is not None else None
+        access_filter = policy.access_filter if policy is not None else None
         if action == "list":
             infos = list_skills(store=store, config=config, pipeline_id=pipeline_id, registered_only=True)
+            if access_filter is not None:
+                infos = [info for info in infos if _skill_allowed(info, access_filter)]
             return {
                 "skills": [
                     {
@@ -2801,7 +2833,7 @@ def make_handlers(
             except (ValueError, TypeError):
                 k = 2
             effective = _claim_fetch_slot(_session_id_from_args(args), pipeline_id)
-            hits = _skill_recall(query_str, k, effective)
+            hits = _skill_recall(query_str, k, effective, access_filter=access_filter)
             if not hits:
                 return {"result": "ncp_skill:no_results"}
             return {"result": _encode_fetch_results(hits, label="ncp_skill:recall")}
@@ -2825,7 +2857,7 @@ def make_handlers(
             )
         else:
             info = latest
-        if info is None:
+        if info is None or (access_filter is not None and not _skill_allowed(info, access_filter)):
             return not_found
         detail = str(args.get("detail") or "full")
         if detail not in ("full", "outline"):
@@ -3832,7 +3864,7 @@ def make_handlers(
         "ncp_explain_chunk": _handle_explain_chunk,
     }
     # Writes by a pipeline-limited principal must not reveal hidden chunk ids.
-    for name in ("ncp_write_memory", "ncp_post_turn"):
+    for name in ("ncp_write_memory", "ncp_post_turn", "ncp_record_decision"):
         handlers[name] = _with_restricted_targets(handlers[name])
     if config is not None and config.ontology.enabled:
         # Opt-in: only an enabled [ontology] builds the facade (and so creates
@@ -4226,6 +4258,8 @@ def _handle_request(
                 arguments = authorizer.check_call(principal, tool_name, arguments)
                 result = authorizer.filter_result(principal, tool_name, handler(arguments))
             else:
+                # Server-internal argument: never taken from a caller.
+                arguments = {k: v for k, v in arguments.items() if k != VISIBLE_PIPELINES_ARG}
                 result = handler(arguments)
             if isinstance(result, StreamResponse):
                 result.request_id = req_id

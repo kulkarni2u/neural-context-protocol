@@ -1106,8 +1106,14 @@ def explain_command(
         if json_output:
             console.print_json(data=lineage)
             return
-        console.print(f"[bold]NCP Explain Chunk[/bold]  chunk_id={chunk_id}  found={lineage['found']}")
-        console.print(
+        # Ids and other stored values are caller-controlled: print them as
+        # plain text, never as Rich markup or terminal control sequences.
+        def _plain(text: str) -> None:
+            safe = "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+            console.print(safe, markup=False, emoji=False, highlight=False, soft_wrap=True)
+
+        _plain(f"NCP Explain Chunk  chunk_id={chunk_id}  found={lineage['found']}")
+        _plain(
             f"- root_sources={lineage['root_sources']} "
             f"expired={lineage['has_expired_source']} "
             f"superseded={lineage['has_superseded_source']} "
@@ -1116,9 +1122,14 @@ def explain_command(
             f"missing={lineage['has_missing_source']} "
             f"redacted={lineage['has_redacted_source']}"
         )
+        _plain(
+            f"- root_contradicted={lineage['root_contradicted']} "
+            f"cycle_detected={lineage['cycle_detected']} "
+            f"max_depth_reached={lineage['max_depth_reached']}"
+        )
         for node in lineage["nodes"]:
             flags = ",".join(node["flags"]) or "ok"
-            console.print(
+            _plain(
                 f"  {'  ' * int(node['depth'])}{node['chunk_id']} "
                 f"src={node['src']} trust={node['base_trust']} scope={node['scope']} [{flags}]"
             )
