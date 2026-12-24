@@ -761,10 +761,11 @@ def recall_skills(
 
     resolved_config = config or load_config()
     resolved_store = store or create_store(resolved_config)
-    hits = list(resolved_store.query(query, k=k, scope="global", zone="proven"))
+    fetch_k = max(k, min(k * 3, 100))
+    hits = list(resolved_store.query(query, k=fetch_k, scope="global", zone="proven"))
     if pipeline_id:
         seen = {chunk.chunk_id for chunk in hits}
-        for chunk in resolved_store.query(query, k=k, scope="pipeline", pipeline_id=pipeline_id, zone="proven"):
+        for chunk in resolved_store.query(query, k=fetch_k, scope="pipeline", pipeline_id=pipeline_id, zone="proven"):
             if chunk.chunk_id not in seen:
                 hits.append(chunk)
     return [chunk for chunk in hits if chunk.src == "skill_ref" and "kind:workflow" not in chunk.conditions][:k]
@@ -773,6 +774,23 @@ def recall_skills(
 _OUTLINE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _OUTLINE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 _OUTLINE_SIGNATURE_RE = re.compile(r"^\s*(async\s+def|def|class)\s")
+_OUTLINE_DECORATOR_RE = re.compile(r"^\s*@")
+
+
+_OUTLINE_STRING_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
+
+
+def _code_only(line: str) -> str:
+    """``line`` without string literals or a trailing comment."""
+    return _OUTLINE_STRING_RE.sub("", line).split("#", 1)[0].rstrip()
+
+
+def _bracket_depth_delta(line: str) -> int:
+    code = _code_only(line)
+    return (
+        code.count("(") + code.count("[") + code.count("{")
+        - code.count(")") - code.count("]") - code.count("}")
+    )
 
 
 def outline_skill(text: str) -> str:
@@ -780,15 +798,21 @@ def outline_skill(text: str) -> str:
 
     Keeps every markdown heading, the first non-empty non-heading line under
     each heading, and reduces fenced code blocks: python/py/untagged fences keep
-    only ``def``/``async def``/``class`` signature lines followed by a
-    ``  ... (<n> lines; detail:full for code)`` marker; other fences keep just
-    the opening marker line. All other prose is dropped.
+    ``def``/``async def``/``class`` signature lines (including immediately
+    preceding ``@decorator`` lines and multi-line signature continuations)
+    followed by a ``  ... (<n> lines; detail:full for code)`` marker; other
+    fences keep just the opening marker line. All other prose is dropped.
     """
 
     out: list[str] = []
     fence: tuple[str, bool] | None = None  # (marker, is_python)
     body_lines = 0
     first_taken = False
+    pending_decorators: list[str] = []
+    in_decorator = False
+    in_signature = False
+    sig_depth = 0
+    dec_depth = 0
     for line in text.splitlines():
         if fence is not None:
             marker, is_python = fence
@@ -798,16 +822,59 @@ def outline_skill(text: str) -> str:
                     out.append(f"  ... ({body_lines} lines; detail:full for code)")
                     out.append(line)
                 fence = None
+                pending_decorators.clear()
+                in_decorator = False
+                in_signature = False
+                sig_depth = 0
+                dec_depth = 0
                 continue
             body_lines += 1
-            if is_python and _OUTLINE_SIGNATURE_RE.match(line):
+            if not is_python:
+                continue
+            if in_signature:
                 out.append(line)
+                sig_depth += _bracket_depth_delta(line)
+                if sig_depth <= 0 and not _code_only(line).endswith("\\"):
+                    in_signature = False
+                    sig_depth = 0
+                continue
+            if in_decorator:
+                pending_decorators.append(line)
+                dec_depth += _bracket_depth_delta(line)
+                if dec_depth <= 0:
+                    in_decorator = False
+                    dec_depth = 0
+                continue
+            if _OUTLINE_DECORATOR_RE.match(line):
+                pending_decorators.append(line)
+                dec_depth = _bracket_depth_delta(line)
+                if dec_depth > 0:
+                    in_decorator = True
+                continue
+            if _OUTLINE_SIGNATURE_RE.match(line):
+                if pending_decorators:
+                    out.extend(pending_decorators)
+                    pending_decorators.clear()
+                out.append(line)
+                sig_depth = _bracket_depth_delta(line)
+                if sig_depth > 0 or _code_only(line).endswith("\\"):
+                    in_signature = True
+                else:
+                    sig_depth = 0
+                continue
+            if pending_decorators:
+                pending_decorators.clear()
             continue
         fence_match = _OUTLINE_FENCE_RE.match(line)
         if fence_match:
             lang = fence_match.group(2).lower()
             fence = (fence_match.group(1), lang in ("", "python", "py"))
             body_lines = 0
+            pending_decorators.clear()
+            in_decorator = False
+            in_signature = False
+            sig_depth = 0
+            dec_depth = 0
             out.append(line)
             continue
         if _OUTLINE_HEADING_RE.match(line):

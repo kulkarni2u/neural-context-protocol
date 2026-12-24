@@ -80,6 +80,37 @@ def canonical_authorship_payload(
     return "|".join([written_by, content_hash, pipeline_id or ""]).encode("utf-8")
 
 
+def canonical_authorship_payload_v2(
+    written_by: str,
+    content: str,
+    pipeline_id: str | None,
+    *,
+    src: str | None = None,
+    base_trust: float | None = None,
+    supersedes: str | None = None,
+    scope: str | None = None,
+) -> bytes:
+    """Version-2 canonical authorship envelope binding chunk trust and routing metadata.
+
+    Matches :func:`canonical_whisper_payload`'s domain-separated sorted JSON
+    envelope while keeping :func:`canonical_authorship_payload` (v1) unchanged
+    for existing signed chunks.
+    """
+
+    envelope = {
+        "domain": "ncp:chunk",
+        "version": 2,
+        "written_by": written_by,
+        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "pipeline_id": pipeline_id,
+        "src": src,
+        "base_trust": base_trust,
+        "supersedes": supersedes,
+        "scope": scope,
+    }
+    return json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
 def canonical_whisper_payload(whisper: Whisper) -> bytes:
     """Version-2 signature envelope, built *before* server thread resolution.
 

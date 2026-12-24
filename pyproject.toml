@@ -48,6 +48,8 @@ providers = [
   "cohere",
 ]
 tokens = ["tiktoken>=0.7"]
+# Messages API async tools (wait_20261101, status on tool_result) first ship in 2.19.0.
+async-tools = ["anthropic>=2.19.0"]
 # Retained for compatibility: nothing in ncp/ imports aiohttp any more, but removing the
 # extra would break `pip install neural-context-protocol[http]`.
 http = []
@@ -55,7 +57,7 @@ redis = ["redis"]
 pgvector = ["psycopg[binary]", "psycopg-pool", "pgvector"]
 local-embeddings = ["fastembed>=0.4.0"]
 all = [
-  "anthropic",
+  "anthropic>=2.19.0",
   "openai",
   "google-genai",
   "mistralai",
@@ -113,3 +115,9 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_redundant_casts = true
+no_implicit_optional = true

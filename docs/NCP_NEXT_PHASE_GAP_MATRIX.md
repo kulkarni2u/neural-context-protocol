@@ -7,6 +7,17 @@ Assessment of NCP v1.7.1 (PRs #58 and #59) against two inputs:
 
 Status: **Done** (in v1.7.1, tested) · **Partial** · **Missing**.
 
+> **v1.9.7 status update:** The table below captures the v1.7.1 baseline.
+> As of v1.9.7, **P1-A (Structured outcome evidence)** shipped via optional
+> outcome context fields (`pipeline_id`, `task`, `slot`, `model`, `benchmark`,
+> `split`, `eval_source` in `self_report`/`verifier`/`human`, `output_tokens`,
+> `input_tokens`, `turns`) and migration 020; **P1-B (Versioned procedures)**
+> shipped via guarded pruning, stale-head checks, `reject`/`rollback` status
+> lifecycle, holdout split selection, candidate comparison, and improvement
+> problem/attempt tables (`docs/NCP_SELF_IMPROVEMENT.md`). **P0-A**
+> (authorization-scoped `ContextPolicy` access filter) and **P0-C** (read-only
+> `explain(chunk_id)` provenance walk) remain open.
+
 ## 1. Pending-handoff items
 
 | # | Item | Status | Where | Notes / remaining gap |

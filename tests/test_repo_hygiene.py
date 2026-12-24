@@ -66,3 +66,57 @@ def test_context_engineering_review_cites_primary_source_and_current_cap_count()
     assert "https://claude.com/blog/the-new-rules-of-context-engineering-for-claude-5-generation-models" in text
     assert "Seven model-facing" in text
     assert "provider-specific evaluation" in text
+
+
+def test_version_parity_across_manifests_and_changelog() -> None:
+    import ast
+    import json
+    import re
+    import tomllib
+
+    pyproject_version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+
+    tree = ast.parse((ROOT / "ncp" / "version.py").read_text())
+    version_py = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__version__":
+                    version_py = ast.literal_eval(node.value)
+
+    plugin_version = json.loads(
+        (ROOT / "claude-plugin" / ".claude-plugin" / "plugin.json").read_text()
+    )["version"]
+
+    assert version_py == pyproject_version
+    assert plugin_version == pyproject_version
+
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    heading = re.compile(
+        rf"^## \[{re.escape(pyproject_version)}\] - \d{{4}}-\d{{2}}-\d{{2}}\s*$",
+        re.MULTILINE,
+    )
+    assert heading.search(changelog), (
+        f"CHANGELOG.md missing dated heading for [{pyproject_version}]"
+    )
+
+
+def test_ci_pgvector_redis_job_covers_all_postgres_and_redis_tests() -> None:
+    import re
+
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    marker = re.compile(
+        r"NCP_RUN_PGVECTOR_INTEGRATION"
+        r"|NCP_TASKS_PG_DSN"
+        r"|NCP_TASKS_REDIS_URL"
+        r'|importorskip\(\s*["\'](?:psycopg|psycopg_pool|redis)'
+    )
+    missing = [
+        f"tests/{path.name}"
+        for path in sorted((ROOT / "tests").glob("test_*.py"))
+        if path.name != Path(__file__).name
+        and marker.search(path.read_text())
+        and f"tests/{path.name}" not in ci_text
+    ]
+    assert not missing, f"Postgres/Redis tests missing from ci.yml: {missing}"
+

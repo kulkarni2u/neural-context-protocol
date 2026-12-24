@@ -214,6 +214,12 @@ class BaseStore(ABC):
         """
         return []
 
+    async def async_get_chunks_by_ids(
+        self, ids: Sequence[str], *, as_of: float | None = None
+    ) -> list[SubconsciousChunk]:
+        """Asynchronously fetch live chunks by exact ids using thread pool."""
+        return await anyio.to_thread.run_sync(partial(self.get_chunks_by_ids, ids, as_of=as_of))
+
     def supersede(
         self,
         old_chunk_id: str,
@@ -717,8 +723,10 @@ class BaseStore(ABC):
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
-        """Return eligible whispers without consuming them."""
+        """Return eligible whispers without consuming them; filter before the limit."""
 
     @abstractmethod
     def acknowledge_whispers(self, whisper_ids: Sequence[str], *, agent_id: str | None = None) -> int:
@@ -1099,26 +1107,120 @@ class BaseStore(ABC):
     async def async_create_task(self, task: TaskRecord) -> tuple[TaskRecord, bool]:
         return await anyio.to_thread.run_sync(self.create_task, task)
 
-    async def async_claim_task(self, **kwargs: Any) -> TaskRecord | None:
-        return await anyio.to_thread.run_sync(partial(self.claim_task, **kwargs))
+    async def async_claim_task(
+        self,
+        *,
+        agent_id: str,
+        task_id: str | None = None,
+        pipeline_id: str | None = None,
+        slot: str | None = None,
+        lease_seconds: float = 300.0,
+        now: float | None = None,
+    ) -> TaskRecord | None:
+        return await anyio.to_thread.run_sync(
+            partial(
+                self.claim_task,
+                agent_id=agent_id,
+                task_id=task_id,
+                pipeline_id=pipeline_id,
+                slot=slot,
+                lease_seconds=lease_seconds,
+                now=now,
+            )
+        )
 
-    async def async_heartbeat_task(self, task_id: str, lease_token: str, **kwargs: Any) -> TaskOpResult:
-        return await anyio.to_thread.run_sync(partial(self.heartbeat_task, task_id, lease_token, **kwargs))
+    async def async_heartbeat_task(
+        self,
+        task_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 300.0,
+        checkpoint_chunk_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskOpResult:
+        return await anyio.to_thread.run_sync(
+            partial(
+                self.heartbeat_task,
+                task_id,
+                lease_token,
+                lease_seconds=lease_seconds,
+                checkpoint_chunk_id=checkpoint_chunk_id,
+                now=now,
+            )
+        )
 
-    async def async_release_task(self, task_id: str, lease_token: str, **kwargs: Any) -> TaskOpResult:
-        return await anyio.to_thread.run_sync(partial(self.release_task, task_id, lease_token, **kwargs))
+    async def async_release_task(
+        self,
+        task_id: str,
+        lease_token: str,
+        *,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> TaskOpResult:
+        return await anyio.to_thread.run_sync(
+            partial(self.release_task, task_id, lease_token, error=error, now=now)
+        )
 
-    async def async_complete_task(self, task_id: str, lease_token: str, **kwargs: Any) -> TaskOpResult:
-        return await anyio.to_thread.run_sync(partial(self.complete_task, task_id, lease_token, **kwargs))
+    async def async_complete_task(
+        self,
+        task_id: str,
+        lease_token: str,
+        *,
+        status: TaskStatus,
+        summary: str | None = None,
+        result_chunk_ids: Sequence[str] | None = None,
+        turn_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskOpResult:
+        return await anyio.to_thread.run_sync(
+            partial(
+                self.complete_task,
+                task_id,
+                lease_token,
+                status=status,
+                summary=summary,
+                result_chunk_ids=result_chunk_ids,
+                turn_id=turn_id,
+                now=now,
+            )
+        )
 
-    async def async_cancel_task(self, task_id: str, agent_id: str, **kwargs: Any) -> TaskOpResult:
-        return await anyio.to_thread.run_sync(partial(self.cancel_task, task_id, agent_id, **kwargs))
+    async def async_cancel_task(
+        self,
+        task_id: str,
+        agent_id: str,
+        *,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> TaskOpResult:
+        return await anyio.to_thread.run_sync(
+            partial(self.cancel_task, task_id, agent_id, reason=reason, now=now)
+        )
 
-    async def async_get_task(self, task_id: str, **kwargs: Any) -> TaskRecord | None:
-        return await anyio.to_thread.run_sync(partial(self.get_task, task_id, **kwargs))
+    async def async_get_task(self, task_id: str, *, now: float | None = None) -> TaskRecord | None:
+        return await anyio.to_thread.run_sync(partial(self.get_task, task_id, now=now))
 
-    async def async_list_tasks(self, **kwargs: Any) -> list[TaskRecord]:
-        return await anyio.to_thread.run_sync(partial(self.list_tasks, **kwargs))
+    async def async_list_tasks(
+        self,
+        *,
+        pipeline_id: str | None = None,
+        status: TaskStatus | None = None,
+        slot: str | None = None,
+        owner: str | None = None,
+        limit: int = 50,
+        now: float | None = None,
+    ) -> list[TaskRecord]:
+        return await anyio.to_thread.run_sync(
+            partial(
+                self.list_tasks,
+                pipeline_id=pipeline_id,
+                status=status,
+                slot=slot,
+                owner=owner,
+                limit=limit,
+                now=now,
+            )
+        )
 
     async def async_expire_task_leases(
         self, pipeline_id: str | None = None, now: float | None = None
@@ -1277,6 +1379,7 @@ class BaseStore(ABC):
         zone: str = "working",
         retrieval_mode: str = "hybrid",
         embedding: list[float] | None = None,
+        diversity_limit: int = 2,
         as_of: float | None = None,
         allow_embedding: bool = True,
     ) -> list[SubconsciousChunk]:
@@ -1292,6 +1395,7 @@ class BaseStore(ABC):
             zone=zone,
             retrieval_mode=retrieval_mode,
             embedding=embedding,
+            diversity_limit=diversity_limit,
             allow_embedding=allow_embedding,
             as_of=as_of,
         )
@@ -1406,6 +1510,42 @@ class BaseStore(ABC):
         """Asynchronously build operator viz data using thread pool."""
         fn = partial(self.viz_data, pipeline_id=pipeline_id)
         return await anyio.to_thread.run_sync(fn)
+
+    def status_detail(self, *, pipeline_id: str | None = None) -> dict[str, object]:
+        """Return detailed store status metrics (optional per backend)."""
+        raise NotImplementedError("status_detail not implemented for this backend")
+
+    def cost_summary(
+        self,
+        *,
+        pipeline_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, object]:
+        """Return aggregated cost telemetry (optional per backend)."""
+        raise NotImplementedError("cost_summary not implemented for this backend")
+
+    def register_identity(
+        self,
+        *,
+        identity_id: str,
+        public_key: str,
+        label: str | None,
+        alg: str = "ed25519",
+    ) -> None:
+        """Register or update a signing identity (optional per backend)."""
+        raise NotImplementedError("register_identity not implemented for this backend")
+
+    def list_identities(self) -> list[dict[str, object]]:
+        """List registered signing identities (optional per backend)."""
+        raise NotImplementedError("list_identities not implemented for this backend")
+
+    def revoke_identity(self, identity_id: str) -> bool:
+        """Revoke a signing identity (optional per backend)."""
+        raise NotImplementedError("revoke_identity not implemented for this backend")
+
+    def list_reputation(self, *, top: int = 20) -> list[dict[str, object]]:
+        """List reputation posteriors ordered by confidence (optional per backend)."""
+        raise NotImplementedError("list_reputation not implemented for this backend")
 
     async def async_status_detail(self, *, pipeline_id: str | None = None) -> dict[str, object]:
         """Asynchronously build status detail using thread pool."""

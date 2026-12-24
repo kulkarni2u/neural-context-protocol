@@ -311,6 +311,87 @@ def apply_outcome_aliases(
     return effective, effective_pairs, audit
 
 
+def apply_outcome_step_aliases(
+    outcomes: list[OutcomeRecord],
+    aliases: dict[str, str],
+    applied_steps: dict[tuple[str, str], float],
+) -> tuple[list[OutcomeRecord], dict[tuple[str, str], float], list[dict]]:
+    """Map outcome chunk ids and cumulative applied steps through ``aliases``.
+
+    When multiple merged losers carry different prior ``applied_step`` values
+    for the same outcome, the keeper inherits the maximum cumulative step so
+    neither partial nor full evidence is double-applied.
+    """
+    if not aliases:
+        return outcomes, dict(applied_steps), []
+    effective_steps: dict[tuple[str, str], float] = dict(applied_steps)
+    for (oid, cid), step in applied_steps.items():
+        target = resolve_chunk_alias(cid, aliases)
+        key = (oid, target)
+        effective_steps[key] = max(effective_steps.get(key, 0.0), float(step))
+    audit: list[dict] = []
+    effective: list[OutcomeRecord] = []
+    for out in outcomes:
+        ids: dict[str, None] = {}
+        for cid in out.chunk_ids:
+            target = resolve_chunk_alias(cid, aliases)
+            if target != cid:
+                audit.append({
+                    "reason": "outcome_alias",
+                    "outcome_id": out.outcome_id,
+                    "original_chunk_id": cid,
+                    "effective_chunk_id": target,
+                })
+            ids.setdefault(target, None)
+        resolved = list(ids)
+        effective.append(out if resolved == out.chunk_ids else out.model_copy(update={"chunk_ids": resolved}))
+    return effective, effective_steps, audit
+
+
+def scope_outcome_steps(
+    outcomes: list[OutcomeRecord],
+    eligible_ids: "set[str] | frozenset[str]",
+    applied_steps: dict[tuple[str, str], float],
+    *,
+    outcome_step: float = 1.0,
+) -> tuple[list[OutcomeRecord], dict[tuple[str, str], float], list[tuple[str, str, float]]]:
+    """Compute remaining outcome step deltas for eligible ``(outcome, chunk)`` pairs.
+
+    Returns ``(scoped_outcomes, pair_deltas, applied_entries)`` where:
+    - ``pair_deltas`` maps ``(outcome_id, chunk_id)`` to the incremental step
+      to apply in this pass (``outcome_step - prev_step``).
+    - ``applied_entries`` lists ``(outcome_id, chunk_id, new_cumulative_step)``
+      to persist in ``outcome_applications`` (capped at ``1.0``).
+
+    Pairs whose prior cumulative step already meets or exceeds ``outcome_step``
+    are skipped so repeated partial runs (e.g. ``auto_calibrate`` at ``0.1``)
+    do not double-apply, while a later full pass (``1.0``) applies the
+    remaining ``0.9``.
+    """
+    target_step = max(0.0, min(1.0, float(outcome_step)))
+    eps = 1e-12
+    scoped: list[OutcomeRecord] = []
+    pair_deltas: dict[tuple[str, str], float] = {}
+    applied_entries: list[tuple[str, str, float]] = []
+    for out in outcomes:
+        kept: list[str] = []
+        for cid in dict.fromkeys(out.chunk_ids):
+            if cid not in eligible_ids:
+                continue
+            prev_step = float(applied_steps.get((out.outcome_id, cid), 0.0))
+            if prev_step >= target_step - eps:
+                continue
+            remaining = max(0.0, target_step - prev_step)
+            if remaining <= eps:
+                continue
+            pair_deltas[(out.outcome_id, cid)] = remaining
+            applied_entries.append((out.outcome_id, cid, min(1.0, prev_step + remaining)))
+            kept.append(cid)
+        if kept:
+            scoped.append(out.model_copy(update={"chunk_ids": kept}))
+    return scoped, pair_deltas, applied_entries
+
+
 def settled_outcome_ids(
     outcomes: list[OutcomeRecord],
     applied_pairs: "set[tuple[str, str]]",
@@ -334,7 +415,11 @@ def settled_outcome_ids(
 
 
 def compute_outcome_evidence(
-    outcomes: list[OutcomeRecord], *, self_report_weight: float = 1.0, outcome_step: float = 1.0
+    outcomes: list[OutcomeRecord],
+    *,
+    self_report_weight: float = 1.0,
+    outcome_step: float = 1.0,
+    pair_steps: dict[tuple[str, str], float] | None = None,
 ) -> dict[str, float]:
     """Aggregate outcome evidence into per-chunk deltas.
 
@@ -343,17 +428,24 @@ def compute_outcome_evidence(
     ``eval_source`` is ``"self_report"`` are scaled by ``self_report_weight``
     (``[calibration].self_report_weight``; 1.0 leaves behavior unchanged). Every
     outcome is further scaled by ``outcome_step`` (1.0 = unchanged; auto-calibration
-    passes ``[calibration].auto_outcome_step``).
+    passes ``[calibration].auto_outcome_step``), or by ``pair_steps[(oid, cid)]``
+    when provided for partial-step catch-up passes.
     """
     evidence: dict[str, float] = {}
     for out in outcomes:
         weight = out.weight
         if out.eval_source == "self_report":
             weight *= self_report_weight
-        weight *= outcome_step
-        delta = weight if out.success else -weight
+        base_delta = weight if out.success else -weight
         for cid in out.chunk_ids:
-            evidence[cid] = evidence.get(cid, 0.0) + delta
+            step = (
+                pair_steps.get((out.outcome_id, cid), outcome_step)
+                if pair_steps is not None
+                else outcome_step
+            )
+            if step <= 0.0:
+                continue
+            evidence[cid] = evidence.get(cid, 0.0) + base_delta * step
     return evidence
 
 

@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import select
 import socket
@@ -113,6 +114,9 @@ from ncp.version import __version__
 _CHUNK_EDGE_TYPES = get_args(ChunkEdgeType)
 
 
+log = logging.getLogger(__name__)
+
+
 def _err(msg: str) -> None:
     print(msg, file=sys.stderr)
 
@@ -136,9 +140,8 @@ MCP_TOOLS: list[dict[str, object]] = [
     {
         "name": "ncp_get_context",
         "description": (
-            "Assemble the bounded NCP context block. Call at the start of each turn, before "
-            "any provider call. Pass the returned pending_whisper_ids and retrieved_chunk_ids "
-            "to ncp_post_turn."
+            "Assemble bounded NCP context at turn start (before provider calls). "
+            "Pass pending_whisper_ids as ack_whisper_ids and retrieved_chunk_ids to ncp_post_turn."
         ),
         "inputSchema": {
             "type": "object",
@@ -934,18 +937,24 @@ def narrow_tools(
     The result is always a subset of ``server_tools``: a requested profile is
     intersected with them, so a connection can never widen the configured
     profile (asking for ``full`` on a ``standard`` server yields ``standard``).
-    An unknown or empty profile name leaves the server set as is.
+    An empty or omitted profile leaves the server set as is; an unknown
+    profile raises ``ValueError`` (fail closed).
     ``allowed_names`` is a per-principal allowlist, intersected the same way.
     """
     wanted = (profile or "").strip().lower()
     names: frozenset[str] | None = None
-    if wanted == "minimal":
+    if not wanted or wanted == "full":
+        names = None
+    elif wanted == "minimal":
         names = MINIMAL_TOOL_NAMES
     elif wanted == "core":
         names = CORE_TOOL_NAMES
     elif wanted == "standard":
         names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES
-    # "full" (and unknown names) add no restriction beyond the server set.
+    else:
+        raise ValueError(
+            f"unknown tool profile {profile!r}; expected one of {', '.join(TOOL_PROFILES)}"
+        )
     tools = list(server_tools)
     if names is not None:
         tools = [tool for tool in tools if str(tool["name"]) in names]
@@ -2416,7 +2425,10 @@ def make_handlers(
                 ]
         conscious = _build_conscious_from_args(store, args)
         assembler = Assembler(store=store, config=config)
-        result_summary = str(args["result_summary"])
+        raw_result_summary = args.get("result_summary")
+        if raw_result_summary is None:
+            raise ValueError("ncp_post_turn requires 'result_summary'")
+        result_summary = str(raw_result_summary)
         raw_ref_ids: list[str] = []
         config_result_cap = config.turn_result_full_max_chars if config is not None else 8000
         result_full: str
@@ -2771,6 +2783,11 @@ def make_handlers(
                     problem = store.get_improvement_problem(problem_id)
                     if problem is None:
                         raise ValueError(f"unknown improvement problem {problem_id!r}")
+                    if pipeline_id is not None and problem.pipeline_id != pipeline_id:
+                        raise ValueError(
+                            f"improvement problem {problem_id!r} belongs to pipeline "
+                            f"{problem.pipeline_id!r}, not {pipeline_id!r}"
+                        )
                 else:
                     scope = _str("scope")
                     if not scope:
@@ -2838,6 +2855,15 @@ def make_handlers(
                 note = _str("note")
                 if note is not None:
                     fields["note"] = note
+                existing = store.get_improvement_attempt(attempt_id)
+                if existing is None:
+                    raise ValueError(f"unknown improvement attempt {attempt_id!r}")
+                if existing.kind != "manual":
+                    raise ValueError(
+                        f"ncp_improvement_log resolve_attempt only allows manual attempts; "
+                        f"attempt {attempt_id!r} has kind={existing.kind!r} -- use "
+                        "`ncp refine apply/reject/rollback`"
+                    )
                 return {"attempt": store.update_improvement_attempt(attempt_id, **fields).model_dump()}
             if action == "merge":
                 src_id = _str("src_problem_id")
@@ -3377,11 +3403,22 @@ def make_handlers(
         interval = config.calibration_auto_min_interval_seconds if config is not None else 60.0
         key = pipeline_id or ""
         now = time.monotonic()
+        # Reserve the slot before running so concurrent callers cannot both
+        # start a pass; a failed pass gives the slot back.
         with auto_calibrate_lock:
             last_run = auto_calibrate_last.get(key)
             if last_run is not None and now - last_run < interval:
                 return False
             auto_calibrate_last[key] = now
+
+        def release_slot() -> None:
+            with auto_calibrate_lock:
+                if auto_calibrate_last.get(key) == now:
+                    if last_run is None:
+                        del auto_calibrate_last[key]
+                    else:
+                        auto_calibrate_last[key] = last_run
+
         try:
             calibrate_fn(
                 feedback_mode=True,
@@ -3389,8 +3426,10 @@ def make_handlers(
                 outcome_step=config.calibration_auto_outcome_step if config is not None else 0.1,
             )
         except NotImplementedError:
+            release_slot()
             return False
         except Exception as exc:
+            release_slot()
             _err(f"ncp_record_outcome: auto-calibration failed: {type(exc).__name__}: {exc}")
             return False
         return True
@@ -3901,6 +3940,30 @@ def current_principal() -> Principal | None:
     return _CURRENT_PRINCIPAL.get()
 
 
+def _missing_required_argument(
+    exc: Exception,
+    tool_name: str,
+    arguments: dict[str, object],
+    tools: Sequence[dict[str, object]],
+) -> str | None:
+    """Name the argument behind a ``KeyError`` when the caller omitted a required one.
+
+    Only names listed in the tool's ``required`` schema are echoed back, so
+    other internal ``KeyError``s stay sanitized.
+    """
+    if not isinstance(exc, KeyError) or not exc.args:
+        return None
+    key = exc.args[0]
+    for tool in tools:
+        if tool.get("name") != tool_name:
+            continue
+        schema = tool.get("inputSchema")
+        required = schema.get("required", []) if isinstance(schema, dict) else []
+        if isinstance(key, str) and key in required and key not in arguments:
+            return key
+    return None
+
+
 def _handle_request(
     req: dict[str, object],
     handlers: dict[str, ToolHandler],
@@ -3964,6 +4027,13 @@ def _handle_request(
                 return result
             return _ok(req_id, {"content": [{"type": "text", "text": json.dumps(result)}]})
         except AuthorizationError as exc:
+            principal_name = principal.name if principal is not None else "anonymous"
+            log.warning(
+                "authorization_denied tool=%s principal=%s reason=%s",
+                tool_name,
+                principal_name,
+                exc,
+            )
             return _err_response(req_id, FORBIDDEN_ERROR_CODE, f"Forbidden: {exc}")
         except NotImplementedError as exc:
             _err(f"Tool {tool_name} unavailable for current backend: {traceback.format_exc()}")
@@ -3972,9 +4042,18 @@ def _handle_request(
                 -32603,
                 f"Tool unavailable for the configured store backend: {exc}",
             )
-        except Exception as exc:
+        except ValueError as exc:
+            # Explicit validation/domain errors (includes RefineError and ContextPolicyError).
             _err(f"Tool {tool_name} error: {traceback.format_exc()}")
             return _err_response(req_id, -32603, f"Tool error: {exc}")
+        except Exception as exc:
+            missing = _missing_required_argument(exc, tool_name, arguments, tools)
+            if missing is not None:
+                _err(f"Tool {tool_name} error: missing required argument {missing!r}")
+                return _err_response(req_id, -32603, f"Tool error: missing required argument {missing!r}")
+            log.exception("Tool %s unexpected error", tool_name)
+            _err(f"Tool {tool_name} error: {traceback.format_exc()}")
+            return _err_response(req_id, -32603, "Tool error: internal error")
         finally:
             _CURRENT_PRINCIPAL.reset(principal_token)
 
@@ -4554,8 +4633,28 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             allowed_names=None if principal is None else principal.tools,
         )
 
-    def _send_forbidden(self, exc: AuthorizationError) -> None:
+    def _send_forbidden(self, exc: AuthorizationError, *, principal: Principal | None = None) -> None:
+        log.warning(
+            "authorization_denied path=%s principal=%s reason=%s",
+            urllib.parse.urlsplit(self.path).path,
+            principal.name if principal is not None else "anonymous",
+            exc,
+        )
         self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
+
+    def _send_too_many_subscribers(self) -> None:
+        body = _json_bytes({"error": "too_many_subscribers"})
+        self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+        self.send_header("Retry-After", "5")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
 
     def _authorized(self) -> bool:
         token = self.server.auth_token
@@ -4670,26 +4769,44 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             # Carry the requested tool profile to the POST endpoint the client
             # is told to use, so a legacy SSE client keeps its narrow set.
             requested_profile = self._requested_profile()
+            if requested_profile and requested_profile.lower() not in TOOL_PROFILES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": "invalid_profile",
+                        "detail": (
+                            f"unknown tool profile {requested_profile!r}; "
+                            f"expected one of {', '.join(TOOL_PROFILES)}"
+                        ),
+                    },
+                )
+                return
             endpoint = self.server.rpc_path
             if requested_profile:
                 endpoint += "?" + urllib.parse.urlencode({"profile": requested_profile})
 
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self._send_cors_headers()
-            self.end_headers()
-            try:
-                endpoint_event = f"event: endpoint\ndata: {endpoint}\n\n".encode("utf-8")
-                self.wfile.write(endpoint_event)
-                self.wfile.flush()
-                while not self.server._shutdown_event.is_set():
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    time.sleep(self.server.keepalive_seconds)
-            except (BrokenPipeError, ConnectionResetError):
+            if not self.server.acquire_subscriber():
+                self._send_too_many_subscribers()
                 return
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self._send_cors_headers()
+                self.end_headers()
+                try:
+                    endpoint_event = f"event: endpoint\ndata: {endpoint}\n\n".encode("utf-8")
+                    self.wfile.write(endpoint_event)
+                    self.wfile.flush()
+                    while not self.server._shutdown_event.is_set():
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        time.sleep(self.server.keepalive_seconds)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+            finally:
+                self.server.release_subscriber()
             return
 
         parsed = urllib.parse.urlsplit(self.path)
@@ -4743,7 +4860,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             try:
                 agent_id = authorize_events(principal, agent_id=agent_id or None, pipeline_id=pipeline_id) or ""
             except AuthorizationError as exc:
-                self._send_forbidden(exc)
+                self._send_forbidden(exc, principal=principal)
                 return
         if not agent_id:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "agent_id is required"})
@@ -4753,18 +4870,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "notify_disabled"})
             return
         if not self.server.acquire_subscriber():
-            body = _json_bytes({"error": "too_many_subscribers"})
-            self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
-            self.send_header("Retry-After", "5")
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self._send_cors_headers()
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
-            self.close_connection = True
+            self._send_too_many_subscribers()
             return
         try:
             with subscribe_with_poll(
@@ -4861,7 +4967,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             try:
                 authorize_read(principal, pipeline_id=scope, endpoint=path)
             except AuthorizationError as exc:
-                self._send_forbidden(exc)
+                self._send_forbidden(exc, principal=principal)
                 return
         try:
             if route is None:
@@ -4871,8 +4977,10 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         except _InvalidParam as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_param", "detail": exc.detail})
             return
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal", "detail": str(exc)})
+        except Exception:
+            log.exception("API GET %s failed", path)
+            _err(f"API GET {path} error: {traceback.format_exc()}")
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
             return
         self._send_json(HTTPStatus.OK, payload)
 
@@ -4921,9 +5029,12 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             return
         if not principal.has(CAP_CACHE_SKILL):
             self._drain_request_body()
-            self._send_forbidden(AuthorizationError(
-                f"registering a skill requires the 'cache_skill' capability (principal {principal.name!r} lacks it)"
-            ))
+            self._send_forbidden(
+                AuthorizationError(
+                    f"registering a skill requires the 'cache_skill' capability (principal {principal.name!r} lacks it)"
+                ),
+                principal=principal,
+            )
             return
         config = self.server.config
         if config is None or not config.skill_cache_enabled:
@@ -4938,10 +5049,16 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            content_length = -1
-        if content_length < 0 or content_length > self.server.max_body_bytes:
             self.close_connection = True
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            return
+        if content_length < 0:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            return
+        if content_length > self.server.max_body_bytes:
+            self.close_connection = True
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request_too_large"})
             return
         try:
             payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
@@ -4961,11 +5078,18 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         if principal.pipelines is not None:
             # A pipeline-limited principal may only register into its own pipelines.
             if (pipeline_id is None or scope_global) and not principal.is_admin:
-                self._send_forbidden(AuthorizationError(
-                    "a pipeline-limited principal must name an allowed pipeline_id and cannot register globally"))
+                self._send_forbidden(
+                    AuthorizationError(
+                        "a pipeline-limited principal must name an allowed pipeline_id and cannot register globally"
+                    ),
+                    principal=principal,
+                )
                 return
             if pipeline_id is not None and not principal.pipeline_allowed(pipeline_id):
-                self._send_forbidden(AuthorizationError(f"pipeline {pipeline_id!r} is outside this principal's scope"))
+                self._send_forbidden(
+                    AuthorizationError(f"pipeline {pipeline_id!r} is outside this principal's scope"),
+                    principal=principal,
+                )
                 return
         try:
             done = ensure_cached(
@@ -5033,10 +5157,16 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_payload"})
             return
 
+        try:
+            connection_tools = self._connection_tools(principal)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_profile", "detail": str(exc)})
+            return
+
         response = _handle_request(
             payload,
             self.server.handlers,
-            tools=self._connection_tools(principal),
+            tools=connection_tools,
             principal=principal,
             authorizer=self.server.authorizer,
         )

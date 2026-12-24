@@ -944,6 +944,7 @@ python3 examples/01_quickstart.py
 python3 examples/02_multi_agent.py
 python3 examples/03_langgraph/pipeline.py   # requires: pip install langgraph
 python3 examples/12_decision_loop.py        # typed decision contract, no framework
+python3 examples/14_async_tools.py          # ledger tasks as Claude async tool calls (offline; --live for the API)
 ```
 
 Tool-specific setup lives in:
@@ -983,6 +984,7 @@ When Sarathi orchestrates, it dispatches the same roles. Every worker starts wit
 - [Orchestrator integration guide](./docs/NCP_ORCHESTRATOR_INTEGRATION_GUIDE.md)
 - [Protocol spec](./docs/NCP_PROTOCOL_SPEC.md)
 - [HTTP API contract](./docs/NCP_HTTP_API.md)
+- [Ledger tasks as Claude async tool calls](./docs/NCP_ASYNC_TOOLS.md)
 - [Context policies (foundation)](./docs/NCP_CONTEXT_POLICY.md)
 - [Router coordination primitives (design)](./docs/specs/2026-11-02-ncp-coordination-primitives-design.md)
 - [Graph engineering plan](./docs/NCP_GRAPH_ENGINEERING_PLAN.md)

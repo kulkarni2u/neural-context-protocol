@@ -74,7 +74,6 @@ def test_connection_returned_to_pool_on_success() -> None:
 
 def test_connection_returned_to_pool_after_exception() -> None:
     """On error inside _connect(), putconn still returns connection to pool."""
-    from ncp.stores.base import NCPStoreUnavailableError
 
     mock_conn = _make_mock_conn()
     mock_pool = MagicMock()
@@ -86,7 +85,7 @@ def test_connection_returned_to_pool_after_exception() -> None:
     mock_pool.reset_mock()
     mock_conn.reset_mock()
 
-    with pytest.raises(NCPStoreUnavailableError):
+    with pytest.raises(RuntimeError, match="injected failure"):
         with store._connect():
             raise RuntimeError("injected failure")
 

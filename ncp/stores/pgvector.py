@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 import time
@@ -77,6 +78,12 @@ _FORGET_BATCH = 200  # forget's per-table queries bind each id up to twice
 def calibration_lock_key(schema: str, table_prefix: str) -> int:
     """Signed 64-bit pg advisory-lock key for calibration on one schema/prefix."""
     digest = hashlib.sha256(f"{schema}.{table_prefix}calibrate".encode()).digest()
+    return struct.unpack(">q", digest[:8])[0]
+
+
+def consolidation_lock_key(schema: str, table_prefix: str) -> int:
+    """Signed 64-bit pg advisory-lock key for consolidation on one schema/prefix."""
+    digest = hashlib.sha256(f"{schema}.{table_prefix}consolidate".encode()).digest()
     return struct.unpack(">q", digest[:8])[0]
 
 
@@ -265,8 +272,34 @@ CREATE TABLE IF NOT EXISTS {schema}.{prefix}outcome_applications (
     outcome_id TEXT NOT NULL,
     chunk_id TEXT NOT NULL,
     applied_at DOUBLE PRECISION NOT NULL,
+    applied_step DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     PRIMARY KEY (outcome_id, chunk_id)
 );
+
+ALTER TABLE {schema}.{prefix}outcome_applications
+    ADD COLUMN IF NOT EXISTS applied_step DOUBLE PRECISION NOT NULL DEFAULT 1.0;
+
+ALTER TABLE {schema}.{prefix}cost_log
+    ADD COLUMN IF NOT EXISTS cost_source TEXT NOT NULL DEFAULT 'measured';
+
+ALTER TABLE {schema}.{prefix}whispers
+    ADD COLUMN IF NOT EXISTS in_reply_to TEXT;
+ALTER TABLE {schema}.{prefix}whispers
+    ADD COLUMN IF NOT EXISTS thread_id TEXT;
+ALTER TABLE {schema}.{prefix}whispers
+    ADD COLUMN IF NOT EXISTS task_id TEXT;
+
+CREATE INDEX IF NOT EXISTS {prefix}idx_outcomes_consumed
+    ON {schema}.{prefix}outcomes (consumed);
+CREATE INDEX IF NOT EXISTS {prefix}idx_chunks_superseded_by
+    ON {schema}.{prefix}chunks (superseded_by)
+    WHERE superseded_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS {prefix}idx_whispers_thread
+    ON {schema}.{prefix}whispers (pipeline_id, thread_id);
+CREATE INDEX IF NOT EXISTS {prefix}idx_whispers_task
+    ON {schema}.{prefix}whispers (pipeline_id, task_id);
+CREATE INDEX IF NOT EXISTS {prefix}idx_conscious_pipeline_agent
+    ON {schema}.{prefix}conscious_log (pipeline_id, agent_id, logged_at);
 
 CREATE TABLE IF NOT EXISTS {schema}.{prefix}chunk_aliases (
     alias_id TEXT PRIMARY KEY,
@@ -576,6 +609,7 @@ class PgvectorStore(BaseStore):
         # when no embedding adapter is configured. In-memory only, not
         # persisted -- consumed by benchmarks/costs accounting.
         self._embedding_calls_tokens_est: int = 0
+        self._retrieval_fallback_count: int = 0
         self._init_db()
 
     def embedding_tokens_estimate(self) -> int:
@@ -583,6 +617,11 @@ class PgvectorStore(BaseStore):
         across this store instance's lifetime (write-time + query-time).
         Zero when no embedding adapter is configured."""
         return self._embedding_calls_tokens_est
+
+    def retrieval_fallback_count(self) -> int:
+        """Running count of `query()` calls where hybrid found zero candidates
+        and `fallback_to_trust_recency=True` returned trust/recency-only results."""
+        return self._retrieval_fallback_count
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
@@ -595,7 +634,18 @@ class PgvectorStore(BaseStore):
                 connection.rollback()
             except Exception:
                 pass
-            if isinstance(exc, (AssertionError, TypeError, ValueError)):
+            if isinstance(
+                exc,
+                (
+                    AssertionError,
+                    AttributeError,
+                    KeyError,
+                    LookupError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                ),
+            ):
                 raise
             raise NCPStoreUnavailableError(
                 f"pgvector store operation failed at {self.dsn}: {exc}"
@@ -983,6 +1033,26 @@ class PgvectorStore(BaseStore):
 
         ranked = sorted(candidates, key=lambda c: c.relevance, reverse=True)
         result_limit = normalize_result_limit(k)
+
+        if fallback_to_trust_recency and retrieval_mode == "hybrid" and len(candidates) == 0:
+            fallback_candidates: list[SubconsciousChunk] = []
+            for row in rows:
+                age_seconds = max(0.0, now - float(row["created_at"]))
+                score = policy.score_no_bm25(
+                    age_seconds=age_seconds,
+                    base_trust=_bt(row),
+                    generation=int(row["generation"]),
+                    written_at_drift=float(row["written_at_drift"]) if row.get("written_at_drift") is not None else 0.0,
+                )
+                if score < min_score:
+                    continue
+                chunk = self._row_to_chunk(row)
+                chunk.relevance = max(0.0, min(1.0, score * 0.5))
+                fallback_candidates.append(chunk)
+            fallback_candidates.sort(key=lambda c: c.relevance, reverse=True)
+            ranked = ranked + fallback_candidates
+            if fallback_candidates:
+                self._retrieval_fallback_count += 1
 
         if self.reranker is not None and self.reranker.enabled:
             candidates_to_rerank = ranked[:result_limit * 4]
@@ -2589,30 +2659,42 @@ class PgvectorStore(BaseStore):
             raise NCPStoreUnavailableError(
                 "pgvector whisper coordination requires Redis. Set NCP_REDIS_URL and ensure Redis is reachable."
             )
-        drained = self.coordination.drain_whispers(
+        threshold = self.config.whisper_min_author_reputation if self.config is not None else 0.0
+        # CAP-T4: when reputation gating is enabled, peek first and acknowledge
+        # only accepted whispers so low-reputation whispers are not dropped.
+        if threshold > 0.0:
+            peeked = self.coordination.peek_whispers(
+                agent_id=agent_id,
+                pipeline_id=pipeline_id,
+                # The whole queue: rejected whispers stay queued, so any fixed
+                # window could fill up with them and hide accepted ones.
+                max_items=sys.maxsize,
+                min_confidence=min_confidence,
+            )
+            if not peeked:
+                return []
+            authors = {w.from_agent for w in peeked}
+            with self._connect() as connection:
+                rep_data = self._load_reputation(connection, authors)
+            accepted: list[Whisper] = []
+            for w in peeked:
+                result = rep_data.get(w.from_agent)
+                score = (result[0] / (result[0] + result[1])) if result is not None else 0.5
+                if score >= threshold:
+                    accepted.append(w)
+                    if len(accepted) >= max_items:
+                        break
+            if accepted:
+                self.coordination.acknowledge_whispers(
+                    [w.whisper_id for w in accepted], agent_id=agent_id
+                )
+            return accepted
+        return self.coordination.drain_whispers(
             agent_id=agent_id,
             pipeline_id=pipeline_id,
             max_items=max_items,
             min_confidence=min_confidence,
         )
-        # CAP-T4: whisper gating by author reputation
-        if drained and self.config is not None and self.config.whisper_min_author_reputation > 0.0:
-            threshold = self.config.whisper_min_author_reputation
-            authors = {w.from_agent for w in drained}
-            with self._connect() as connection:
-                rep_data = self._load_reputation(connection, authors)
-            filtered: list[Whisper] = []
-            for w in drained:
-                result = rep_data.get(w.from_agent)
-                if result is not None:
-                    alpha, beta = result
-                    if alpha / (alpha + beta) >= threshold:
-                        filtered.append(w)
-                else:
-                    if 0.5 >= threshold:
-                        filtered.append(w)
-            drained = filtered
-        return drained
 
     def peek_whispers(
         self,
@@ -2621,6 +2703,8 @@ class PgvectorStore(BaseStore):
         pipeline_id: str | None = None,
         max_items: int = 3,
         min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
     ) -> list[Whisper]:
         if self.coordination is None:
             raise NCPStoreUnavailableError(
@@ -2631,6 +2715,8 @@ class PgvectorStore(BaseStore):
             pipeline_id=pipeline_id,
             max_items=max_items,
             min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
         )
 
     def get_whisper(self, whisper_id: str) -> Whisper | None:
@@ -2646,16 +2732,52 @@ class PgvectorStore(BaseStore):
         return self.coordination.acknowledge_whispers(list(whisper_ids), agent_id=agent_id)
 
     def whisper_pending(self, whisper_id: str) -> bool:
-        """Return True if the whisper is still queued in the local Postgres whispers table."""
-        import time as _time
-        now = _time.time()
+        """Return True if the whisper is still queued (Redis when configured, else Postgres)."""
+        if self.coordination is not None:
+            return self.coordination.get_whisper(whisper_id) is not None
+        now = time.time()
         with self._connect() as connection:
-            cursor = connection.execute(
-                f"SELECT 1 FROM {self.schema}.{self.table_prefix}whispers"  # noqa: S608
-                " WHERE whisper_id = %s AND expires_at > %s",
-                (whisper_id, now),
-            )
-            return cursor.fetchone() is not None
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        "SELECT 1 FROM {schema}.{prefix}whispers"
+                        " WHERE whisper_id = %s AND expires_at > %s"
+                    ),
+                    (whisper_id, now),
+                )
+                return self._fetchone(cursor) is not None
+            finally:
+                self._close_cursor(cursor)
+
+    def get_chunks_by_ids(
+        self, ids: Sequence[str], *, as_of: float | None = None
+    ) -> list[SubconsciousChunk]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return []
+        now = time.time()
+        rows: list[dict[str, Any]] = []
+        with self._connect() as connection:
+            for start in range(0, len(unique_ids), _IN_BATCH):
+                batch = unique_ids[start:start + _IN_BATCH]
+                placeholders = ",".join(["%s"] * len(batch))
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(
+                        self._sql(
+                            "SELECT * FROM {schema}.{prefix}chunks"
+                            f" WHERE chunk_id IN ({placeholders})"
+                            " AND chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
+                            " AND (expiry IS NULL OR expiry > %s)"
+                        ),
+                        (*batch, now),
+                    )
+                    rows.extend(self._fetchall(cursor))
+                finally:
+                    self._close_cursor(cursor)
+            rows = self._apply_bitemporal_filter(connection, rows, as_of=as_of)
+        return [self._row_to_chunk(row) for row in rows]
 
     def get_working_zone(
         self,
@@ -3211,6 +3333,11 @@ class PgvectorStore(BaseStore):
         with self._connect() as connection:
             cursor = connection.cursor()
             try:
+                if not dry_run:
+                    cursor.execute(
+                        "SELECT pg_advisory_xact_lock(%s)",
+                        (consolidation_lock_key(self.schema, self.table_prefix),),
+                    )
                 if pipeline_id is not None:
                     cursor.execute(
                         self._sql(
@@ -3231,28 +3358,27 @@ class PgvectorStore(BaseStore):
             finally:
                 self._close_cursor(cursor)
 
-        all_chunks = [self._row_to_chunk(row) for row in rows]
-        # Historical (superseded / expired) versions are never merge candidates.
-        all_chunks, historical = split_current_and_historical(all_chunks)
-        report.skipped += len(historical)
-        eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
-        report.skipped += len(all_chunks) - len(eligible)
-        clusters = cluster_by_tags(eligible)
-        report.clusters_scanned = len(clusters)
+            all_chunks = [self._row_to_chunk(row) for row in rows]
+            # Historical (superseded / expired) versions are never merge candidates.
+            all_chunks, historical = split_current_and_historical(all_chunks)
+            report.skipped += len(historical)
+            eligible = [c for c in all_chunks if c.base_trust >= trust_floor]
+            report.skipped += len(all_chunks) - len(eligible)
+            clusters = cluster_by_tags(eligible)
+            report.clusters_scanned = len(clusters)
 
-        for cluster in clusters:
-            candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
-            for keeper, losers in candidates:
-                loser_ids = [c.chunk_id for c in losers]
-                report.merge_log.append({
-                    "kept": keeper.chunk_id,
-                    "merged": loser_ids,
-                    "layer": keeper.layer,
-                    "zone": keeper.zone,
-                    "pipeline_id": keeper.pipeline_id,
-                })
-                if not dry_run:
-                    with self._connect() as connection:
+            for cluster in clusters:
+                candidates = find_merge_candidates(cluster, similarity_threshold=similarity_threshold)
+                for keeper, losers in candidates:
+                    loser_ids = [c.chunk_id for c in losers]
+                    report.merge_log.append({
+                        "kept": keeper.chunk_id,
+                        "merged": loser_ids,
+                        "layer": keeper.layer,
+                        "zone": keeper.zone,
+                        "pipeline_id": keeper.pipeline_id,
+                    })
+                    if not dry_run:
                         cursor = connection.cursor()
                         try:
                             for loser_id in loser_ids:
@@ -3297,19 +3423,18 @@ class PgvectorStore(BaseStore):
                                 ),
                                 (new_gen, supersedes_json, keeper.chunk_id),
                             )
-                            connection.commit()
                         finally:
                             self._close_cursor(cursor)
-                report.merged += 1
-                report.tombstoned += len(loser_ids)
+                    report.merged += 1
+                    report.tombstoned += len(loser_ids)
 
-            report.skipped += sum(
-                1 for c in cluster
-                if not any(
-                    c.chunk_id == k.chunk_id or c.chunk_id in [m.chunk_id for m in ls]
-                    for k, ls in candidates
+                report.skipped += sum(
+                    1 for c in cluster
+                    if not any(
+                        c.chunk_id == k.chunk_id or c.chunk_id in [m.chunk_id for m in ls]
+                        for k, ls in candidates
+                    )
                 )
-            )
 
         if not dry_run and report.merged > 0:
             self._emit_consolidation_whisper(pipeline_id=pipeline_id)
@@ -3387,9 +3512,15 @@ class PgvectorStore(BaseStore):
                             ),
                             (trust, chunk_id),
                         )
+                        updated = int(getattr(cursor, "rowcount", 0)) > 0
                     finally:
                         self._close_cursor(cursor)
-                report.adjusted += 1
+                    if updated:
+                        report.adjusted += 1
+                    else:
+                        report.skipped += 1
+                else:
+                    report.adjusted += 1
         else:
             # --- Batch decay mode ---
             now = time.time()
@@ -3481,7 +3612,7 @@ class PgvectorStore(BaseStore):
 
                 # CAP-T3: initialize outcome tracking
                 consumed_outcome_ids: list[str] = []
-                applied_now: list[tuple[str, str]] = []
+                applied_now: list[tuple[str, str, float]] = []
                 if feedback_mode and feedback_rows:
                     # WI-G3: chunks without a caused_by scalar (e.g. edges added
                     # via the MCP edges arg only) still get an ancestor via a
@@ -3500,42 +3631,49 @@ class PgvectorStore(BaseStore):
                                 for row in feedback_rows
                             ]
 
-                    outcomes = self._load_unconsumed_outcomes(connection)
+                    outcomes = self._load_unconsumed_outcomes(connection, pipeline_id=pipeline_id)
                     outcome_evidence = None
                     if outcomes:
                         from ncp.stores.calibration import (
-                            apply_outcome_aliases,
+                            apply_outcome_step_aliases,
                             compute_outcome_evidence,
-                            scope_outcomes_to_rows,
+                            scope_outcome_steps,
                             settled_outcome_ids,
                         )
-                        prior_pairs = self._load_outcome_applications(
+                        prior_steps = self._load_outcome_application_steps(
                             connection, [o.outcome_id for o in outcomes]
                         )
-                        outcomes, prior_pairs, alias_audit = apply_outcome_aliases(
+                        outcomes, prior_steps, alias_audit = apply_outcome_step_aliases(
                             outcomes,
                             self._load_chunk_aliases(connection, [cid for o in outcomes for cid in o.chunk_ids]),
-                            prior_pairs,
+                            prior_steps,
                         )
                         report.change_log.extend(alias_audit)
-                        scoped = scope_outcomes_to_rows(
-                            outcomes, {r.chunk_id for r in feedback_rows}, prior_pairs
+                        scoped, pair_deltas, applied_now = scope_outcome_steps(
+                            outcomes,
+                            {r.chunk_id for r in feedback_rows},
+                            prior_steps,
+                            outcome_step=outcome_step,
                         )
                         if scoped:
                             outcome_evidence = compute_outcome_evidence(
                                 scoped,
                                 self_report_weight=self.config.calibration_self_report_weight if self.config is not None else 1.0,
                                 outcome_step=outcome_step,
+                                pair_steps=pair_deltas,
                             )
-                        applied_now = [
-                            (o.outcome_id, cid) for o in scoped for cid in o.chunk_ids
-                        ]
                         calibratable = self._calibratable_chunk_ids(
                             connection,
                             [cid for o in outcomes for cid in o.chunk_ids],
                         )
+                        cumulative_steps = dict(prior_steps)
+                        for oid, cid, new_step in applied_now:
+                            cumulative_steps[(oid, cid)] = max(cumulative_steps.get((oid, cid), 0.0), new_step)
+                        settled_pairs = {
+                            pair for pair, step in cumulative_steps.items() if step >= 1.0 - 1e-12
+                        }
                         consumed_outcome_ids = settled_outcome_ids(
-                            outcomes, prior_pairs | set(applied_now), calibratable
+                            outcomes, settled_pairs, calibratable
                         )
 
                     fb = compute_feedback_updates(
@@ -3979,14 +4117,29 @@ class PgvectorStore(BaseStore):
             for row in rows
         }
 
-    def _load_unconsumed_outcomes(self, connection: Any) -> list[OutcomeRecord]:
+    def _load_unconsumed_outcomes(
+        self,
+        connection: Any,
+        *,
+        pipeline_id: str | None = None,
+    ) -> list[OutcomeRecord]:
         cursor = connection.cursor()
         try:
-            cursor.execute(
-                self._sql(
-                    "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0 ORDER BY created_at ASC"
+            if pipeline_id is not None:
+                cursor.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0"
+                        " AND (pipeline_id = %s OR pipeline_id IS NULL)"
+                        " ORDER BY created_at ASC"
+                    ),
+                    (pipeline_id,),
                 )
-            )
+            else:
+                cursor.execute(
+                    self._sql(
+                        "SELECT * FROM {schema}.{prefix}outcomes WHERE consumed = 0 ORDER BY created_at ASC"
+                    )
+                )
             rows = self._fetchall(cursor)
         finally:
             self._close_cursor(cursor)
@@ -3998,7 +4151,12 @@ class PgvectorStore(BaseStore):
     def _load_outcome_applications(
         self, connection: Any, outcome_ids: Sequence[str]
     ) -> set[tuple[str, str]]:
-        pairs: set[tuple[str, str]] = set()
+        return set(self._load_outcome_application_steps(connection, outcome_ids).keys())
+
+    def _load_outcome_application_steps(
+        self, connection: Any, outcome_ids: Sequence[str]
+    ) -> dict[tuple[str, str], float]:
+        steps: dict[tuple[str, str], float] = {}
         ids = list(dict.fromkeys(outcome_ids))
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
@@ -4007,7 +4165,8 @@ class PgvectorStore(BaseStore):
             try:
                 cursor.execute(
                     self._sql(
-                        "SELECT outcome_id, chunk_id FROM {schema}.{prefix}outcome_applications"
+                        "SELECT outcome_id, chunk_id, applied_step"
+                        " FROM {schema}.{prefix}outcome_applications"
                         f" WHERE outcome_id IN ({placeholders})"
                     ),
                     tuple(batch),
@@ -4016,8 +4175,11 @@ class PgvectorStore(BaseStore):
             finally:
                 self._close_cursor(cursor)
             for row in rows:
-                pairs.add((str(row["outcome_id"]), str(row["chunk_id"])))
-        return pairs
+                key = (str(row["outcome_id"]), str(row["chunk_id"]))
+                raw_step = row.get("applied_step")
+                step = 1.0 if raw_step is None else float(raw_step)
+                steps[key] = max(steps.get(key, 0.0), step)
+        return steps
 
     def _calibration_lock_key(self) -> int:
         """Advisory-lock key shared by sync and async stores on the same schema/prefix."""
@@ -4055,7 +4217,11 @@ class PgvectorStore(BaseStore):
         return aliases
 
     def _calibratable_chunk_ids(
-        self, connection: Any, chunk_ids: Sequence[str]
+        self,
+        connection: Any,
+        chunk_ids: Sequence[str],
+        *,
+        pipeline_id: str | None = None,
     ) -> set[str]:
         """Chunk ids that still exist, are not tombstoned and are not user_verified."""
         found: set[str] = set()
@@ -4063,6 +4229,11 @@ class PgvectorStore(BaseStore):
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start:start + _IN_BATCH]
             placeholders = ",".join(["%s"] * len(batch))
+            params: list[Any] = list(batch)
+            pipeline_clause = ""
+            if pipeline_id is not None:
+                pipeline_clause = " AND pipeline_id = %s"
+                params.append(pipeline_id)
             cursor = connection.cursor()
             try:
                 cursor.execute(
@@ -4070,9 +4241,10 @@ class PgvectorStore(BaseStore):
                         "SELECT chunk_id FROM {schema}.{prefix}chunks"
                         f" WHERE chunk_id IN ({placeholders})"
                         " AND src != 'user_verified'"
+                        f"{pipeline_clause}"
                         " AND chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
                     ),
-                    tuple(batch),
+                    tuple(params),
                 )
                 rows = self._fetchall(cursor)
             finally:
@@ -4083,7 +4255,7 @@ class PgvectorStore(BaseStore):
     def _record_outcome_applications(
         self,
         connection: Any,
-        pairs: Sequence[tuple[str, str]],
+        pairs: Sequence[tuple[str, str]] | Sequence[tuple[str, str, float]],
         *,
         now: float,
     ) -> None:
@@ -4091,14 +4263,18 @@ class PgvectorStore(BaseStore):
             return
         cursor = connection.cursor()
         try:
-            for oid, cid in pairs:
+            for entry in pairs:
+                oid, cid = entry[0], entry[1]
+                step = float(entry[2]) if len(entry) == 3 else 1.0
                 cursor.execute(
                     self._sql(
                         "INSERT INTO {schema}.{prefix}outcome_applications"
-                        " (outcome_id, chunk_id, applied_at) VALUES (%s, %s, %s)"
-                        " ON CONFLICT (outcome_id, chunk_id) DO NOTHING"
+                        " (outcome_id, chunk_id, applied_at, applied_step) VALUES (%s, %s, %s, %s)"
+                        " ON CONFLICT (outcome_id, chunk_id) DO UPDATE SET"
+                        " applied_at = EXCLUDED.applied_at,"
+                        " applied_step = GREATEST({schema}.{prefix}outcome_applications.applied_step, EXCLUDED.applied_step)"
                     ),
-                    (oid, cid, now),
+                    (oid, cid, now, step),
                 )
         finally:
             self._close_cursor(cursor)

@@ -4,9 +4,9 @@
 
 <!-- ncp:turn-loop:start -->
 - Call `ncp_get_context` at the start of each turn to assemble bounded context.
-- Record the finished turn with `ncp_post_turn`, passing back `pending_whisper_ids`
-  and the `retrieved_chunk_ids` from `ncp_get_context` (so outcomes recorded
-  by `turn_id` credit the chunks the turn used).
+- Record the finished turn with `ncp_post_turn`, passing `pending_whisper_ids`
+  from `ncp_get_context` as `ack_whisper_ids` and its `retrieved_chunk_ids`
+  (or omit both to use server-held session ids).
 - Write durable memory with `ncp_write_memory` at the end of each turn.
 - Send bounded signals to other agents with `ncp_emit_whisper`.
 - Mid-turn, retrieve extra context with `ncp_fetch` (max 3 calls per turn).
@@ -78,30 +78,26 @@ Rules for the brain:
 6. **Size it right.** Split work so each worker finishes in one pass; give
    it the facts it needs instead of making it rediscover them.
 
-Workflow engines: when **Sarathi** is orchestrating, it dispatches these
-same roles and owns sequencing; NCP stays the context and memory substrate
-(see `examples/13_ontology/sarathi/`). Without Sarathi, the brain session is
-the orchestrator. Either way every worker starts with `ncp_get_context` and
-ends with `ncp_write_memory`, so findings survive across workers and
-sessions.
+Workflow engines: when **Sarathi** orchestrates, it dispatches these roles
+and owns sequencing; NCP stays the context/memory substrate (see
+`examples/13_ontology/sarathi/`). Without Sarathi, the brain orchestrates.
+Every worker starts with `ncp_get_context` and ends with `ncp_write_memory` +
+`ncp_post_turn` so findings survive across workers and sessions.
 
 ## Subagent Dispatch Template — MANDATORY
 
-When dispatching ANY external subagent (OpenCode via `ncp handoff opencode`,
-Codex via `codex exec`, or any other agent), the instruction text MUST include
-both an `ncp_get_context` call (or HTTP equivalent) at the start and an
-`ncp_write_memory` call (or HTTP equivalent) at the end. No exceptions —
-skipping them means the subagent starts cold and its findings are lost on
-context compaction.
+Every external subagent instruction (`ncp handoff opencode`, `codex exec`, etc.)
+MUST prepend `ncp_get_context` and append `ncp_write_memory` + `ncp_post_turn`
+(or HTTP equivalents). No exceptions — skipping them loses findings.
 
-**Prepend to every instruction:**
+**Prepend:**
 ```
 First call ncp_get_context with {"agent_id":"<role>","role":"<role>","task":"<specific_task_slug>","slot":"<specific_slot_slug>","intent":"<intent_slug>"}
 ```
 
-**Append to every instruction:**
+**Append:**
 ```
-When done call ncp_write_memory with {"content":"<one_sentence_summary_of_what_you_did_and_key_decisions>","layer":"episodic","src":"tool_result","written_by":"<role>"}
+When done call ncp_write_memory with {"content":"<one_sentence_summary>","layer":"episodic","src":"tool_result","written_by":"<role>"} then ncp_post_turn with {"agent_id":"<role>","role":"<role>","task":"<specific_task_slug>","slot":"<specific_slot_slug>","intent":"<intent_slug>","result_summary":"<short_summary>","result_full":"<optional_full_or_omit>","ack_whisper_ids":[...],"retrieved_chunk_ids":[...]} (pass pending_whisper_ids as ack_whisper_ids, or omit both to use server-held ids).
 ```
 
 **Filled-in example (OpenCode, async vector mode):**
@@ -110,53 +106,29 @@ First call ncp_get_context with {"agent_id":"opencode","role":"pravaha","task":"
 
 [... implementation task ...]
 
-When done call ncp_write_memory with {"content":"Implemented _async_query_vector: ivfflat_probes param, cosine SELECT <=> op, to_thread auto-embed, diversity loop, retrieval_count UPDATE. 10/10 tests pass.","layer":"episodic","src":"tool_result","written_by":"opencode"}
+When done call ncp_write_memory with {"content":"Implemented _async_query_vector: ivfflat_probes, cosine <=>, to_thread auto-embed, diversity loop, retrieval_count UPDATE. 10/10 tests pass.","layer":"episodic","src":"tool_result","written_by":"opencode"} then ncp_post_turn with {"agent_id":"opencode","role":"pravaha","task":"async_vector_mode","slot":"pgvector_async_query","intent":"implement_async_query_vector","result_summary":"Implemented _async_query_vector; 10/10 tests pass.","ack_whisper_ids":[],"retrieved_chunk_ids":[]}
 ```
 
-**Role names by agent:**
-- OpenCode implementing → `role: pravaha`
-- Codex implementing → `role: pravaha`
-- OpenCode reviewing → `role: nirnaya`
-- Vichara research agent → `role: vichara`
+**Role names:** OpenCode/Codex impl → `pravaha`; OpenCode review → `nirnaya`; Vichara research → `vichara`.
 
 ## Subagent token efficiency & accuracy checklist
 
-The dispatch template above prevents a subagent from starting cold. These
-five habits are what actually convert that into fewer tokens spent and more
-relevant retrieval later — skipping them still "works," it just spends the
-budget on the wrong things.
+1. **Use specific `task` and `slot` values**, not the parent's broad task.
+   Retrieval scores against `task + slot` (BM25 + recency + trust); use
+   whitespace-free `snake_case` for `task`, `slot`, and `intent`.
+2. **Write the distilled finding, not raw tool output.** One concise
+   `ncp_write_memory` chunk beats pasting a diff or stack trace.
+3. **Tag `layer` by knowledge type**: `procedural` for reusable methods/fixes,
+   `semantic` for durable facts, `episodic` only for what happened this turn.
+4. **Link prior chunks with `caused_by` or `edges`** (e.g.
+   `edges: [{"dst":"<id>","type":"derived_from"}]` — `derived_from` is an edge
+   `type`, not a top-level field) so trust propagation and decay can walk them.
+5. **Budget above the ~50-60 token protocol floor** (`[NCP:CONSCIOUS]` +
+   `[NCP:BUDGET]`): size subagents for the header plus 2-3x expected chunks.
 
-1. **Give the subagent specific `task` and `slot` values, not the parent's
-   broad task.** Retrieval is scored against `task + slot` (BM25 + recency +
-   trust), so vague values burn the same token budget on irrelevant chunks.
-   All conscious pidgin fields are whitespace-free: use `snake_case` for
-   `task`, `slot`, and `intent`; let `intent` state why the turn is happening.
-2. **Write back the distilled finding, not the raw tool output.** One
-   `ncp_write_memory` chunk with the specific fact/decision beats pasting a
-   full diff or stack trace — NCP's noise filter helps, but a subagent that
-   already knows the answer should write the answer, not the transcript.
-3. **Tag `layer` by what kind of knowledge it is**, not reflexively
-   `episodic`: a reusable method or fix procedure is `procedural`, a fact
-   that outlives this run is `semantic`, only "what happened this turn" is
-   `episodic`. Mistagging doesn't break anything today, but it silently
-   degrades every future `layer`-filtered retrieval (`ncp recall`, `ncp_fetch
-   layer=...`) that expects the tag to mean what it says.
-4. **Pass `caused_by`/`derived_from` edges when a subagent's output builds
-   on a prior chunk.** Without it, every subagent write looks like an
-   unrelated primary source — trust propagation and generation-decay have
-   nothing to walk, and a later consolidation pass can't tell a derived
-   finding from an independent one.
-5. **Size the subagent's context budget above the protocol floor.** The
-   `[NCP:CONSCIOUS]` + `[NCP:BUDGET]` header costs roughly 50-60 tokens
-   before any memory chunk is written. A subagent budgeted below ~150-200
-   tokens is mostly paying that fixed cost, not retrieving — budget for the
-   header plus at least 2-3x your expected chunk size, not just "small
-   because it's a subagent."
-
-Once the task is validated (tests pass, review approved), call
-`ncp_record_outcome` with the chunk/turn IDs that informed it. This is what
-closes the loop — without it, a subagent's contribution never earns or
-loses trust, and `ncp calibrate --feedback` has nothing to work from.
+Once validated (tests pass, review approved), call `ncp_record_outcome` with
+the chunk/turn IDs that informed it so trust updates and `ncp calibrate
+--feedback` has signal.
 
 ## Improvement records
 
