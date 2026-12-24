@@ -14,6 +14,11 @@ import json
 from ncp.types import ChunkEdge, SubconsciousChunk
 
 
+def may_supersede(new_src: str, old_src: str) -> bool:
+    """A human-verified chunk may only be replaced by another verified one."""
+    return old_src != "user_verified" or new_src == "user_verified"
+
+
 def parse_supersedes_ids(raw: str | None) -> list[str]:
     """Normalize ``SubconsciousChunk.supersedes`` into a list of chunk ids.
 

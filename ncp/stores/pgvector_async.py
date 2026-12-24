@@ -44,6 +44,7 @@ from ncp.stores.bitemporal import collect_successor_ids, filter_bitemporal
 from ncp.stores.graph import (
     backfill_edges_for_chunk,
     infer_edges_for_chunk,
+    may_supersede,
     parse_supersedes_ids,
     resolve_caused_by_fallback,
 )
@@ -1643,6 +1644,7 @@ class AsyncPgvectorStore(BaseStore):
         new_chunk_id: str,
         *,
         valid_to: float | None = None,
+        override_verified: bool = False,
     ) -> bool:
         """CAP-C5: mark ``old_chunk_id`` as honestly replaced, via native async I/O.
 
@@ -1655,14 +1657,14 @@ class AsyncPgvectorStore(BaseStore):
             async with conn.cursor() as cur:
                 await cur.execute(
                     self._sql(
-                        "SELECT pipeline_id FROM {schema}.{prefix}chunks WHERE chunk_id = %s"
+                        "SELECT pipeline_id, src FROM {schema}.{prefix}chunks WHERE chunk_id = %s"
                     ),
                     (old_chunk_id,),
                 )
                 old_row = await self._afetchone(cur)
                 await cur.execute(
                     self._sql(
-                        "SELECT pipeline_id FROM {schema}.{prefix}chunks WHERE chunk_id = %s"
+                        "SELECT pipeline_id, src FROM {schema}.{prefix}chunks WHERE chunk_id = %s"
                     ),
                     (new_chunk_id,),
                 )
@@ -1672,6 +1674,8 @@ class AsyncPgvectorStore(BaseStore):
                     or new_row is None
                     or old_row["pipeline_id"] != new_row["pipeline_id"]
                 ):
+                    return False
+                if not override_verified and not may_supersede(new_row["src"], old_row["src"]):
                     return False
                 await cur.execute(
                     self._sql(

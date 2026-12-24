@@ -226,6 +226,7 @@ class BaseStore(ABC):
         new_chunk_id: str,
         *,
         valid_to: float | None = None,
+        override_verified: bool = False,
     ) -> bool:
         """CAP-C5: mark ``old_chunk_id`` as honestly replaced by ``new_chunk_id``.
 
@@ -235,6 +236,10 @@ class BaseStore(ABC):
         the bi-temporal honesty story: supersession is recorded, not
         overwritten. Returns True if a row was found and updated. Backends
         that do not implement this return False.
+
+        Returns False, changing nothing, when ``old`` is ``user_verified`` and
+        ``new`` is not, unless ``override_verified`` is set for an explicit
+        human action (``ncp refine apply``).
         """
         return False
 
