@@ -313,6 +313,11 @@ def _str_or_none(value: object) -> str | None:
     return text if text else None
 
 
+# Set by ``check_call`` for pipeline-limited principals; see ``check_call``.
+VISIBLE_PIPELINES_ARG = "_visible_pipelines"
+_VISIBILITY_TOOLS = frozenset({"ncp_explain_chunk", "ncp_write_memory", "ncp_post_turn"})
+
+
 class ToolAuthorizer:
     """Checks tool calls against a principal. Needs the store for lookups.
 
@@ -394,6 +399,10 @@ class ToolAuthorizer:
 
     def check_call(self, principal: Principal, tool: str, arguments: dict[str, object]) -> dict[str, object]:
         args = dict(arguments)
+        # Trusted channel to the handlers: never taken from the caller.
+        args.pop(VISIBLE_PIPELINES_ARG, None)
+        if tool in _VISIBILITY_TOOLS and principal.pipelines is not None:
+            args[VISIBLE_PIPELINES_ARG] = sorted(principal.pipelines)
         for key, fill in IDENTITY_ARGS.get(tool, ()):
             self._bind(principal, args, key, fill=fill, where=tool)
         if tool in PIPELINE_SCOPED_TOOLS:
@@ -435,8 +444,6 @@ class ToolAuthorizer:
             self._check_chunk_id_not_foreign(principal, args.get("chunk_id"), where=tool)
             self._check_supersedes(principal, args.get("supersedes"))
             self._check_edges(principal, args.get("edges"))
-        elif tool == "ncp_explain_chunk":
-            self._check_explain_chunk(principal, args)
         elif tool == "ncp_post_turn":
             self._check_post_turn(principal, args)
         elif tool == "ncp_task":
@@ -459,8 +466,6 @@ class ToolAuthorizer:
             decision = result.get("decision")
             if isinstance(decision, dict) and not principal.pipeline_allowed(decision.get("pipeline_id")):
                 return {"found": False, "decision_id": decision.get("decision_id")}
-        elif tool == "ncp_explain_chunk" and principal.pipelines is not None and isinstance(result, dict):
-            return self._filter_explain_chunk_result(principal, result)
         return result
 
     # -- per-tool checks -----------------------------------------------
@@ -487,6 +492,11 @@ class ToolAuthorizer:
         if principal.is_admin or _str_or_none(supersedes) is None:
             return
         for old in self.store.get_chunks_by_ids([str(supersedes)]):
+            # A chunk the principal may not see is treated like a missing id:
+            # raising would confirm it exists, and the store never supersedes
+            # across pipelines.
+            if getattr(old, "scope", "pipeline") != "global" and not principal.pipeline_allowed(old.pipeline_id):
+                continue
             if old.written_by != principal.agent_id:
                 raise AuthorizationError(
                     f"ncp_write_memory: supersedes {str(supersedes)!r} was written by {old.written_by!r}; "
@@ -505,7 +515,7 @@ class ToolAuthorizer:
                 continue
             if edge_type == "supersedes":
                 self._check_supersedes(principal, dst)
-            if principal.pipelines is None or edge_type not in ("contradicts", "caused_by", "derived_from", "supersedes"):
+            if principal.pipelines is None or edge_type not in ("contradicts", "supersedes"):
                 continue
             try:
                 chunks = self._lookup_chunks_for_auth([dst])
@@ -514,227 +524,17 @@ class ToolAuthorizer:
                     f"ncp_write_memory: cannot verify edges[{index}] ({edge_type}) dst {dst!r}: {exc}"
                 ) from exc
             for chunk in chunks:
-                if edge_type in ("caused_by", "derived_from") and getattr(chunk, "scope", "pipeline") == "global":
+                # Only global-scope chunks are visible outside the principal's
+                # pipelines. Edges to hidden chunks are dropped silently by the
+                # store (it links one pipeline only): rejecting them would
+                # tell the caller that the id exists.
+                if getattr(chunk, "scope", "pipeline") != "global":
                     continue
                 if not principal.pipeline_allowed(chunk.pipeline_id):
                     raise AuthorizationError(
                         f"ncp_write_memory: edges[{index}] ({edge_type}) dst {dst!r} is outside "
                         f"the pipelines principal {principal.name!r} may access"
                     )
-
-    def _check_explain_chunk(self, principal: Principal, args: dict[str, object]) -> None:
-        if principal.pipelines is None:
-            return
-        chunk_id = _str_or_none(args.get("chunk_id"))
-        if chunk_id is None:
-            return
-        try:
-            chunks = self._lookup_chunks_for_auth([chunk_id])
-        except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
-            raise AuthorizationError(
-                f"ncp_explain_chunk: cannot verify chunk {chunk_id!r}: {exc}"
-            ) from exc
-        for chunk in chunks:
-            if getattr(chunk, "scope", "pipeline") == "global":
-                continue
-            if not principal.pipeline_allowed(chunk.pipeline_id):
-                raise AuthorizationError(
-                    f"ncp_explain_chunk: chunk {chunk_id!r} is outside the pipelines "
-                    f"principal {principal.name!r} may access"
-                )
-
-    def _filter_explain_chunk_result(self, principal: Principal, result: dict[str, object]) -> dict[str, object]:
-        from collections import deque
-        from ncp.provenance import ProvenanceLink, _detect_directed_cycle
-
-        root_id = _str_or_none(result.get("chunk_id"))
-        raw_nodes = result.get("nodes")
-        if not isinstance(raw_nodes, list):
-            return result
-
-        node_by_id: dict[str, dict[str, object]] = {}
-        blocked_ids: set[str] = set()
-        for raw_node in raw_nodes:
-            if not isinstance(raw_node, dict):
-                continue
-            nid = _str_or_none(raw_node.get("chunk_id"))
-            if nid is None:
-                continue
-            node_by_id[nid] = raw_node
-            if (
-                raw_node.get("exists") is not False
-                and not raw_node.get("redacted")
-                and raw_node.get("scope") != "global"
-                and not principal.pipeline_allowed(raw_node.get("pipeline_id"))
-            ):
-                blocked_ids.add(nid)
-
-        if root_id is not None and root_id in blocked_ids:
-            return {
-                "chunk_id": root_id,
-                "found": False,
-                "root_sources": [],
-                "root_contradicted": False,
-                "has_expired_source": False,
-                "has_superseded_source": False,
-                "has_contradicted_source": False,
-                "has_tombstoned_source": False,
-                "has_missing_source": False,
-                "has_redacted_source": False,
-                "cycle_detected": False,
-                "max_depth_reached": False,
-                "nodes": [],
-                "links": [],
-            }
-
-        extra_contra_ids: set[str] = set()
-        for nid, raw_node in node_by_id.items():
-            if nid in blocked_ids:
-                continue
-            cby = raw_node.get("contradicted_by")
-            if isinstance(cby, (list, tuple)):
-                for other in cby:
-                    oid = _str_or_none(other)
-                    if oid is not None and oid not in node_by_id:
-                        extra_contra_ids.add(oid)
-
-        if extra_contra_ids:
-            try:
-                looked_up = self._lookup_chunks_for_auth(sorted(extra_contra_ids))
-            except Exception:  # noqa: BLE001 - fail closed: hide unverifiable neighbors
-                blocked_ids.update(extra_contra_ids)
-            else:
-                found_by_id = {c.chunk_id: c for c in looked_up}
-                for oid in extra_contra_ids:
-                    chunk = found_by_id.get(oid)
-                    if chunk is None:
-                        continue
-                    if getattr(chunk, "scope", "pipeline") != "global" and not principal.pipeline_allowed(chunk.pipeline_id):
-                        blocked_ids.add(oid)
-
-        if not blocked_ids:
-            return result
-
-        raw_links = result.get("links")
-        link_dicts = [lnk for lnk in raw_links if isinstance(lnk, dict)] if isinstance(raw_links, list) else []
-
-        # If links are present, prune subgraphs only reachable behind a blocked node.
-        if root_id is not None and link_dicts:
-            adj: dict[str, list[str]] = {}
-            for lnk in link_dicts:
-                src = _str_or_none(lnk.get("src_chunk_id"))
-                dst = _str_or_none(lnk.get("dst_chunk_id"))
-                rel = _str_or_none(lnk.get("relation"))
-                if src is None or dst is None or src in blocked_ids:
-                    continue
-                if rel == "contradicts" and dst in blocked_ids:
-                    continue
-                adj.setdefault(src, []).append(dst)
-            kept_ids: set[str] = set()
-            if root_id in node_by_id:
-                queue: deque[str] = deque([root_id])
-                kept_ids.add(root_id)
-                while queue:
-                    cur = queue.popleft()
-                    for nxt in adj.get(cur, ()):
-                        if nxt in kept_ids or nxt not in node_by_id:
-                            continue
-                        kept_ids.add(nxt)
-                        if nxt not in blocked_ids:
-                            queue.append(nxt)
-        else:
-            kept_ids = set(node_by_id)
-
-        new_nodes: list[dict[str, object]] = []
-        for raw_node in raw_nodes:
-            if not isinstance(raw_node, dict):
-                continue
-            nid = _str_or_none(raw_node.get("chunk_id"))
-            if nid is None or nid not in kept_ids:
-                continue
-            if nid in blocked_ids:
-                new_nodes.append({
-                    "chunk_id": nid,
-                    "depth": raw_node.get("depth", 0),
-                    "exists": False,
-                    "redacted": True,
-                    "layer": None,
-                    "src": None,
-                    "base_trust": None,
-                    "scope": None,
-                    "pipeline_id": None,
-                    "verified": False,
-                    "written_by": None,
-                    "generation": None,
-                    "evidence_id": None,
-                    "raw_ref": None,
-                    "expired": False,
-                    "expiry": None,
-                    "superseded": False,
-                    "superseded_by": None,
-                    "valid_to": None,
-                    "tombstoned": False,
-                    "contradicted_by": [],
-                    "aliased_to": None,
-                    "flags": ["missing", "redacted"],
-                })
-                continue
-            cleaned = dict(raw_node)
-            cby = raw_node.get("contradicted_by")
-            if isinstance(cby, (list, tuple)):
-                filtered_cby = [str(x) for x in cby if str(x) not in blocked_ids]
-                cleaned["contradicted_by"] = filtered_cby
-                flags = raw_node.get("flags")
-                if isinstance(flags, list) and not filtered_cby:
-                    cleaned["flags"] = [f for f in flags if f != "contradicted"]
-            new_nodes.append(cleaned)
-
-        new_links: list[dict[str, object]] = []
-        prov_links: list[ProvenanceLink] = []
-        outgoing_sources: dict[str, set[str]] = {}
-        for lnk in link_dicts:
-            src = _str_or_none(lnk.get("src_chunk_id"))
-            dst = _str_or_none(lnk.get("dst_chunk_id"))
-            rel = _str_or_none(lnk.get("relation")) or ""
-            if src is None or dst is None or src in blocked_ids:
-                continue
-            if src not in kept_ids or dst not in kept_ids:
-                continue
-            if rel == "contradicts" and dst in blocked_ids:
-                continue
-            new_links.append(lnk)
-            prov_links.append(
-                ProvenanceLink(
-                    src_chunk_id=src,
-                    dst_chunk_id=dst,
-                    relation=rel,
-                    weight=float(lnk.get("weight", 1.0)) if isinstance(lnk.get("weight", 1.0), (int, float)) else 1.0,
-                )
-            )
-            if rel != "contradicts":
-                outgoing_sources.setdefault(src, set()).add(dst)
-
-        source_nodes = [n for n in new_nodes if n["chunk_id"] != root_id]
-        root_node = next((n for n in new_nodes if n["chunk_id"] == root_id), None)
-        return {
-            **result,
-            "found": bool(root_node is not None and root_node.get("exists")),
-            "root_sources": sorted(
-                str(n["chunk_id"])
-                for n in source_nodes
-                if not outgoing_sources.get(str(n["chunk_id"]))
-            ),
-            "root_contradicted": bool(root_node is not None and root_node.get("contradicted_by")),
-            "has_expired_source": any(bool(n.get("expired")) for n in source_nodes),
-            "has_superseded_source": any(bool(n.get("superseded")) for n in source_nodes),
-            "has_contradicted_source": any(bool(n.get("contradicted_by")) for n in source_nodes),
-            "has_tombstoned_source": any(bool(n.get("tombstoned")) for n in source_nodes),
-            "has_missing_source": any(not n.get("exists") for n in source_nodes),
-            "has_redacted_source": any(bool(n.get("redacted")) for n in source_nodes),
-            "cycle_detected": _detect_directed_cycle(prov_links),
-            "nodes": new_nodes,
-            "links": new_links,
-        }
 
     def _lookup_turn(self, turn_id: str) -> Any:
         try:

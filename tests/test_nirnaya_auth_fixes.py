@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from ncp.principals import (
     Principal,
     ToolAuthorizer,
 )
+from ncp.mcp.server import make_handlers
 from ncp.provenance import explain_chunk
 from ncp.skill_cache import (
     _MANIFEST_SECTION_INDEX,
@@ -117,7 +119,7 @@ def test_explain_chunk_registered_in_lookup_scoped_tools() -> None:
     assert "ncp_explain_chunk" in LOOKUP_SCOPED_TOOLS
 
 
-def test_explain_chunk_auth_blocks_foreign_and_allows_own_or_global(tmp_path: Path) -> None:
+def test_explain_chunk_foreign_looks_missing_and_own_or_global_visible(tmp_path: Path) -> None:
     import sqlite3
 
     store = SQLiteStore(tmp_path / "ncp.db")
@@ -139,20 +141,29 @@ def test_explain_chunk_auth_blocks_foreign_and_allows_own_or_global(tmp_path: Pa
         conn.execute("UPDATE chunks SET expiry = ? WHERE chunk_id = ?", (time.time() - 60, "c_p2_expired"))
 
     auth = ToolAuthorizer(store)
+    handlers = make_handlers(store)
     limited = _p(pipelines={"p1"})
-    unrestricted = _p(pipelines=None)
 
-    auth.check_call(limited, "ncp_explain_chunk", {"chunk_id": "c_p1"})
-    auth.check_call(limited, "ncp_explain_chunk", {"chunk_id": "c_global"})
-    auth.check_call(unrestricted, "ncp_explain_chunk", {"chunk_id": "c_p2"})
+    def explain(principal: Principal, chunk_id: str) -> dict:
+        args = auth.check_call(principal, "ncp_explain_chunk", {"chunk_id": chunk_id})
+        return auth.filter_result(principal, "ncp_explain_chunk", handlers["ncp_explain_chunk"](args))
 
-    with pytest.raises(AuthorizationError):
-        auth.check_call(limited, "ncp_explain_chunk", {"chunk_id": "c_p2"})
-    with pytest.raises(AuthorizationError):
-        auth.check_call(limited, "ncp_explain_chunk", {"chunk_id": "c_p2_expired"})
+    assert explain(limited, "c_p1")["found"] is True
+    assert explain(limited, "c_global")["found"] is True
+    assert explain(_p(pipelines=None), "c_p2")["found"] is True
+
+    def shape(result: dict, chunk_id: str) -> str:
+        return json.dumps(result, sort_keys=True).replace(chunk_id, "ID")
+
+    absent = shape(explain(limited, "c_absent"), "c_absent")
+    for hidden in ("c_p2", "c_p2_expired"):
+        assert shape(explain(limited, hidden), hidden) == absent
+    # The visibility argument is never taken from the caller.
+    args = auth.check_call(limited, "ncp_explain_chunk", {"chunk_id": "c_p2", "_visible_pipelines": ["p2"]})
+    assert args["_visible_pipelines"] == ["p1"]
 
 
-def test_explain_chunk_filter_result_redacts_foreign_nodes_and_contradicts(tmp_path: Path) -> None:
+def test_explain_chunk_hides_foreign_nodes_and_contradicts(tmp_path: Path) -> None:
     import sqlite3
 
     store = SQLiteStore(tmp_path / "ncp.db")
@@ -174,24 +185,18 @@ def test_explain_chunk_filter_result_redacts_foreign_nodes_and_contradicts(tmp_p
         ChunkEdge(src_chunk_id="contra_p1", dst_chunk_id="root_p1", edge_type="contradicts", created_by="alice"),
     ])
 
-    auth = ToolAuthorizer(store)
-    limited = _p(pipelines={"p1"})
+    foreign_root = explain_chunk(store, "mid_p2", visible_pipelines={"p1"}).to_dict()
+    assert foreign_root["found"] is False
+    assert [n["flags"] for n in foreign_root["nodes"]] == [["missing"]]
+    assert foreign_root["links"] == []
 
-    raw_foreign_root = explain_chunk(store, "mid_p2").to_dict()
-    filtered_root = auth.filter_result(limited, "ncp_explain_chunk", raw_foreign_root)
-    assert filtered_root["found"] is False  # type: ignore[index]
-    assert filtered_root["nodes"] == []  # type: ignore[index]
-    assert filtered_root["links"] == []  # type: ignore[index]
-
-    raw = explain_chunk(store, "root_p1").to_dict()
-    filtered = auth.filter_result(limited, "ncp_explain_chunk", raw)
-    assert isinstance(filtered, dict)
+    filtered = explain_chunk(store, "root_p1", visible_pipelines={"p1"}).to_dict()
     nodes_by_id = {n["chunk_id"]: n for n in filtered["nodes"]}
     assert nodes_by_id["root_p1"]["exists"] is True
     assert nodes_by_id["root_p1"]["contradicted_by"] == ["contra_p1"]
     assert filtered["root_contradicted"] is True
-    # Foreign ancestor is redacted with no existence oracle.
-    assert nodes_by_id["mid_p2"]["redacted"] is True
+    # Foreign ancestor looks like an unknown id.
+    assert nodes_by_id["mid_p2"]["redacted"] is False
     assert nodes_by_id["mid_p2"]["exists"] is False
     assert nodes_by_id["mid_p2"]["base_trust"] is None
     assert nodes_by_id["mid_p2"]["tombstoned"] is False
@@ -200,7 +205,7 @@ def test_explain_chunk_filter_result_redacts_foreign_nodes_and_contradicts(tmp_p
     # Subgraph behind blocked node is pruned.
     assert "deep_p2" not in nodes_by_id
     assert "contra_p2" not in nodes_by_id
-    assert filtered["has_redacted_source"] is True
+    assert filtered["has_redacted_source"] is False
 
 
 def test_write_memory_edges_authorization(tmp_path: Path) -> None:
@@ -229,31 +234,16 @@ def test_write_memory_edges_authorization(tmp_path: Path) -> None:
             {"pipeline_id": "p1", "content": "x", "layer": "semantic", "src": "tool_result",
              "edges": [{"dst": "bob_p1", "type": "supersedes"}]},
         )
-    # Own author supersedes in foreign pipeline fails.
-    with pytest.raises(AuthorizationError):
-        auth.check_call(
-            alice,
-            "ncp_write_memory",
-            {"pipeline_id": "p1", "content": "x", "layer": "semantic", "src": "tool_result",
-             "edges": [{"dst": "alice_p2", "type": "supersedes"}]},
-        )
-
-    # Foreign pipeline dst fails for contradicts, caused_by, derived_from.
-    for edge_type in ("contradicts", "caused_by", "derived_from"):
-        with pytest.raises(AuthorizationError):
+    # A foreign-pipeline dst is accepted like an unknown id; the store never
+    # links across pipelines, so nothing is written to it.
+    for edge_type in ("supersedes", "contradicts", "caused_by", "derived_from"):
+        for dst in ("alice_p2", "bob_p2", "absent", "alice_p1"):
             auth.check_call(
                 alice,
                 "ncp_write_memory",
                 {"pipeline_id": "p1", "content": "x", "layer": "semantic", "src": "tool_result",
-                 "edges": [{"dst": "bob_p2", "type": edge_type}]},
+                 "edges": [{"dst": dst, "type": edge_type}]},
             )
-        # Allowed pipeline dst passes.
-        auth.check_call(
-            alice,
-            "ncp_write_memory",
-            {"pipeline_id": "p1", "content": "x", "layer": "semantic", "src": "tool_result",
-             "edges": [{"dst": "alice_p1", "type": edge_type}]},
-        )
 
     # contradicts against global chunk is denied for pipeline-limited principal.
     with pytest.raises(AuthorizationError):
@@ -303,25 +293,25 @@ def test_explain_chunk_redaction_hides_existence_and_unauthorized_contradicts(tm
 
     af = AccessFilter(min_trust=0.80)
 
-    # Redacted root: no existence oracle.
+    # Hidden root: no existence oracle.
     root_redacted = explain_chunk(store, "low_src", access_filter=af).to_dict()
     assert root_redacted["found"] is False
     node = root_redacted["nodes"][0]
-    assert node["redacted"] is True
+    assert node["redacted"] is False
     assert node["exists"] is False
     assert node["tombstoned"] is False
     assert node["base_trust"] is None
     assert node["contradicted_by"] == []
     assert node["aliased_to"] is None
 
-    # Allowed root: redacted source has exists=False, unauthorized contradicts neighbors stripped.
+    # Allowed root: hidden source has exists=False, unauthorized contradicts neighbors stripped.
     exp = explain_chunk(store, "high_root", access_filter=af).to_dict()
     assert exp["found"] is True
-    assert exp["has_redacted_source"] is True
+    assert exp["has_redacted_source"] is False
     assert exp["has_missing_source"] is True
 
     by_id = {n["chunk_id"]: n for n in exp["nodes"]}
-    assert by_id["low_src"]["redacted"] is True
+    assert by_id["low_src"]["redacted"] is False
     assert by_id["low_src"]["exists"] is False
     assert by_id["high_root"]["contradicted_by"] == ["high_contra_ok"]
     assert "low_contra_in" not in by_id

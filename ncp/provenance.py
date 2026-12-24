@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -176,6 +177,33 @@ def _fetch_aliases(store: BaseStore, chunk_ids: list[str]) -> dict[str, str]:
     return {}
 
 
+def _drop_hidden(
+    store: BaseStore,
+    records: dict[str, dict[str, Any]],
+    aliases: dict[str, str],
+    batch_ids: list[str],
+    allows: Callable[[SubconsciousChunk], bool],
+) -> None:
+    """Make chunks the caller may not see indistinguishable from missing ids.
+
+    A tombstone or alias of a removed chunk is shown only if the chunk it
+    forwards to is visible.
+    """
+    targets = {cid: resolve_chunk_alias(cid, aliases) for cid in batch_ids}
+    keepers = _fetch_raw_records(store, sorted({t for c, t in targets.items() if t != c}))
+    for cid in batch_ids:
+        record = records.get(cid)
+        chunk = record.get("chunk") if record is not None else None
+        if chunk is None:
+            keeper = (keepers.get(targets[cid]) or {}).get("chunk")
+            visible = targets[cid] != cid and keeper is not None and allows(keeper)
+        else:
+            visible = allows(chunk)
+        if not visible:
+            records.pop(cid, None)
+            aliases.pop(cid, None)
+
+
 def _build_node(
     chunk_id: str,
     depth: int,
@@ -184,7 +212,6 @@ def _build_node(
     now: float,
     contradicted_by: tuple[str, ...],
     aliased_to: str | None,
-    access_filter: AccessFilter | None,
 ) -> ProvenanceNode:
     if record is None or record.get("chunk") is None:
         tombstoned = bool(record.get("tombstoned", False)) if record is not None else False
@@ -198,17 +225,6 @@ def _build_node(
         )
     chunk: SubconsciousChunk = record["chunk"]
     tombstoned = bool(record.get("tombstoned", False))
-    if access_filter is not None and not access_filter.allows_chunk(chunk):
-        # Never leak existence, tombstone, contradiction, or alias status for unauthorized nodes.
-        return ProvenanceNode(
-            chunk_id=chunk_id,
-            depth=depth,
-            exists=False,
-            redacted=True,
-            tombstoned=False,
-            contradicted_by=(),
-            aliased_to=None,
-        )
     expired = chunk.expiry is not None and float(chunk.expiry) <= now
     superseded = (
         chunk.superseded_by is not None
@@ -273,8 +289,14 @@ def explain_chunk(
     max_depth: int = 8,
     now: float | None = None,
     access_filter: AccessFilter | None = None,
+    visible_pipelines: Iterable[str] | None = None,
 ) -> ChunkExplanation:
-    """Walk provenance and lineage edges for ``chunk_id`` (read-only)."""
+    """Walk provenance and lineage edges for ``chunk_id`` (read-only).
+
+    Chunks rejected by ``access_filter`` or outside ``visible_pipelines``
+    (global-scope chunks are always inside) are reported exactly like ids that
+    do not exist, so the result never confirms that they do.
+    """
     if not chunk_id or not isinstance(chunk_id, str):
         raise ValueError("chunk_id must be a non-empty string")
     if max_depth < 0:
@@ -288,6 +310,14 @@ def explain_chunk(
     seen_links: set[tuple[str, str, str]] = set()
     outgoing_sources: dict[str, set[str]] = {}
     max_depth_reached = False
+
+    visible = None if visible_pipelines is None else frozenset(visible_pipelines)
+    restricted = visible is not None or access_filter is not None
+
+    def _allows(chunk: SubconsciousChunk) -> bool:
+        if visible is not None and chunk.scope != "global" and chunk.pipeline_id not in visible:
+            return False
+        return access_filter is None or access_filter.allows_chunk(chunk)
 
     queue: deque[tuple[str, int]] = deque([(chunk_id, 0)])
     alias_map: dict[str, str] = {}
@@ -307,6 +337,8 @@ def explain_chunk(
         batch_ids = [cid for cid, _ in level_items]
         records = _fetch_raw_records(store, batch_ids)
         new_aliases = _fetch_aliases(store, batch_ids)
+        if restricted:
+            _drop_hidden(store, records, new_aliases, batch_ids, _allows)
         alias_map.update(new_aliases)
 
         edge_limit = max(200, len(batch_ids) * 50)
@@ -328,12 +360,9 @@ def explain_chunk(
                 contradicts_by_id.setdefault(edge.src_chunk_id, set()).add(edge.dst_chunk_id)
 
         contra_records: dict[str, dict[str, Any]] = dict(records)
-        if access_filter is not None and contradicts_by_id:
+        if restricted and contradicts_by_id:
             allowed_batch_ids = [
-                cid
-                for cid, _ in level_items
-                if (records.get(cid) or {}).get("chunk") is not None
-                and access_filter.allows_chunk(records[cid]["chunk"])
+                cid for cid, _ in level_items if (records.get(cid) or {}).get("chunk") is not None
             ]
             missing_neighbor_ids = sorted(
                 {
@@ -347,30 +376,22 @@ def explain_chunk(
                 contra_records.update(_fetch_raw_records(store, missing_neighbor_ids))
 
         def _neighbor_allowed(nid: str) -> bool:
-            if access_filter is None:
+            if not restricted:
                 return True
             nrec = contra_records.get(nid)
             nchunk: SubconsciousChunk | None = nrec.get("chunk") if nrec is not None else None
-            return nchunk is not None and access_filter.allows_chunk(nchunk)
+            return nchunk is not None and _allows(nchunk)
 
         for cid, depth in level_items:
             record = records.get(cid)
             chunk_obj: SubconsciousChunk | None = record.get("chunk") if record is not None else None
-            is_redacted = (
-                chunk_obj is not None
-                and access_filter is not None
-                and not access_filter.allows_chunk(chunk_obj)
-            )
-            if is_redacted:
-                aliased_to = None
-                contradicted_tuple: tuple[str, ...] = ()
-            else:
-                raw_alias = resolve_chunk_alias(cid, alias_map)
-                aliased_to = raw_alias if raw_alias != cid else None
-                raw_contra = contradicts_by_id.get(cid, set())
-                if access_filter is not None:
-                    raw_contra = {nid for nid in raw_contra if _neighbor_allowed(nid)}
-                contradicted_tuple = tuple(sorted(raw_contra))
+            raw_alias = resolve_chunk_alias(cid, alias_map)
+            aliased_to = raw_alias if raw_alias != cid else None
+            raw_contra = contradicts_by_id.get(cid, set())
+            if restricted:
+                # A node without a visible chunk must look like an unknown id.
+                raw_contra = {n for n in raw_contra if _neighbor_allowed(n)} if chunk_obj is not None else set()
+            contradicted_tuple = tuple(sorted(raw_contra))
 
             node = _build_node(
                 cid,
@@ -379,12 +400,11 @@ def explain_chunk(
                 now=current_time,
                 contradicted_by=contradicted_tuple,
                 aliased_to=aliased_to,
-                access_filter=access_filter,
             )
             nodes.append(node)
 
-            # Never traverse outgoing links from a redacted or missing node.
-            if node.redacted or not node.exists:
+            # Never traverse outgoing links from a missing (or hidden) node.
+            if not node.exists:
                 continue
 
             chunk: SubconsciousChunk = record["chunk"]  # type: ignore[index]

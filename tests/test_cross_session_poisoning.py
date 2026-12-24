@@ -462,11 +462,11 @@ def test_memo_and_explain_enforce_policy_and_report_flags(tmp_path: Path) -> Non
     assert exp["has_contradicted_source"] is False
     assert exp["has_missing_source"] is True
 
-    # Under only_high (min_trust=0.8), a low-trust source is redacted.
+    # Under only_high (min_trust=0.8), a low-trust source looks missing.
     exp_redacted = explain_chunk(
         "low_memo_src", store=store, config=cfg, context_policy="only_high"
     )
-    assert exp_redacted["nodes"][0]["redacted"] is True  # type: ignore[index]
+    assert exp_redacted["nodes"][0]["redacted"] is False  # type: ignore[index]
     assert exp_redacted["nodes"][0]["base_trust"] is None  # type: ignore[index]
     assert exp_redacted["nodes"][0]["tombstoned"] is False  # type: ignore[index]
 
@@ -554,7 +554,7 @@ def test_nirnaya_regressions_memo_bypasses_and_dag_cycles(tmp_path: Path) -> Non
         chunk_id="high_child_edge",
         layer="semantic",
         content="initially standalone high trust",
-        src="user_verified",
+        src="tool_result",
         base_trust=0.95,
         scope="global",
         pipeline_id="p1",
@@ -591,7 +591,7 @@ def test_nirnaya_regressions_memo_bypasses_and_dag_cycles(tmp_path: Path) -> Non
         chunk_id="fwd_child",
         layer="semantic",
         content="forward referencing child",
-        src="user_verified",
+        src="tool_result",
         base_trust=0.95,
         scope="global",
         pipeline_id="p1",
@@ -639,7 +639,7 @@ def test_nirnaya_regressions_memo_bypasses_and_dag_cycles(tmp_path: Path) -> Non
     assert explain_chunk("d_root", store=store, config=cfg)["cycle_detected"] is False
     assert explain_chunk("cyc_x", store=store, config=cfg)["cycle_detected"] is True
 
-    # 6. Redacted node never leaks tombstoned status (Medium #5).
+    # 6. A hidden node never leaks tombstoned status (Medium #5).
     tomb_chunk = SubconsciousChunk(
         chunk_id="tomb_low",
         layer="semantic",
@@ -656,5 +656,5 @@ def test_nirnaya_regressions_memo_bypasses_and_dag_cycles(tmp_path: Path) -> Non
             ("tomb_low", time.time(), time.time() + 3600),
         )
     tomb_exp = explain_chunk("tomb_low", store=store, config=cfg, context_policy="only_high")
-    assert tomb_exp["nodes"][0]["redacted"] is True  # type: ignore[index]
+    assert tomb_exp["nodes"][0]["redacted"] is False  # type: ignore[index]
     assert tomb_exp["nodes"][0]["tombstoned"] is False  # type: ignore[index]

@@ -173,6 +173,7 @@ jobs:
           tests/test_pgvector_integration.py
           tests/test_pgvector_pool.py
           tests/test_pgvector_recent_turns.py
+          tests/test_review_derivation_oracles.py
           tests/test_psycopg3_upgrade.py
           tests/test_query_k_semantics.py
           tests/test_retrieval_feedback.py

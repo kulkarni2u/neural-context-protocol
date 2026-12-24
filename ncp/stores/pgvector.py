@@ -52,6 +52,7 @@ from ncp.stores.graph import (
     backfill_edges_for_chunk,
     infer_edges_for_chunk,
     parse_supersedes_ids,
+    edge_target_hidden,
     resolve_caused_by_fallback,
 )
 from ncp.stores.redis_coordination import RedisCoordination
@@ -1363,24 +1364,43 @@ class PgvectorStore(BaseStore):
         connection: Any,
         chunk_ids: Sequence[str],
     ) -> None:
+        """Apply trust/scope ceilings, then follow lowered chunks to their children.
+
+        A chunk is revisited only after a parent was lowered, and values only
+        ever decrease, so this terminates on derivation cycles.
+        """
+        pending = list(chunk_ids)
+        while pending:
+            changed = self._reclamp_derivation_once(connection, pending)
+            pending = [
+                child
+                for parent in changed
+                for child in self._derivation_children(connection, parent)
+            ]
+
+    def _reclamp_derivation_once(
+        self,
+        connection: Any,
+        chunk_ids: Sequence[str],
+    ) -> list[str]:
         from ncp.memory_policy import enforce_derivation_invariants
 
         unique_ids = list(dict.fromkeys(cid for cid in chunk_ids if cid))
         if not unique_ids:
-            return
+            return []
         ph = ",".join(["%s"] * len(unique_ids))
         cursor = connection.cursor()
         try:
             cursor.execute(
                 self._sql(
-                    f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by"
+                    f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by, src"
                     f" FROM {{schema}}.{{prefix}}chunks WHERE chunk_id IN ({ph})"
                 ),
                 unique_ids,
             )
             child_rows = self._fetchall(cursor)
             if not child_rows:
-                return
+                return []
             cursor.execute(
                 self._sql(
                     f"SELECT src_chunk_id, dst_chunk_id FROM {{schema}}.{{prefix}}chunk_edges"
@@ -1403,7 +1423,7 @@ class PgvectorStore(BaseStore):
                     targets_by_child.setdefault(src, set()).add(dst)
                     all_targets.add(dst)
             if not all_targets:
-                return
+                return []
             tph = ",".join(["%s"] * len(all_targets))
             cursor.execute(
                 self._sql(
@@ -1413,8 +1433,11 @@ class PgvectorStore(BaseStore):
                 list(all_targets),
             )
             target_map = {str(r["chunk_id"]): r for r in self._fetchall(cursor)}
+            changed: list[str] = []
             for child in child_rows:
                 cid = str(child["chunk_id"])
+                if str(child["src"]) == "user_verified":
+                    continue  # human-verified: never lowered by a later write
                 tids = targets_by_child.get(cid)
                 if not tids:
                     continue
@@ -1442,14 +1465,16 @@ class PgvectorStore(BaseStore):
                         ),
                         (outcome.base_trust, outcome.scope, cid),
                     )
+                    changed.append(cid)
+            return changed
         finally:
             self._close_cursor(cursor)
 
-    def _clamp_forward_derivation_children(
+    def _derivation_children(
         self,
         connection: Any,
         target_chunk_id: str,
-    ) -> None:
+    ) -> list[str]:
         cursor = connection.cursor()
         try:
             cursor.execute(
@@ -1472,6 +1497,15 @@ class PgvectorStore(BaseStore):
         finally:
             self._close_cursor(cursor)
         child_ids = [str(r["chunk_id"]) for r in (*scalar_children, *edge_children)]
+        return child_ids
+
+    def _clamp_forward_derivation_children(
+        self,
+        connection: Any,
+        target_chunk_id: str,
+    ) -> None:
+        """Clamp pre-existing children that forward-referenced ``target_chunk_id``."""
+        child_ids = self._derivation_children(connection, target_chunk_id)
         if child_ids:
             self._reclamp_derivation_for_chunks(connection, child_ids)
 
@@ -1544,6 +1578,8 @@ class PgvectorStore(BaseStore):
         for row in rows:
             row_id = str(row["chunk_id"])
             if row_id in ownership_ids and row["pipeline_id"] != chunk.pipeline_id:
+                if edge_target_hidden(row["pipeline_id"], row["scope"]):
+                    continue  # same result as a missing target
                 raise ValueError(
                     "edge target pipeline mismatch for "
                     f"chunk_id={chunk.chunk_id}: target={row['chunk_id']}"
@@ -3706,6 +3742,7 @@ class PgvectorStore(BaseStore):
                             new_gen = keeper.generation + 1
                             total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
                             total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
+                            rederived: list[str] = []
                             for loser_id in loser_ids:
                                 cursor.execute(
                                     self._sql("DELETE FROM {schema}.{prefix}chunks WHERE chunk_id = %s"),
@@ -3718,6 +3755,30 @@ class PgvectorStore(BaseStore):
                                         " SET superseded_by = %s WHERE superseded_by = %s"
                                     ),
                                     (keeper.chunk_id, loser_id),
+                                )
+                                rederived += [
+                                    child
+                                    for child in self._derivation_children(connection, loser_id)
+                                    if child != keeper.chunk_id
+                                ]
+                                cursor.execute(
+                                    self._sql(
+                                        "UPDATE {schema}.{prefix}chunk_edges AS c SET dst_chunk_id = %s"
+                                        " WHERE c.dst_chunk_id = %s AND c.src_chunk_id != %s"
+                                        " AND c.edge_type IN ('caused_by', 'derived_from')"
+                                        " AND NOT EXISTS (SELECT 1 FROM {schema}.{prefix}chunk_edges AS e"
+                                        " WHERE e.src_chunk_id = c.src_chunk_id"
+                                        " AND e.edge_type = c.edge_type AND e.dst_chunk_id = %s)"
+                                    ),
+                                    (keeper.chunk_id, loser_id, keeper.chunk_id, keeper.chunk_id),
+                                )
+                                cursor.execute(
+                                    self._sql(
+                                        "DELETE FROM {schema}.{prefix}chunk_edges"
+                                        " WHERE dst_chunk_id = %s AND src_chunk_id != %s"
+                                        " AND edge_type IN ('caused_by', 'derived_from')"
+                                    ),
+                                    (loser_id, keeper.chunk_id),
                                 )
                                 cursor.execute(
                                     self._sql(
@@ -3754,6 +3815,7 @@ class PgvectorStore(BaseStore):
                                 ),
                                 (new_gen, supersedes_json, total_dissent, total_retrieval, keeper.chunk_id),
                             )
+                            self._reclamp_derivation_for_chunks(connection, rederived)
                         finally:
                             self._close_cursor(cursor)
                     report.merged += 1
@@ -3871,7 +3933,7 @@ class PgvectorStore(BaseStore):
                         cursor.execute(
                             self._sql(
                                 "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                                " retrieval_count, caused_by, dissent_count,"
+                                " retrieval_count, caused_by, dissent_count, pipeline_id,"
                                 " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
                                 " FROM {schema}.{prefix}chunks"
                                 " WHERE chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
@@ -3883,7 +3945,7 @@ class PgvectorStore(BaseStore):
                         cursor.execute(
                             self._sql(
                                 "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                                " retrieval_count, caused_by, dissent_count,"
+                                " retrieval_count, caused_by, dissent_count, pipeline_id,"
                                 " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions"
                                 " FROM {schema}.{prefix}chunks"
                                 " WHERE chunk_id NOT IN (SELECT chunk_id FROM {schema}.{prefix}tombstones)"
@@ -3934,6 +3996,7 @@ class PgvectorStore(BaseStore):
                         feedback_rows.append(
                             FeedbackRow(
                                 chunk_id=cid,
+                                pipeline_id=row["pipeline_id"],
                                 base_trust=base_trust,
                                 retrieval_count=rc,
                                 caused_by=row["caused_by"],

@@ -47,6 +47,7 @@ from ncp.stores.graph import (
     backfill_edges_for_chunk,
     infer_edges_for_chunk,
     parse_supersedes_ids,
+    edge_target_hidden,
     resolve_caused_by_fallback,
 )
 from ncp.stores.retrieval import (
@@ -2155,20 +2156,39 @@ class SQLiteStore(BaseStore):
         connection: sqlite3.Connection,
         chunk_ids: Sequence[str],
     ) -> None:
-        """Recompute and apply trust/scope ceilings across all derivation targets."""
+        """Apply trust/scope ceilings, then follow lowered chunks to their children.
+
+        A chunk is revisited only after a parent was lowered, and values only
+        ever decrease, so this terminates on derivation cycles.
+        """
+        pending = list(chunk_ids)
+        while pending:
+            changed = SQLiteStore._reclamp_derivation_once(connection, pending)
+            pending = [
+                child
+                for parent in changed
+                for child in SQLiteStore._derivation_children(connection, parent)
+            ]
+
+    @staticmethod
+    def _reclamp_derivation_once(
+        connection: sqlite3.Connection,
+        chunk_ids: Sequence[str],
+    ) -> list[str]:
+        """One clamping pass; returns the ids whose trust or scope was lowered."""
         from ncp.memory_policy import enforce_derivation_invariants
 
         unique_ids = list(dict.fromkeys(cid for cid in chunk_ids if cid))
         if not unique_ids:
-            return
+            return []
         ph = ",".join("?" * len(unique_ids))
         child_rows = connection.execute(
-            f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by"
+            f"SELECT chunk_id, pipeline_id, base_trust, scope, caused_by, src"
             f" FROM chunks WHERE chunk_id IN ({ph})",
             unique_ids,
         ).fetchall()
         if not child_rows:
-            return
+            return []
         edge_rows = connection.execute(
             f"SELECT src_chunk_id, dst_chunk_id FROM chunk_edges"
             f" WHERE src_chunk_id IN ({ph}) AND edge_type IN ('caused_by', 'derived_from')",
@@ -2188,15 +2208,18 @@ class SQLiteStore(BaseStore):
                 targets_by_child.setdefault(src, set()).add(dst)
                 all_targets.add(dst)
         if not all_targets:
-            return
+            return []
         tph = ",".join("?" * len(all_targets))
         target_rows = connection.execute(
             f"SELECT chunk_id, pipeline_id, base_trust, scope FROM chunks WHERE chunk_id IN ({tph})",
             list(all_targets),
         ).fetchall()
         target_map = {str(r["chunk_id"]): r for r in target_rows}
+        changed: list[str] = []
         for child in child_rows:
             cid = str(child["chunk_id"])
+            if str(child["src"]) == "user_verified":
+                continue  # human-verified: never lowered by a later write
             tids = targets_by_child.get(cid)
             if not tids:
                 continue
@@ -2221,13 +2244,15 @@ class SQLiteStore(BaseStore):
                     "UPDATE chunks SET base_trust = ?, scope = ? WHERE chunk_id = ?",
                     (outcome.base_trust, outcome.scope, cid),
                 )
+                changed.append(cid)
+        return changed
 
-    def _clamp_forward_derivation_children(
-        self,
+    @staticmethod
+    def _derivation_children(
         connection: sqlite3.Connection,
         target_chunk_id: str,
-    ) -> None:
-        """Clamp pre-existing children that forward-referenced ``target_chunk_id``."""
+    ) -> list[str]:
+        """Chunks that derive from ``target_chunk_id`` (scalar or typed edge)."""
         scalar_children = connection.execute(
             "SELECT chunk_id FROM chunks WHERE caused_by = ? AND chunk_id != ?",
             (target_chunk_id, target_chunk_id),
@@ -2239,6 +2264,15 @@ class SQLiteStore(BaseStore):
             (target_chunk_id, target_chunk_id),
         ).fetchall()
         child_ids = [str(r["chunk_id"]) for r in (*scalar_children, *edge_children)]
+        return child_ids
+
+    def _clamp_forward_derivation_children(
+        self,
+        connection: sqlite3.Connection,
+        target_chunk_id: str,
+    ) -> None:
+        """Clamp pre-existing children that forward-referenced ``target_chunk_id``."""
+        child_ids = self._derivation_children(connection, target_chunk_id)
         if child_ids:
             self._reclamp_derivation_for_chunks(connection, child_ids)
 
@@ -2302,6 +2336,8 @@ class SQLiteStore(BaseStore):
         for row in rows:
             row_id = str(row["chunk_id"])
             if row_id in ownership_ids and row["pipeline_id"] != chunk.pipeline_id:
+                if edge_target_hidden(row["pipeline_id"], row["scope"]):
+                    continue  # same result as a missing target
                 raise ValueError(
                     "edge target pipeline mismatch for "
                     f"chunk_id={chunk.chunk_id}: target={row['chunk_id']}"
@@ -3006,6 +3042,7 @@ class SQLiteStore(BaseStore):
                         new_gen = keeper.generation + 1
                         total_dissent = keeper.dissent_count + sum(c.dissent_count for c in losers)
                         total_retrieval = keeper.retrieval_count + sum(c.retrieval_count for c in losers)
+                        rederived: list[str] = []
                         for loser_id in loser_ids:
                             connection.execute("DELETE FROM chunks WHERE chunk_id = ?", (loser_id,))
                             # Keep version chains intact: historical rows that pointed at the
@@ -3013,6 +3050,24 @@ class SQLiteStore(BaseStore):
                             connection.execute(
                                 "UPDATE chunks SET superseded_by = ? WHERE superseded_by = ?",
                                 (keeper.chunk_id, loser_id),
+                            )
+                            rederived += [
+                                child
+                                for child in self._derivation_children(connection, loser_id)
+                                if child != keeper.chunk_id
+                            ]
+                            connection.execute(
+                                "UPDATE chunk_edges SET dst_chunk_id = ? WHERE dst_chunk_id = ?"
+                                " AND src_chunk_id != ? AND edge_type IN ('caused_by', 'derived_from')"
+                                " AND NOT EXISTS (SELECT 1 FROM chunk_edges AS e"
+                                " WHERE e.src_chunk_id = chunk_edges.src_chunk_id"
+                                " AND e.edge_type = chunk_edges.edge_type AND e.dst_chunk_id = ?)",
+                                (keeper.chunk_id, loser_id, keeper.chunk_id, keeper.chunk_id),
+                            )
+                            connection.execute(
+                                "DELETE FROM chunk_edges WHERE dst_chunk_id = ? AND src_chunk_id != ?"
+                                " AND edge_type IN ('caused_by', 'derived_from')",
+                                (loser_id, keeper.chunk_id),
                             )
                             connection.execute(
                                 "UPDATE chunks SET caused_by = ? WHERE caused_by = ? AND chunk_id != ?",
@@ -3036,6 +3091,7 @@ class SQLiteStore(BaseStore):
                             " dissent_count = ?, retrieval_count = ? WHERE chunk_id = ?",
                             (new_gen, supersedes_json, total_dissent, total_retrieval, keeper.chunk_id),
                         )
+                        self._reclamp_derivation_for_chunks(connection, rederived)
                     report.merged += 1
                     report.tombstoned += len(loser_ids)
 
@@ -3122,7 +3178,7 @@ class SQLiteStore(BaseStore):
 
             query = (
                 "SELECT chunk_id, base_trust, src, written_by, generation, created_at,"
-                " retrieval_count, caused_by, dissent_count,"
+                " retrieval_count, caused_by, dissent_count, pipeline_id,"
                 " CASE WHEN src = 'skill_ref' THEN conditions END AS skill_conditions FROM chunks"
                 " WHERE chunk_id NOT IN (SELECT chunk_id FROM tombstones)"
             )
@@ -3179,6 +3235,7 @@ class SQLiteStore(BaseStore):
                         feedback_rows.append(
                             FeedbackRow(
                                 chunk_id=cid,
+                                pipeline_id=row["pipeline_id"],
                                 base_trust=base_trust,
                                 retrieval_count=rc,
                                 caused_by=row["caused_by"],

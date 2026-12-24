@@ -24,6 +24,7 @@ class FeedbackRow:
     retrieval_count: int
     caused_by: str | None = None
     dissent_count: int = 0
+    pipeline_id: str | None = None
 
 
 @dataclass
@@ -141,7 +142,13 @@ def compute_feedback_updates(
     # purely retrieval/dissent-driven propagation for attribution purposes.
     outcome_sourced_ancestors: set[str] = set()
     if propagation_factor > 0.0 and propagation_max_hops > 0:
-        parent_of = {row.chunk_id: row.caused_by for row in rows if row.caused_by}
+        # caused_by may name a chunk in another pipeline; credit never crosses.
+        pipeline_of = {row.chunk_id: row.pipeline_id for row in rows}
+        parent_of = {
+            row.chunk_id: row.caused_by
+            for row in rows
+            if row.caused_by and pipeline_of.get(row.caused_by) == row.pipeline_id
+        }
         for row in rows:
             delta = direct.get(row.chunk_id, 0.0)
             if delta == 0.0:

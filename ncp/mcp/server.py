@@ -82,6 +82,7 @@ from ncp.stores.base import BaseStore, NCPStoreError
 from ncp.tasks import TaskService, TaskSettings
 from ncp.stores.consolidation import reduce_candidates
 from ncp.stores.factory import create_store
+from ncp.stores.graph import edge_target_hidden, restrict_edge_targets
 from ncp.tiering import compute_tier_signal
 from ncp.decisions import (
     SchemaRegistry,
@@ -1669,15 +1670,22 @@ def make_handlers(
                 prior = sessions.get(session_id)
                 if prior is not None and time.monotonic() - prior.last_access <= _FETCH_SESSION_TTL_SECONDS:
                     prior_delivered = dict(prior.delivered)
+        # Without an explicit session_id the client may go on to fetch with no
+        # identity args at all, so that turn also resets the default session.
+        # Named sessions never touch it, or each other.
+        reset_ids = {session_id} if explicit_session else {session_id, DEFAULT_FETCH_SESSION_ID}
         if coordination is not None and hasattr(coordination, "reset_fetch_session"):
-            coordination.reset_fetch_session(session_id, pipeline_id=normalized_pipeline_id)
+            for reset_id in sorted(reset_ids):
+                coordination.reset_fetch_session(reset_id, pipeline_id=normalized_pipeline_id)
         else:
             with sessions_lock:
-                sessions[session_id] = FetchSession(fetch_count=0, pipeline_id=normalized_pipeline_id)
+                for reset_id in reset_ids:
+                    sessions[reset_id] = FetchSession(fetch_count=0, pipeline_id=normalized_pipeline_id)
                 _prune_sessions()
         with sessions_lock:
-            if session_id in sessions:
-                sessions[session_id].skill_hashes.clear()
+            for reset_id in reset_ids:
+                if reset_id in sessions:
+                    sessions[reset_id].skill_hashes.clear()
         conscious = _build_conscious_from_args(store, args)
         # CAP-T5: compute drift from observable turn history and override the
         # self-reported drift_score *before* budget/tiering/assembly consume
@@ -2070,6 +2078,7 @@ def make_handlers(
                 rec["chunk"]
                 for rec in records.values()
                 if rec.get("chunk") is not None
+                and not edge_target_hidden(rec["chunk"].pipeline_id, rec["chunk"].scope)
             ]
             if source_chunks:
                 chunk, _ = clamp_chunk_to_sources(chunk, source_chunks)
@@ -2469,6 +2478,7 @@ def make_handlers(
                 rec["chunk"]
                 for rec in records.values()
                 if rec.get("chunk") is not None
+                and not edge_target_hidden(rec["chunk"].pipeline_id, rec["chunk"].scope)
             ]
             if source_chunks:
                 chunk, _ = clamp_chunk_to_sources(chunk, source_chunks)
@@ -3758,6 +3768,7 @@ def make_handlers(
             chunk_id,
             max_depth=max_depth,
             access_filter=access_filter,
+            visible_pipelines=args.get("_visible_pipelines"),
         ).to_dict()
 
     def _handle_improve(args: dict[str, object]) -> object:
@@ -3795,6 +3806,9 @@ def make_handlers(
         "ncp_improve": _handle_improve,
         "ncp_explain_chunk": _handle_explain_chunk,
     }
+    # Writes by a pipeline-limited principal must not reveal hidden chunk ids.
+    for name in ("ncp_write_memory", "ncp_post_turn"):
+        handlers[name] = _with_restricted_targets(handlers[name])
     if config is not None and config.ontology.enabled:
         # Opt-in: only an enabled [ontology] builds the facade (and so creates
         # the ontology tables). Disabled leaves the handler table unchanged.
@@ -3807,6 +3821,14 @@ def make_handlers(
             ontology_facade()
         handlers.update(make_ontology_tool_handlers(ontology_facade, current_principal))
     return handlers
+
+
+def _with_restricted_targets(handler: ToolHandler) -> ToolHandler:
+    def run(args: dict[str, object]) -> object:
+        with restrict_edge_targets(cast("list[str] | None", args.get("_visible_pipelines"))):
+            return handler(args)
+
+    return run
 
 
 def _int_arg(args: dict[str, object], name: str, default: int) -> int:

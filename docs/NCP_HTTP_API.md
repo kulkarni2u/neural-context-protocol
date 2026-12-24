@@ -717,7 +717,10 @@ curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
 
 Follows `caused_by`, `evidence_id`, `raw_ref`, `supersedes`, `source_refs`, typed
 `ChunkEdge` rows, and `chunk_aliases` chains for a single `chunk_id` (full profile),
-reporting expired, superseded, tombstoned, contradicted, missing, or redacted nodes.
+reporting expired, superseded, tombstoned, contradicted, or missing nodes. A chunk
+the caller may not see (outside a pipeline-limited principal's pipelines, or rejected
+by the context policy) is reported exactly like an unknown id (`missing`), so
+`redacted` and `has_redacted_source` are always false.
 Optional `max_depth` (default `8`, max `32`) and `context_policy`.
 
 ### ncp_record_outcome — outcome with evaluation context

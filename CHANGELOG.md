@@ -4,8 +4,35 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- pgvector deployments need `ncp migrate`: migration 022 changes
+  `outcomes.weight` and `outcomes.created_at` to `DOUBLE PRECISION` so epoch
+  timestamps keep sub-second precision.
+
+### Changed
+
+- A derived chunk (`caused_by` / `derived_from`) can no longer carry more
+  `base_trust` than its sources, or be `global` when a source is
+  pipeline-scoped. This applies at write time, when an edge or a forward
+  reference's target arrives later, and transitively to further descendants.
+  A later write never lowers or narrows a `user_verified` child.
+- Batch `write_memory` caps `base_trust` by `src`, and an omitted value now
+  defaults to that cap instead of 0.7 (`user_verified` 0.95, `tool_result`
+  0.80). It also filters content and rejects the reserved skill-cache
+  identities and `src="skill_ref"`.
+- Consolidation no longer merges chunks of different `scope`, and repoints
+  `caused_by` / `derived_from` links from a merged chunk to the keeper,
+  reapplying the trust and scope bounds.
+
 ### Fixed
 
+- A pipeline-limited principal can no longer learn whether a chunk id exists
+  outside its pipelines through `ncp_explain_chunk`, or through `evidence_id`,
+  `caused_by`, `supersedes` or `edges` on a write: a hidden id behaves like an
+  unknown one.
+- Outcome and feedback credit no longer propagates along `caused_by` into
+  another pipeline.
 - `AsyncPgvectorStore.async_calibrate` now runs a writing pass in one
   transaction. Its advisory lock is transaction-scoped, and the pass used to
   read outcomes and reputation and write updates in separate transactions,
@@ -18,6 +45,11 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- `ncp_explain_chunk`, `ncp.api.explain_chunk` and `ncp explain --chunk
+  <id>`: read-only provenance and lineage walk for one chunk.
+- `[context_policies.<name>.access]` (`pipelines`, `min_trust`,
+  `require_verified`, `allowed_src`): filters chunks before ranking. Chunks it
+  rejects are reported by provenance walks as missing.
 - `ncp/task_watch.py`: `watch_tasks(store, notifier, agent_id, pipeline_id,
   task_ids, timeout, poll_interval)` blocks until a watched ledger task has
   progress or has ended. It reads `progress`/`result` whispers by `task_id`,

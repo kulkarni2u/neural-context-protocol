@@ -5,7 +5,6 @@ from __future__ import annotations
 import sqlite3
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -84,7 +83,7 @@ def test_expired_valid_to_is_historical() -> None:
 async def test_async_consolidate_skips_superseded_and_repoints() -> None:
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
-    from test_async_consolidate import _make_chunk_row, _make_store
+    from test_async_consolidate import _make_chunk_row, _make_store, _rows_once
 
     rows = [
         {**_make_chunk_row(chunk_id="H", content=CONTENT, base_trust=0.99), "superseded_by": "X"},
@@ -92,11 +91,11 @@ async def test_async_consolidate_skips_superseded_and_repoints() -> None:
         {**_make_chunk_row(chunk_id="K", content=CONTENT, base_trust=0.9), "superseded_by": None},
     ]
     store = _make_store()
-    store._test_cursor.fetchall = AsyncMock(return_value=rows)
+    store._test_cursor.fetchall = _rows_once(rows)
     report = await store.async_consolidate()
     assert report.merge_log[0]["kept"] == "K" and report.merge_log[0]["merged"] == ["X"]
     calls = [c.args for c in store._test_cursor.execute.call_args_list]
-    deletes = [a for a in calls if "DELETE" in str(a[0])]
+    deletes = [a for a in calls if "DELETE" in str(a[0]) and "chunk_edges" not in str(a[0])]
     assert [a[1] for a in deletes] == [("X",)]
     repoints = [a for a in calls if "SET superseded_by" in str(a[0])]
     assert [a[1] for a in repoints] == [("K", "X")]
