@@ -1,0 +1,584 @@
+"""09 / Memory regret.
+
+Captures eligible candidates and exclusion stages at retrieval time using an
+opt-in wrapper, and evaluates controlled counterfactual swaps for candidates
+that existed at the original turn and pass current access checks.
+
+Security and statistical boundaries:
+- Later evidence may identify a candidate, but NEVER enters replay.
+- Hidden candidate identifiers or counts are NEVER revealed.
+- Do not reconstruct rankings from the current database.
+- Unavailable snapshots, revoked items, and fixes learned after the turn yield
+  no claimed saving.
+- Avoided tokens are reported only as a paired estimate.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ncp.context_policy import AccessFilter
+from ncp.eval import PairedResult, paired_comparison
+from ncp.insights.ablation import ContextItem, LiveEvaluationBlockedError, TrialOutcome, TurnContext
+from ncp.insights.models import (
+    InsightScope,
+    PolicyContextError,
+    Selection,
+    SelectionStage,
+    SnapshotValidationError,
+    ensure_nonnegative_int,
+    ensure_scoped_id,
+    ensure_utc_datetime,
+)
+from ncp.insights.snapshot import recheck_access_before_export
+from ncp.tokens import estimate_tokens
+from ncp.types import ChunkSource, SubconsciousChunk
+
+
+class TurnSnapshot(BaseModel):
+    """Caller-supplied retrieval-time snapshot with authorized candidate selections."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+        arbitrary_types_allowed=True,
+    )
+
+    turn_id: str
+    scope_id: str
+    policy_revision: str
+    as_of: datetime
+    task_id: str
+    task_class: str = "general"
+    model_family: str = "mock-model"
+    budget_tokens: int = Field(ge=0)
+    grader_id: str = "deterministic-v1"
+    visible_pipelines: tuple[str, ...] | None = None
+    access_filter: AccessFilter | None = None
+    selections: tuple[Selection, ...] = ()
+    available: bool = True
+    allow_live_provider: bool = False
+
+    @field_validator("turn_id", "scope_id", "policy_revision", "task_id", "task_class", "model_family", "grader_id")
+    @classmethod
+    def _validate_ids(cls, value: str, info: object) -> str:
+        return ensure_scoped_id(value, getattr(info, "field_name", "id"))
+
+    @field_validator("as_of", mode="before")
+    @classmethod
+    def _validate_as_of(cls, value: object) -> datetime:
+        return ensure_utc_datetime(value, "as_of")
+
+    @field_validator("budget_tokens", mode="before")
+    @classmethod
+    def _validate_budget(cls, value: object) -> int:
+        return ensure_nonnegative_int(value, "budget_tokens")
+
+    def insight_scope(self) -> InsightScope:
+        return InsightScope(
+            scope_id=self.scope_id,
+            policy_revision=self.policy_revision,
+            as_of=self.as_of,
+            visible_pipelines=self.visible_pipelines,
+            access_filter=self.access_filter,
+        )
+
+
+class LaterSolution(BaseModel):
+    """Later evidence identifying a candidate fix without injecting later content into replay."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    candidate_id: str
+    observed_at: datetime
+    revoked: bool = False
+    pipeline_id: str | None = None
+    scope: Literal["pipeline", "global"] = "pipeline"
+    src: ChunkSource = "tool_result"
+    base_trust: float = Field(default=0.8, ge=0.0, le=1.0)
+    verified: bool = True
+    tokens: int | None = None
+    later_evidence_ids: tuple[str, ...] = ()
+
+    @field_validator("candidate_id")
+    @classmethod
+    def _validate_cid(cls, value: str) -> str:
+        return ensure_scoped_id(value, "candidate_id")
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _validate_observed_at(cls, value: object) -> datetime:
+        return ensure_utc_datetime(value, "observed_at")
+
+    @field_validator("tokens", mode="before")
+    @classmethod
+    def _validate_tokens(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return ensure_nonnegative_int(value, "tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class RegretConfidence:
+    """Confidence and statistical uncertainty for a memory-regret estimate."""
+
+    level: Literal["none", "descriptive_only", "paired_t_ci"]
+    n_pairs: int
+    descriptive_only: bool
+    ci95_low: float | None = None
+    ci95_high: float | None = None
+    sign_test_p: float | None = None
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "n_pairs": self.n_pairs,
+            "descriptive_only": self.descriptive_only,
+            "ci95_low": self.ci95_low,
+            "ci95_high": self.ci95_high,
+            "sign_test_p": self.sign_test_p,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RegretResult:
+    """Result of ``regret.missed(turn_snapshot, later_solution, runner)``."""
+
+    exclusion_stage: SelectionStage
+    paired_gain: float
+    token_difference: int
+    confidence: RegretConfidence
+    claimed_saving: bool
+    avoided_tokens_estimate: int | None
+    reasons: tuple[str, ...]
+    scope_id: str = ""
+    policy_revision: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exclusion_stage": self.exclusion_stage,
+            "paired_gain": self.paired_gain,
+            "token_difference": self.token_difference,
+            "confidence": self.confidence.to_dict(),
+            "claimed_saving": self.claimed_saving,
+            "avoided_tokens_estimate": self.avoided_tokens_estimate,
+            "reasons": list(self.reasons),
+            "scope_id": self.scope_id,
+            "policy_revision": self.policy_revision,
+        }
+
+
+class RetrievalTraceWrapper:
+    """Opt-in retrieval-time trace collector that keeps hidden candidates opaque.
+
+    Wraps candidate ranking/filtering without altering NCP's default runtime.
+    Candidates rejected by ``AccessFilter`` or ``visible_pipelines`` are dropped
+    immediately so neither their identifiers nor their count appear in the
+    returned ``TurnSnapshot``.
+    """
+
+    def __init__(self, scope: InsightScope) -> None:
+        self.scope = scope
+
+    def capture(
+        self,
+        *,
+        turn_id: str,
+        task_id: str,
+        task_class: str,
+        model_family: str,
+        budget_tokens: int,
+        candidates: Sequence[SubconsciousChunk | Mapping[str, Any]],
+        selected_ids: Sequence[str],
+        stage_reasons: Mapping[str, tuple[SelectionStage, str | None]] | None = None,
+        grader_id: str = "deterministic-v1",
+    ) -> TurnSnapshot:
+        """Capture authorized selection stages at retrieval time."""
+        selected_set = set(selected_ids)
+        reasons_map = stage_reasons or {}
+        authorized_selections: list[Selection] = []
+        used_tokens = 0
+
+        for rank_idx, item in enumerate(candidates):
+            if isinstance(item, SubconsciousChunk):
+                cid = item.chunk_id
+                pid = item.pipeline_id
+                sc = item.scope
+                trust = float(item.base_trust)
+                ver = bool(item.verified)
+                src = item.src
+                tokens = max(1, estimate_tokens(item.content))
+                obs_dt = (
+                    datetime.fromtimestamp(float(item.valid_from), tz=self.scope.as_of.tzinfo)
+                    if item.valid_from is not None and self.scope.as_of is not None
+                    else self.scope.as_of
+                )
+            else:
+                cid = str(item["candidate_id"])
+                pid = item.get("pipeline_id")
+                sc = str(item.get("scope", "pipeline"))
+                trust = float(item.get("base_trust", 0.7))
+                ver = bool(item.get("verified", True))
+                src = item.get("src", "tool_result")
+                tokens = int(item["tokens"])
+                obs_dt = item.get("observed_at", self.scope.as_of)
+
+            # Security boundary: drop unauthorized candidates before recording
+            # anything (do not reveal hidden IDs or counts).
+            if not self.scope.allows(
+                pipeline_id=pid,
+                scope=sc,
+                base_trust=trust,
+                verified=ver,
+                src=src,
+            ):
+                continue
+
+            is_sel = cid in selected_set
+            if cid in reasons_map:
+                stage, freason = reasons_map[cid]
+            elif is_sel:
+                stage, freason = "selected", None
+                used_tokens += tokens
+            elif used_tokens + tokens > budget_tokens:
+                stage, freason = "budget", "exceeded_token_budget"
+            else:
+                stage, freason = "rank", "below_cutoff"
+
+            authorized_selections.append(
+                Selection(
+                    candidate_id=cid,
+                    rank=rank_idx,
+                    tokens=tokens,
+                    stage=stage,
+                    selected=is_sel,
+                    observed_at=obs_dt,
+                    pipeline_id=pid,
+                    scope=sc,  # type: ignore[arg-type]
+                    src=src,  # type: ignore[arg-type]
+                    base_trust=trust,
+                    verified=ver,
+                    filter_reason=freason,
+                )
+            )
+
+        as_of = self.scope.as_of
+        if as_of is None:
+            raise SnapshotValidationError("RetrievalTraceWrapper requires UTC as_of on InsightScope")
+
+        return TurnSnapshot(
+            turn_id=turn_id,
+            scope_id=self.scope.scope_id,
+            policy_revision=self.scope.policy_revision,
+            as_of=as_of,
+            task_id=task_id,
+            task_class=task_class,
+            model_family=model_family,
+            budget_tokens=budget_tokens,
+            grader_id=grader_id,
+            visible_pipelines=self.scope.visible_pipelines,
+            access_filter=self.scope.access_filter,
+            selections=tuple(authorized_selections),
+        )
+
+
+def _no_saving(
+    *,
+    stage: SelectionStage,
+    reason: str,
+    scope_id: str = "",
+    policy_revision: str = "",
+) -> RegretResult:
+    return RegretResult(
+        exclusion_stage=stage,
+        paired_gain=0.0,
+        token_difference=0,
+        confidence=RegretConfidence(
+            level="none",
+            n_pairs=0,
+            descriptive_only=True,
+            note=reason,
+        ),
+        claimed_saving=False,
+        avoided_tokens_estimate=None,
+        reasons=(reason,),
+        scope_id=scope_id,
+        policy_revision=policy_revision,
+    )
+
+
+def _selection_to_context_item(sel: Selection) -> ContextItem:
+    return ContextItem(
+        item_id=sel.candidate_id,
+        tokens=sel.tokens,
+        pipeline_id=sel.pipeline_id,
+        scope=sel.scope,
+        src=sel.src,
+        base_trust=sel.base_trust,
+        verified=sel.verified,
+        rank=sel.rank,
+    )
+
+
+def _build_budget_swapped_items(
+    *,
+    selected_sels: list[Selection],
+    candidate_sel: Selection,
+    budget_tokens: int,
+) -> tuple[ContextItem, ...] | None:
+    """Swap ``candidate_sel`` into the same token budget by evicting lowest-ranked items."""
+    if candidate_sel.tokens > budget_tokens:
+        return None
+    kept = list(selected_sels)
+    total = sum(s.tokens for s in kept) + candidate_sel.tokens
+    # Evict lowest priority (highest rank index) until total fits in budget_tokens
+    kept_sorted = sorted(kept, key=lambda s: s.rank)
+    while kept_sorted and total > budget_tokens:
+        dropped = kept_sorted.pop()
+        total -= dropped.tokens
+    if total > budget_tokens:
+        return None
+    swapped = [*kept_sorted, candidate_sel]
+    return tuple(_selection_to_context_item(s) for s in swapped)
+
+
+RunnerFn = Callable[..., TrialOutcome | Mapping[str, Any]]
+
+
+def _run_pair(
+    runner: RunnerFn,
+    items: tuple[ContextItem, ...],
+    *,
+    turn_ctx: TurnContext,
+    seed: int,
+    is_baseline: bool,
+) -> TrialOutcome:
+    raw = runner(
+        items,
+        turn=turn_ctx,
+        seed=seed,
+        budget=turn_ctx.budget_tokens,
+        model_family=turn_ctx.model_family,
+        grader_id=turn_ctx.grader_id,
+        is_baseline=is_baseline,
+    )
+    if isinstance(raw, TrialOutcome):
+        return raw
+    return TrialOutcome(
+        quality=None if raw.get("quality") is None else float(raw["quality"]),
+        tokens=ensure_nonnegative_int(raw.get("tokens", 0), "trial.tokens"),
+        status=str(raw.get("status", "ok")),  # type: ignore[arg-type]
+        error_reason=raw.get("error_reason"),
+    )
+
+
+def missed(
+    turn_snapshot: TurnSnapshot | None,
+    later_solution: LaterSolution | Mapping[str, Any],
+    runner: RunnerFn,
+    *,
+    current_scope: InsightScope | None = None,
+    seed: int | Sequence[int] = 42,
+) -> RegretResult:
+    """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget."""
+    if turn_snapshot is None or not turn_snapshot.available:
+        return _no_saving(stage="unknown", reason="unavailable_snapshot")
+
+    if not isinstance(turn_snapshot, TurnSnapshot):
+        raise PolicyContextError("turn_snapshot must be a validated TurnSnapshot")
+    if getattr(runner, "is_live_provider", False) and not turn_snapshot.allow_live_provider:
+        raise LiveEvaluationBlockedError(
+            "Live provider replay is disabled by default; use a deterministic offline runner"
+        )
+
+    sol = (
+        later_solution
+        if isinstance(later_solution, LaterSolution)
+        else LaterSolution.model_validate(later_solution)
+    )
+    snap_scope = turn_snapshot.insight_scope()
+    effective_scope = current_scope or snap_scope
+    if current_scope is not None and (
+        current_scope.scope_id != snap_scope.scope_id
+        or current_scope.policy_revision != snap_scope.policy_revision
+    ):
+        # Access policy changed: recheck and invalidate any stale assumption.
+        pass
+
+    # 1. Recheck current access BEFORE revealing anything.
+    # Unauthorized items must be indistinguishable from absent (never expose IDs/counts).
+    if not effective_scope.allows(
+        pipeline_id=sol.pipeline_id,
+        scope=sol.scope,
+        base_trust=sol.base_trust,
+        verified=sol.verified,
+        src=sol.src,
+    ):
+        return _no_saving(
+            stage="unknown",
+            reason="candidate_unavailable_or_unauthorized",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    # 2. Revoked items yield no claimed saving.
+    if sol.revoked:
+        return _no_saving(
+            stage="filtering",
+            reason="revoked_item",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    # 3. Require availability at the original turn (fixes learned after the incident yield no saving).
+    if sol.observed_at > turn_snapshot.as_of:
+        return _no_saving(
+            stage="unknown",
+            reason="learned_after_original_turn",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    # 4. Locate candidate in the authorized retrieval-time selection trace (never reconstruct from DB).
+    visible_selections = [
+        sel
+        for sel in turn_snapshot.selections
+        if effective_scope.allows(
+            pipeline_id=sel.pipeline_id,
+            scope=sel.scope,
+            base_trust=sel.base_trust,
+            verified=sel.verified,
+            src=sel.src,
+        )
+    ]
+    candidate_sel = next(
+        (sel for sel in visible_selections if sel.candidate_id == sol.candidate_id),
+        None,
+    )
+    if candidate_sel is None:
+        return _no_saving(
+            stage="unknown",
+            reason="candidate_not_in_turn_trace",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+    if candidate_sel.revoked:
+        return _no_saving(
+            stage="filtering",
+            reason="revoked_item",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+    if candidate_sel.observed_at is not None and candidate_sel.observed_at > turn_snapshot.as_of:
+        return _no_saving(
+            stage="unknown",
+            reason="learned_after_original_turn",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    stage: SelectionStage = candidate_sel.stage
+    if candidate_sel.selected:
+        return _no_saving(
+            stage="selected",
+            reason="already_selected",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    selected_sels = [sel for sel in visible_selections if sel.selected]
+    baseline_items = tuple(_selection_to_context_item(sel) for sel in selected_sels)
+    swapped_items = _build_budget_swapped_items(
+        selected_sels=selected_sels,
+        candidate_sel=candidate_sel,
+        budget_tokens=turn_snapshot.budget_tokens,
+    )
+    if swapped_items is None:
+        return _no_saving(
+            stage=stage,
+            reason="candidate_exceeds_turn_budget",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    # Note: later_solution.later_evidence_ids is explicitly NOT added to swapped_items.
+    turn_ctx = TurnContext(
+        turn_id=turn_snapshot.turn_id,
+        scope_id=turn_snapshot.scope_id,
+        policy_revision=turn_snapshot.policy_revision,
+        as_of=turn_snapshot.as_of,
+        task_id=turn_snapshot.task_id,
+        task_class=turn_snapshot.task_class,
+        model_family=turn_snapshot.model_family,
+        budget_tokens=turn_snapshot.budget_tokens,
+        grader_id=turn_snapshot.grader_id,
+        visible_pipelines=effective_scope.visible_pipelines,
+        access_filter=effective_scope.access_filter,
+        items=baseline_items,
+        allow_live_provider=turn_snapshot.allow_live_provider,
+    )
+
+    seed_tuple: tuple[int, ...] = (
+        (seed,) if isinstance(seed, int) and not isinstance(seed, bool) else tuple(int(s) for s in seed)
+    )
+    baseline_qs: list[float] = []
+    swapped_qs: list[float] = []
+    token_diffs: list[int] = []
+
+    for s in seed_tuple:
+        b_out = _run_pair(runner, baseline_items, turn_ctx=turn_ctx, seed=s, is_baseline=True)
+        s_out = _run_pair(runner, swapped_items, turn_ctx=turn_ctx, seed=s, is_baseline=False)
+        if b_out.status != "ok" or b_out.quality is None or s_out.status != "ok" or s_out.quality is None:
+            continue
+        baseline_qs.append(float(b_out.quality))
+        swapped_qs.append(float(s_out.quality))
+        token_diffs.append(int(s_out.tokens) - int(b_out.tokens))
+
+    if not baseline_qs:
+        return _no_saving(
+            stage=stage,
+            reason="all_replay_pairs_failed",
+            scope_id=turn_snapshot.scope_id,
+            policy_revision=turn_snapshot.policy_revision,
+        )
+
+    paired: PairedResult = paired_comparison(baseline_qs, swapped_qs)
+    mean_tok_diff = round(sum(token_diffs) / len(token_diffs))
+    claimed = paired.mean_diff > 0.0
+    avoided_est = max(0, -mean_tok_diff) if claimed else 0
+
+    confidence = RegretConfidence(
+        level="descriptive_only" if paired.n == 1 else "paired_t_ci",
+        n_pairs=paired.n,
+        descriptive_only=(paired.n == 1),
+        ci95_low=paired.ci95_low,
+        ci95_high=paired.ci95_high,
+        sign_test_p=paired.sign_test_p,
+        note=(
+            "Single paired replay is descriptive only."
+            if paired.n == 1
+            else "Paired 95% t-CI over controlled budget-matched swaps."
+        ),
+    )
+
+    result = RegretResult(
+        exclusion_stage=stage,
+        paired_gain=paired.mean_diff,
+        token_difference=mean_tok_diff,
+        confidence=confidence,
+        claimed_saving=claimed,
+        avoided_tokens_estimate=avoided_est if claimed else None,
+        reasons=(f"excluded_at_{stage}",),
+        scope_id=turn_snapshot.scope_id,
+        policy_revision=turn_snapshot.policy_revision,
+    )
+    recheck_access_before_export(scope=effective_scope, payload=result.to_dict())
+    return result

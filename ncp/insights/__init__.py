@@ -5,6 +5,14 @@ explicitly authorized snapshots. It never mutates shared memory, never runs
 calibration, and never calls external providers by default.
 """
 
+from ncp.insights.ablation import (
+    AblationResult,
+    ContextItem,
+    LiveEvaluationBlockedError,
+    TrialOutcome,
+    TurnContext,
+    evaluate,
+)
 from ncp.insights.consensus import ConsensusResult, assess_support, async_assess_support
 from ncp.insights.coverage import (
     AuthorizedEvidence,
@@ -26,25 +34,45 @@ from ncp.insights.models import (
     SnapshotValidationError,
     TaskInfo,
 )
+from ncp.insights.regret import (
+    LaterSolution,
+    RegretConfidence,
+    RegretResult,
+    RetrievalTraceWrapper,
+    TurnSnapshot,
+    missed,
+)
 
 __all__ = [
+    "AblationResult",
     "AuthorizedEvidence",
     "Checklist",
     "ConsensusResult",
+    "ContextItem",
     "CoverageFinding",
     "CoverageResult",
     "InsightScope",
+    "LaterSolution",
+    "LiveEvaluationBlockedError",
     "Observation",
     "Outcome",
     "PolicyContextError",
+    "RegretConfidence",
+    "RegretResult",
     "RequirementSpec",
+    "RetrievalTraceWrapper",
     "SCHEMA_VERSION_V1",
     "Selection",
     "Snapshot",
     "SnapshotValidationError",
     "TaskInfo",
+    "TrialOutcome",
+    "TurnContext",
+    "TurnSnapshot",
     "assess_support",
     "async_assess_support",
     "coverage",
+    "evaluate",
     "expand_checklist_from_ontology",
+    "missed",
 ]
