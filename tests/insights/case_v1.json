@@ -1,0 +1,401 @@
+{
+  "schema_version": "v1",
+  "seed": 42,
+  "scope_id": "kafka_orders_migration",
+  "policy_revision": "pol-kafka-v1",
+  "as_of": "2026-12-25T18:00:00+00:00",
+  "turn_id": "turn_kafka_500",
+  "task_class": "ops_migration",
+  "visible_pipelines": [
+    "kafka_orders_migration"
+  ],
+  "budget_tokens": 120,
+  "search_complete": true,
+  "observations": [
+    {
+      "id": "obs_kafka_250_root",
+      "revision": "1",
+      "source_event": "evt_kafka_describe_250",
+      "parent_ids": [],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "kafka_admin_cli",
+      "src": "tool_result",
+      "base_trust": 0.75,
+      "verified": true,
+      "key": "kafka.partition_count",
+      "value_digest": "partitions_250",
+      "valid_to": "2026-12-25T17:45:00+00:00"
+    },
+    {
+      "id": "agent_report_1",
+      "revision": "1",
+      "source_event": "evt_agent_copy_1",
+      "parent_ids": [
+        "obs_kafka_250_root"
+      ],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "review_agent_1",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "id": "agent_report_2",
+      "revision": "1",
+      "source_event": "evt_agent_copy_2",
+      "parent_ids": [
+        "obs_kafka_250_root"
+      ],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "review_agent_2",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "id": "agent_report_3",
+      "revision": "1",
+      "source_event": "evt_agent_copy_3",
+      "parent_ids": [
+        "obs_kafka_250_root"
+      ],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "review_agent_3",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "id": "agent_report_4",
+      "revision": "1",
+      "source_event": "evt_agent_copy_4",
+      "parent_ids": [
+        "obs_kafka_250_root"
+      ],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "review_agent_4",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "id": "agent_report_5",
+      "revision": "1",
+      "source_event": "evt_agent_copy_5",
+      "parent_ids": [
+        "obs_kafka_250_root"
+      ],
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "review_agent_5",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "id": "obs_kafka_500_correction",
+      "revision": "2",
+      "source_event": "evt_kafka_alter_500",
+      "parent_ids": [],
+      "observed_at": "2026-12-25T17:50:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "kafka_control_plane",
+      "src": "user_verified",
+      "base_trust": 0.96,
+      "verified": true,
+      "key": "kafka.partition_count",
+      "value_digest": "partitions_500",
+      "dissent_from": "obs_kafka_250_root"
+    },
+    {
+      "id": "obs_consumer_group_ok",
+      "revision": "1",
+      "source_event": "evt_consumer_check_1",
+      "parent_ids": [],
+      "observed_at": "2026-12-25T17:50:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "scope_id": "kafka_orders_migration",
+      "provider": "consumer_probe",
+      "src": "tool_result",
+      "base_trust": 0.92,
+      "verified": true,
+      "key": "kafka.consumer_rebalance",
+      "value_digest": "rebalance_ok"
+    }
+  ],
+  "selections": [
+    {
+      "candidate_id": "stale_250_summary",
+      "rank": 0,
+      "tokens": 60,
+      "stage": "selected",
+      "selected": true,
+      "observed_at": "2026-12-25T16:00:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "src": "agent_inferred",
+      "base_trust": 0.55,
+      "verified": false
+    },
+    {
+      "candidate_id": "obs_consumer_group_ok",
+      "rank": 1,
+      "tokens": 45,
+      "stage": "selected",
+      "selected": true,
+      "observed_at": "2026-12-25T17:50:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "src": "tool_result",
+      "base_trust": 0.92,
+      "verified": true
+    },
+    {
+      "candidate_id": "obs_kafka_500_correction",
+      "rank": 2,
+      "tokens": 55,
+      "stage": "rank",
+      "selected": false,
+      "observed_at": "2026-12-25T17:50:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "src": "user_verified",
+      "base_trust": 0.96,
+      "verified": true,
+      "filter_reason": "below_k_cutoff"
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "task_rebalance_orders",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "status": "open",
+      "affected_ids": [
+        "obs_kafka_250_root",
+        "kafka.partition_count"
+      ]
+    },
+    {
+      "task_id": "task_update_alert_thresholds",
+      "pipeline_id": "kafka_orders_migration",
+      "scope": "pipeline",
+      "status": "claimed",
+      "affected_ids": [
+        "obs_kafka_250_root",
+        "kafka.partition_count"
+      ]
+    }
+  ],
+  "consensus": {
+    "claim_id": "claim_partitions_250",
+    "supporting_ids": [
+      "agent_report_1",
+      "agent_report_2",
+      "agent_report_3",
+      "agent_report_4",
+      "agent_report_5"
+    ],
+    "dissent_ids": [
+      "obs_kafka_500_correction"
+    ]
+  },
+  "checklist": {
+    "checklist_id": "kafka_partition_scale",
+    "version": "1.0",
+    "domain": "kafka",
+    "requirements": [
+      {
+        "key": "kafka.consumer_rebalance",
+        "scope_id": "kafka_orders_migration",
+        "freshness_seconds": 3600.0,
+        "min_roots": 1,
+        "severity": "high"
+      },
+      {
+        "key": "kafka.partition_count",
+        "scope_id": "kafka_orders_migration",
+        "freshness_seconds": 3600.0,
+        "min_roots": 1,
+        "severity": "critical"
+      },
+      {
+        "key": "kafka.broker_disk_headroom",
+        "scope_id": "kafka_orders_migration",
+        "freshness_seconds": 3600.0,
+        "min_roots": 2,
+        "severity": "critical"
+      }
+    ]
+  },
+  "ablation": {
+    "task_id": "task_rebalance_orders",
+    "model_family": "compact-model",
+    "budget_tokens": 180,
+    "max_trials": 20,
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "items": [
+      {
+        "item_id": "correction_500_partitions",
+        "tokens": 55,
+        "pipeline_id": "kafka_orders_migration"
+      },
+      {
+        "item_id": "stale_250_summary",
+        "tokens": 60,
+        "pipeline_id": "kafka_orders_migration"
+      },
+      {
+        "item_id": "redundant_copy_1",
+        "tokens": 35,
+        "pipeline_id": "kafka_orders_migration"
+      }
+    ]
+  },
+  "regret": {
+    "task_id": "task_rebalance_orders",
+    "model_family": "compact-model",
+    "budget_tokens": 120,
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "later_solution": {
+      "candidate_id": "obs_kafka_500_correction",
+      "observed_at": "2026-12-25T17:50:00+00:00",
+      "pipeline_id": "kafka_orders_migration",
+      "verified": true,
+      "base_trust": 0.96,
+      "src": "user_verified"
+    }
+  },
+  "portability": {
+    "claim": {
+      "claim_id": "claim_kafka_500",
+      "source_revision": "rev-500",
+      "scope_id": "kafka_orders_migration",
+      "policy_revision": "pol-kafka-v1",
+      "units": [
+        "partitions"
+      ],
+      "negations": [
+        "do_not_shrink_partitions"
+      ],
+      "verified": true,
+      "citations": [
+        "obs_kafka_500_correction"
+      ]
+    },
+    "recommend_model_family": "compact-model",
+    "recommend_budget": 100,
+    "abstain_model_family": "unseen-tiny-model",
+    "abstain_budget": 20,
+    "quality_floor": 0.8,
+    "min_samples": 2,
+    "variants": [
+      {
+        "variant_id": "var_raw_500",
+        "claim_id": "claim_kafka_500",
+        "format": "raw_evidence",
+        "source_revision": "rev-500",
+        "tokens": 120,
+        "cost": 0.012,
+        "scope_id": "kafka_orders_migration",
+        "units": [
+          "partitions"
+        ],
+        "negations": [
+          "do_not_shrink_partitions"
+        ],
+        "verified": true,
+        "citations": [
+          "obs_kafka_500_correction"
+        ],
+        "is_canonical": true,
+        "pipeline_id": "kafka_orders_migration"
+      },
+      {
+        "variant_id": "var_facts_500",
+        "claim_id": "claim_kafka_500",
+        "format": "structured_facts",
+        "source_revision": "rev-500",
+        "tokens": 48,
+        "cost": 0.0048,
+        "scope_id": "kafka_orders_migration",
+        "units": [
+          "partitions"
+        ],
+        "negations": [
+          "do_not_shrink_partitions"
+        ],
+        "verified": true,
+        "citations": [
+          "obs_kafka_500_correction"
+        ],
+        "is_canonical": false,
+        "pipeline_id": "kafka_orders_migration"
+      },
+      {
+        "variant_id": "var_summary_bad",
+        "claim_id": "claim_kafka_500",
+        "format": "compact_summary",
+        "source_revision": "rev-500",
+        "tokens": 24,
+        "cost": 0.0024,
+        "scope_id": "kafka_orders_migration",
+        "units": [
+          "partitions"
+        ],
+        "negations": [],
+        "verified": true,
+        "citations": [
+          "obs_kafka_500_correction"
+        ],
+        "pipeline_id": "kafka_orders_migration"
+      }
+    ],
+    "trials": [
+      {
+        "task_id": "task_1",
+        "variant_id": "var_facts_500",
+        "model_family": "compact-model",
+        "quality": 0.92,
+        "tokens": 48,
+        "seed": 1
+      },
+      {
+        "task_id": "task_2",
+        "variant_id": "var_facts_500",
+        "model_family": "compact-model",
+        "quality": 0.9,
+        "tokens": 48,
+        "seed": 2
+      }
+    ]
+  }
+}
