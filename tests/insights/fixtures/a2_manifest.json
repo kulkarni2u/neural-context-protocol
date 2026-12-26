@@ -1,0 +1,21 @@
+{
+  "schema_version": "v1",
+  "fixture_id": "a2_kafka_ablation_regret_v1",
+  "synthetic": true,
+  "grader_id": "deterministic-kafka-v1",
+  "seed": 42,
+  "pair_count": 3,
+  "excluded_pairs": [
+    {"item_id": "timeout_chunk", "reason": "runner_timeout", "seed": 42}
+  ],
+  "actual_input_tokens": {
+    "baseline": 180,
+    "ablated_essential": 120,
+    "ablated_harmful": 130,
+    "ablated_redundant": 140
+  },
+  "estimated_savings": {
+    "paired_avoided_tokens_estimate": 60,
+    "estimation_basis": "paired_controlled_replay"
+  }
+}

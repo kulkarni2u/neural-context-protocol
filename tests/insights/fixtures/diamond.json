@@ -1,0 +1,20 @@
+{
+  "schema_version": "v1",
+  "graph": "diamond",
+  "scope_id": "pipe_kafka",
+  "policy_revision": "pol-v1",
+  "as_of": "2026-12-25T12:00:00+00:00",
+  "nodes": [
+    {"id": "root_schema", "source_event": "evt_schema_001", "parent_ids": []},
+    {"id": "branch_left", "source_event": "evt_left", "parent_ids": ["root_schema"]},
+    {"id": "branch_right", "source_event": "evt_right", "parent_ids": ["root_schema"]},
+    {"id": "diamond_top_a", "source_event": "evt_top_a", "parent_ids": ["branch_left", "branch_right"]},
+    {"id": "diamond_top_b", "source_event": "evt_top_b", "parent_ids": ["branch_left", "branch_right"]}
+  ],
+  "expected": {
+    "roots": ["root_schema"],
+    "independent_count": 1,
+    "status": "CORRELATED",
+    "incomplete": false
+  }
+}
