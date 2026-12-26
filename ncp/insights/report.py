@@ -264,6 +264,7 @@ def run_report_from_case(
     scope_id = str(case["scope_id"])
     policy_revision = str(case["policy_revision"])
     visible_pipelines = tuple(case.get("visible_pipelines") or (scope_id,))
+    principal_id = case.get("principal_id")
 
     observations = tuple(Observation.model_validate(o) for o in case.get("observations", ()))
     selections = tuple(Selection.model_validate(s) for s in case.get("selections", ()))
@@ -278,6 +279,7 @@ def run_report_from_case(
         turn_id=str(case["turn_id"]),
         task_class=str(case["task_class"]),
         visible_pipelines=visible_pipelines,
+        principal_id=principal_id,
         budget_tokens=int(case.get("budget_tokens", 200)),
         search_complete=bool(case.get("search_complete", True)),
         observations=observations,
@@ -323,6 +325,7 @@ def run_report_from_case(
         budget_tokens=int(ablation_cfg.get("budget_tokens", snapshot.budget_tokens)),
         grader_id=str(ablation_cfg.get("grader_id", "deterministic-v1")),
         visible_pipelines=visible_pipelines,
+        principal_id=principal_id,
         items=tuple(ContextItem.model_validate(it) for it in ablation_cfg["items"]),
     )
     ablation_seeds = tuple(ablation_cfg.get("seeds") or (seed, seed + 1, seed + 2))
@@ -350,6 +353,7 @@ def run_report_from_case(
         budget_tokens=int(regret_cfg.get("budget_tokens", snapshot.budget_tokens)),
         grader_id=str(regret_cfg.get("grader_id", "deterministic-v1")),
         visible_pipelines=visible_pipelines,
+        principal_id=principal_id,
         selections=selections,
     )
     later_sol = LaterSolution.model_validate(regret_cfg["later_solution"])

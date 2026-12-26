@@ -82,6 +82,7 @@ class TurnContext(BaseModel):
     grader_id: str = "deterministic-v1"
     visible_pipelines: tuple[str, ...] | None = None
     access_filter: AccessFilter | None = None
+    principal_id: str | None = None
     items: tuple[ContextItem, ...] = ()
     allow_live_provider: bool = False
 
@@ -89,6 +90,13 @@ class TurnContext(BaseModel):
     @classmethod
     def _validate_ids(cls, value: str, info: object) -> str:
         return ensure_scoped_id(value, getattr(info, "field_name", "id"))
+
+    @field_validator("principal_id")
+    @classmethod
+    def _validate_principal_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return ensure_scoped_id(value, "principal_id")
 
     @field_validator("as_of", mode="before")
     @classmethod
@@ -113,6 +121,7 @@ class TurnContext(BaseModel):
             as_of=self.as_of,
             visible_pipelines=self.visible_pipelines,
             access_filter=self.access_filter,
+            principal_id=self.principal_id,
         )
 
 

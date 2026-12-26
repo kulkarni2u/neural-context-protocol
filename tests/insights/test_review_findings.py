@@ -881,3 +881,504 @@ def test_quarantined_memory_cannot_contribute_to_consensus_or_coverage(tmp_path:
     cov = coverage(chk, snap, AS_OF)
     assert cov.verified == ()
     assert [f.key for f in cov.missing] == ["svc.auth"]
+
+
+# ── A-07: Pipeline-scoped snapshot filters foreign and mixed outcomes ─────────
+
+
+@pytest.mark.asyncio
+async def test_a07_pipeline_scoped_snapshot_filters_foreign_and_mixed_outcomes_preserving_global(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "a07.db")
+    for chunk in (
+        SubconsciousChunk(
+            chunk_id="c_one",
+            layer="semantic",
+            content="Pipeline one local fact",
+            src="tool_result",
+            base_trust=0.95,
+            verified=True,
+            pipeline_id="one",
+            scope="pipeline",
+        ),
+        SubconsciousChunk(
+            chunk_id="c_two",
+            layer="semantic",
+            content="Pipeline two foreign fact",
+            src="tool_result",
+            base_trust=0.95,
+            verified=True,
+            pipeline_id="two",
+            scope="pipeline",
+        ),
+        SubconsciousChunk(
+            chunk_id="c_global",
+            layer="semantic",
+            content="Shared global fact",
+            src="tool_result",
+            base_trust=0.95,
+            verified=True,
+            pipeline_id="global",
+            scope="global",
+        ),
+    ):
+        assert store.write(chunk)
+
+    store.record_outcome(OutcomeRecord(outcome_id="o_one", turn_id="t1", chunk_ids=["c_one"], success=True))
+    store.record_outcome(OutcomeRecord(outcome_id="o_two", turn_id="t2", chunk_ids=["c_two"], success=False))
+    store.record_outcome(
+        OutcomeRecord(outcome_id="o_mixed", turn_id="t3", chunk_ids=["c_one", "c_two"], success=False)
+    )
+    store.record_outcome(
+        OutcomeRecord(outcome_id="o_global", turn_id="t4", chunk_ids=["c_global"], success=True)
+    )
+
+    async_store = _AsyncSQLiteAdapter(store)
+    for visible in (None, ("one", "two"), ("one",)):
+        sync_snap = capture_snapshot_sync(
+            store,
+            scope_id="one",
+            policy_revision="pol-a07",
+            as_of=AS_OF,
+            visible_pipelines=visible,
+            pipeline_id="one",
+        )
+        async_snap = await capture_snapshot_async(
+            async_store,
+            scope_id="one",
+            policy_revision="pol-a07",
+            as_of=AS_OF,
+            visible_pipelines=visible,
+            pipeline_id="one",
+        )
+        assert {o.outcome_id for o in sync_snap.outcomes} == {"o_one", "o_global"}
+        assert {o.outcome_id for o in async_snap.outcomes} == {"o_one", "o_global"}
+
+    # Explicit AccessFilter restricting pipelines still excludes global outcomes
+    strict_snap = capture_snapshot_sync(
+        store,
+        scope_id="one",
+        policy_revision="pol-a07",
+        as_of=AS_OF,
+        access_filter=AccessFilter(pipelines=frozenset({"one"})),
+        visible_pipelines=("one",),
+        pipeline_id="one",
+    )
+    assert {o.outcome_id for o in strict_snap.outcomes} == {"o_one"}
+
+    if os.environ.get("NCP_RUN_PGVECTOR_INTEGRATION") == "1":
+        from ncp.stores.pgvector import PgvectorStore
+        from ncp.stores.pgvector_async import AsyncPgvectorStore
+
+        dsn = os.environ["NCP_PGVECTOR_DSN"]
+        pg_sync = PgvectorStore(dsn=dsn, table_prefix="insights_a07_")
+        with pg_sync._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(f"DELETE FROM {pg_sync._table_name('outcomes')}")
+            cur.execute(f"DELETE FROM {pg_sync._table_name('chunks')}")
+            conn.commit()
+
+        for chunk in (
+            SubconsciousChunk(
+                chunk_id="pg_c_one",
+                layer="semantic",
+                content="PG Pipeline one local fact",
+                src="tool_result",
+                base_trust=0.95,
+                verified=True,
+                pipeline_id="one",
+                scope="pipeline",
+            ),
+            SubconsciousChunk(
+                chunk_id="pg_c_two",
+                layer="semantic",
+                content="PG Pipeline two foreign fact",
+                src="tool_result",
+                base_trust=0.95,
+                verified=True,
+                pipeline_id="two",
+                scope="pipeline",
+            ),
+            SubconsciousChunk(
+                chunk_id="pg_c_global",
+                layer="semantic",
+                content="PG Global fact",
+                src="tool_result",
+                base_trust=0.95,
+                verified=True,
+                pipeline_id="global",
+                scope="global",
+            ),
+        ):
+            assert pg_sync.write(chunk)
+
+        pg_sync.record_outcome(
+            OutcomeRecord(outcome_id="pg_o_one", turn_id="t1", chunk_ids=["pg_c_one"], success=True)
+        )
+        pg_sync.record_outcome(
+            OutcomeRecord(outcome_id="pg_o_two", turn_id="t2", chunk_ids=["pg_c_two"], success=False)
+        )
+        pg_sync.record_outcome(
+            OutcomeRecord(
+                outcome_id="pg_o_mixed",
+                turn_id="t3",
+                chunk_ids=["pg_c_one", "pg_c_two"],
+                success=False,
+            )
+        )
+        pg_sync.record_outcome(
+            OutcomeRecord(outcome_id="pg_o_global", turn_id="t4", chunk_ids=["pg_c_global"], success=True)
+        )
+
+        pg_async = AsyncPgvectorStore(dsn=dsn, table_prefix="insights_a07_")
+        for visible in (None, ("one", "two"), ("one",)):
+            pg_sync_snap = capture_snapshot_sync(
+                pg_sync,
+                scope_id="one",
+                policy_revision="pol-a07",
+                as_of=AS_OF,
+                visible_pipelines=visible,
+                pipeline_id="one",
+            )
+            pg_async_snap = await capture_snapshot_async(
+                pg_async,
+                scope_id="one",
+                policy_revision="pol-a07",
+                as_of=AS_OF,
+                visible_pipelines=visible,
+                pipeline_id="one",
+            )
+            assert {o.outcome_id for o in pg_sync_snap.outcomes} == {"pg_o_one", "pg_o_global"}
+            assert {o.outcome_id for o in pg_async_snap.outcomes} == {"pg_o_one", "pg_o_global"}
+
+
+# ── A-08: Reauthorization cannot tamper with frozen regret turn trace ────────
+
+
+def test_a08_reauthorization_preserves_frozen_trace_and_rejects_tampering() -> None:
+    observed_items: list[tuple[str, int]] = []
+    calls: list[int] = []
+
+    def tracking_runner(items, **kwargs):
+        calls.append(1)
+        observed_items.extend((it.item_id, it.tokens) for it in items)
+        ids = {it.item_id for it in items}
+        return TrialOutcome(quality=0.95 if "cand_1" in ids else 0.40, tokens=sum(i.tokens for i in items), status="ok")
+
+    orig_obs_at = AS_OF - timedelta(minutes=15)
+    base_sel = Selection(
+        candidate_id="base_1",
+        rank=0,
+        tokens=60,
+        stage="selected",
+        selected=True,
+        observed_at=orig_obs_at,
+        pipeline_id="pipe_a08",
+        base_trust=0.70,
+        verified=False,
+    )
+    cand_sel = Selection(
+        candidate_id="cand_1",
+        rank=1,
+        tokens=50,
+        stage="budget",
+        selected=False,
+        observed_at=orig_obs_at,
+        pipeline_id="pipe_a08",
+        base_trust=0.95,
+        verified=True,
+    )
+    snap = TurnSnapshot(
+        turn_id="t_a08",
+        scope_id="pipe_a08",
+        policy_revision="pol-v1",
+        as_of=AS_OF,
+        task_id="task_a08",
+        budget_tokens=100,
+        visible_pipelines=("pipe_a08",),
+        selections=(base_sel, cand_sel),
+    )
+    sol = LaterSolution(candidate_id="cand_1", observed_at=orig_obs_at, pipeline_id="pipe_a08")
+    pol_v2 = InsightScope(
+        scope_id="pipe_a08",
+        policy_revision="pol-v2",
+        as_of=AS_OF,
+        visible_pipelines=("pipe_a08",),
+        access_filter=AccessFilter(min_trust=0.80),
+    )
+
+    # 1. Added candidate ID rejected with zero runner calls
+    extra_sel = cand_sel.model_copy(update={"candidate_id": "injected_cand", "rank": 2})
+    res_added = missed(
+        snap,
+        sol,
+        tracking_runner,
+        current_scope=pol_v2,
+        reauthorized_selections=(base_sel.model_copy(update={"base_trust": 0.85}), cand_sel, extra_sel),
+    )
+    assert calls == []
+    assert res_added.claimed_saving is False
+    assert "unexpected_candidate_in_reauthorization" in res_added.reasons
+
+    # 2. Duplicate IDs rejected (both in reauthorized_selections and in turn_snapshot.selections)
+    res_dup_reauth = missed(
+        snap,
+        sol,
+        tracking_runner,
+        current_scope=pol_v2,
+        reauthorized_selections=(
+            base_sel.model_copy(update={"base_trust": 0.85}),
+            cand_sel,
+            cand_sel,
+        ),
+    )
+    assert calls == []
+    assert res_dup_reauth.claimed_saving is False
+    assert "duplicate_candidate_in_reauthorization" in res_dup_reauth.reasons
+
+    dup_snap = snap.model_copy(update={"selections": (base_sel, cand_sel, cand_sel)})
+    res_dup_snap = missed(dup_snap, sol, tracking_runner)
+    assert calls == []
+    assert res_dup_snap.claimed_saving is False
+    assert "duplicate_candidate_in_trace" in res_dup_snap.reasons
+
+    # 3. Changed baseline membership rejected with zero runner calls
+    res_membership = missed(
+        snap,
+        sol,
+        tracking_runner,
+        current_scope=pol_v2,
+        reauthorized_selections=(
+            base_sel.model_copy(update={"selected": False, "base_trust": 0.85}),
+            cand_sel.model_copy(update={"selected": True}),
+        ),
+    )
+    assert calls == []
+    assert res_membership.claimed_saving is False
+    assert "reauthorization_changed_baseline_selection" in res_membership.reasons
+
+    # 4. Mutated frozen trace fields (e.g. token shrinking) rejected with zero runner calls
+    res_mutated = missed(
+        snap,
+        sol,
+        tracking_runner,
+        current_scope=pol_v2,
+        reauthorized_selections=(
+            base_sel.model_copy(update={"base_trust": 0.85}),
+            cand_sel.model_copy(update={"tokens": 5}),
+        ),
+    )
+    assert calls == []
+    assert res_mutated.claimed_saving is False
+    assert "reauthorization_mutated_trace" in res_mutated.reasons
+
+    # 5. Valid policy refresh updating auth metadata succeeds and preserves frozen tokens
+    res_ok = missed(
+        snap,
+        sol,
+        tracking_runner,
+        current_scope=pol_v2,
+        reauthorized_selections=(
+            base_sel.model_copy(update={"base_trust": 0.85, "verified": True}),
+            cand_sel,
+        ),
+    )
+    assert len(calls) == 2
+    assert res_ok.claimed_saving is True
+    assert res_ok.paired_gain == pytest.approx(0.55)
+    assert ("base_1", 60) in observed_items
+    assert ("cand_1", 50) in observed_items
+
+
+# ── A-09: Principal identity propagates and is strictly checked ──────────────
+
+
+def test_a09_principal_id_propagates_across_turn_context_snapshot_report_and_missed() -> None:
+    from ncp.insights.ablation import TurnContext
+    from ncp.insights.regret import RetrievalTraceWrapper
+
+    calls: list[str | None] = []
+
+    def principal_tracking_runner(items, **kwargs):
+        turn_ctx = kwargs.get("turn")
+        calls.append(turn_ctx.principal_id if turn_ctx is not None else None)
+        ids = {it.item_id for it in items}
+        return TrialOutcome(quality=0.9 if "cand_p" in ids else 0.3, tokens=40, status="ok")
+
+    turn_ctx = TurnContext(
+        turn_id="t_ctx",
+        scope_id="p_a09",
+        policy_revision="pol-1",
+        as_of=AS_OF,
+        task_id="task_a09",
+        budget_tokens=100,
+        visible_pipelines=("p_a09",),
+        principal_id="alice",
+    )
+    assert turn_ctx.insight_scope().principal_id == "alice"
+
+    alice_scope = InsightScope(
+        scope_id="p_a09",
+        policy_revision="pol-1",
+        as_of=AS_OF,
+        visible_pipelines=("p_a09",),
+        principal_id="alice",
+    )
+    wrapper = RetrievalTraceWrapper(alice_scope)
+    snap_alice = wrapper.capture(
+        turn_id="t_a09",
+        task_id="task_a09",
+        task_class="general",
+        model_family="mock-model",
+        budget_tokens=100,
+        candidates=(
+            {"candidate_id": "base_p", "tokens": 60, "pipeline_id": "p_a09", "base_trust": 0.8},
+            {"candidate_id": "cand_p", "tokens": 50, "pipeline_id": "p_a09", "base_trust": 0.95},
+        ),
+        selected_ids=("base_p",),
+    )
+    assert snap_alice.principal_id == "alice"
+    assert snap_alice.insight_scope().principal_id == "alice"
+
+    sol = LaterSolution(candidate_id="cand_p", observed_at=AS_OF, pipeline_id="p_a09")
+
+    # 1. Matching principal_id succeeds and propagates to TurnContext
+    res_alice = missed(snap_alice, sol, principal_tracking_runner, current_scope=alice_scope)
+    assert res_alice.claimed_saving is True
+    assert calls == ["alice", "alice"]
+
+    # 2. Different principal_id ("bob") fails closed with zero runner calls
+    calls.clear()
+    bob_scope = InsightScope(
+        scope_id="p_a09",
+        policy_revision="pol-1",
+        as_of=AS_OF,
+        visible_pipelines=("p_a09",),
+        principal_id="bob",
+    )
+    res_bob = missed(snap_alice, sol, principal_tracking_runner, current_scope=bob_scope)
+    assert calls == []
+    assert res_bob.claimed_saving is False
+    assert "scope_identity_mismatch" in res_bob.reasons
+
+    # 3. Legacy trace with principal_id=None rejects caller with principal_id="alice" (never inferred)
+    legacy_snap = snap_alice.model_copy(update={"principal_id": None})
+    res_legacy_mismatch = missed(legacy_snap, sol, principal_tracking_runner, current_scope=alice_scope)
+    assert calls == []
+    assert res_legacy_mismatch.claimed_saving is False
+    assert "scope_identity_mismatch" in res_legacy_mismatch.reasons
+
+    # 4. Legacy trace with principal_id=None succeeds under principal_id=None / None current_scope
+    calls.clear()
+    res_legacy_ok = missed(legacy_snap, sol, principal_tracking_runner, current_scope=None)
+    assert res_legacy_ok.claimed_saving is True
+    assert calls == [None, None]
+
+    # 5. Report runner preserves principal_id across Snapshot, TurnContext, and TurnSnapshot
+    calls.clear()
+    rep = run_report_from_case(
+        {
+            "schema_version": "v1",
+            "seed": 3,
+            "scope_id": "p_a09",
+            "policy_revision": "pol-1",
+            "principal_id": "alice",
+            "as_of": AS_OF.isoformat(),
+            "turn_id": "turn_rep_p",
+            "task_class": "general",
+            "visible_pipelines": ["p_a09"],
+            "budget_tokens": 100,
+            "evaluator": {"type": "trust_weighted"},
+            "observations": [
+                {
+                    "id": "base_p",
+                    "source_event": "evt_1",
+                    "observed_at": AS_OF.isoformat(),
+                    "pipeline_id": "p_a09",
+                    "scope_id": "p_a09",
+                    "key": "svc.key",
+                    "value_digest": "v1",
+                    "verified": True,
+                    "base_trust": 0.8,
+                }
+            ],
+            "selections": [
+                {
+                    "candidate_id": "base_p",
+                    "rank": 0,
+                    "tokens": 60,
+                    "stage": "selected",
+                    "selected": True,
+                    "observed_at": AS_OF.isoformat(),
+                    "pipeline_id": "p_a09",
+                    "base_trust": 0.6,
+                },
+                {
+                    "candidate_id": "cand_p",
+                    "rank": 1,
+                    "tokens": 50,
+                    "stage": "rank",
+                    "selected": False,
+                    "observed_at": AS_OF.isoformat(),
+                    "pipeline_id": "p_a09",
+                    "base_trust": 0.95,
+                },
+            ],
+            "consensus": {"claim_id": "claim_p", "supporting_ids": ["base_p"]},
+            "checklist": {
+                "checklist_id": "chk_p",
+                "version": "1",
+                "domain": "svc",
+                "requirements": [{"key": "svc.key", "scope_id": "p_a09", "freshness_seconds": 3600.0}],
+            },
+            "ablation": {
+                "task_id": "task_a09",
+                "budget_tokens": 100,
+                "items": [
+                    {"item_id": "base_p", "tokens": 60, "pipeline_id": "p_a09", "base_trust": 0.6},
+                    {"item_id": "cand_p", "tokens": 50, "pipeline_id": "p_a09", "base_trust": 0.95},
+                ],
+            },
+            "regret": {
+                "task_id": "task_a09",
+                "budget_tokens": 100,
+                "later_solution": {
+                    "candidate_id": "cand_p",
+                    "observed_at": AS_OF.isoformat(),
+                    "pipeline_id": "p_a09",
+                },
+            },
+            "portability": {
+                "claim": {
+                    "claim_id": "claim_p",
+                    "source_revision": "rev-1",
+                    "scope_id": "p_a09",
+                    "policy_revision": "pol-1",
+                },
+                "recommend_model_family": "mock-model",
+                "recommend_budget": 100,
+                "abstain_model_family": "unseen",
+                "abstain_budget": 10,
+                "variants": [
+                    {
+                        "variant_id": "v1",
+                        "claim_id": "claim_p",
+                        "format": "structured_facts",
+                        "source_revision": "rev-1",
+                        "tokens": 40,
+                        "cost": 0.01,
+                        "scope_id": "p_a09",
+                        "is_canonical": True,
+                        "pipeline_id": "p_a09",
+                    }
+                ],
+                "trials": [],
+            },
+        },
+        mode="report",
+        runner=principal_tracking_runner,
+    )
+    assert calls and all(p == "alice" for p in calls)
+    assert rep.regret.claimed_saving is True
+

@@ -61,6 +61,7 @@ class TurnSnapshot(BaseModel):
     grader_id: str = "deterministic-v1"
     visible_pipelines: tuple[str, ...] | None = None
     access_filter: AccessFilter | None = None
+    principal_id: str | None = None
     selections: tuple[Selection, ...] = ()
     available: bool = True
     allow_live_provider: bool = False
@@ -69,6 +70,13 @@ class TurnSnapshot(BaseModel):
     @classmethod
     def _validate_ids(cls, value: str, info: object) -> str:
         return ensure_scoped_id(value, getattr(info, "field_name", "id"))
+
+    @field_validator("principal_id")
+    @classmethod
+    def _validate_principal_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return ensure_scoped_id(value, "principal_id")
 
     @field_validator("as_of", mode="before")
     @classmethod
@@ -87,6 +95,7 @@ class TurnSnapshot(BaseModel):
             as_of=self.as_of,
             visible_pipelines=self.visible_pipelines,
             access_filter=self.access_filter,
+            principal_id=self.principal_id,
         )
 
 
@@ -288,6 +297,7 @@ class RetrievalTraceWrapper:
             grader_id=grader_id,
             visible_pipelines=self.scope.visible_pipelines,
             access_filter=self.scope.access_filter,
+            principal_id=self.scope.principal_id,
             selections=tuple(authorized_selections),
         )
 
@@ -468,23 +478,90 @@ def missed(
             policy_revision=effective_scope.policy_revision,
         )
 
-    # 4. Validate the ENTIRE replay input (freshly authorized if policy changed).
-    source_selections = (
-        tuple(reauthorized_selections)
-        if reauthorized_selections is not None
-        else turn_snapshot.selections
-    )
+    # 4. Validate the ENTIRE frozen turn trace (and join fresh auth by candidate_id if supplied).
+    orig_by_id: dict[str, Selection] = {}
+    for orig_sel in turn_snapshot.selections:
+        if orig_sel.candidate_id in orig_by_id:
+            return _no_saving(
+                stage="unknown",
+                reason="duplicate_candidate_in_trace",
+                scope_id=effective_scope.scope_id,
+                policy_revision=effective_scope.policy_revision,
+            )
+        orig_by_id[orig_sel.candidate_id] = orig_sel
+
     if reauthorized_selections is not None:
-        # Ensure fresh authorization covers every selected baseline item from the snapshot.
-        reauth_by_id = {s.candidate_id: s for s in source_selections}
-        for orig_sel in turn_snapshot.selections:
-            if orig_sel.selected and orig_sel.candidate_id not in reauth_by_id:
+        reauth_by_id: dict[str, Selection] = {}
+        for reauth_sel in reauthorized_selections:
+            if reauth_sel.candidate_id in reauth_by_id:
                 return _no_saving(
                     stage="unknown",
-                    reason="missing_fresh_baseline_authorization",
+                    reason="duplicate_candidate_in_reauthorization",
                     scope_id=effective_scope.scope_id,
                     policy_revision=effective_scope.policy_revision,
                 )
+            if reauth_sel.candidate_id not in orig_by_id:
+                return _no_saving(
+                    stage="unknown",
+                    reason="unexpected_candidate_in_reauthorization",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+            reauth_by_id[reauth_sel.candidate_id] = reauth_sel
+
+        joined_selections: list[Selection] = []
+        for orig_sel in turn_snapshot.selections:
+            reauth_sel = reauth_by_id.get(orig_sel.candidate_id)
+            if reauth_sel is None:
+                if orig_sel.selected:
+                    return _no_saving(
+                        stage="unknown",
+                        reason="missing_fresh_baseline_authorization",
+                        scope_id=effective_scope.scope_id,
+                        policy_revision=effective_scope.policy_revision,
+                    )
+                if orig_sel.candidate_id == sol.candidate_id:
+                    return _no_saving(
+                        stage="unknown",
+                        reason="missing_fresh_candidate_authorization",
+                        scope_id=effective_scope.scope_id,
+                        policy_revision=effective_scope.policy_revision,
+                    )
+                continue
+            if reauth_sel.selected != orig_sel.selected:
+                return _no_saving(
+                    stage="unknown",
+                    reason="reauthorization_changed_baseline_selection",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+            if (
+                reauth_sel.rank != orig_sel.rank
+                or reauth_sel.stage != orig_sel.stage
+                or reauth_sel.tokens != orig_sel.tokens
+                or reauth_sel.observed_at != orig_sel.observed_at
+            ):
+                return _no_saving(
+                    stage="unknown",
+                    reason="reauthorization_mutated_trace",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+            joined_selections.append(
+                orig_sel.model_copy(
+                    update={
+                        "revoked": reauth_sel.revoked,
+                        "pipeline_id": reauth_sel.pipeline_id,
+                        "scope": reauth_sel.scope,
+                        "src": reauth_sel.src,
+                        "base_trust": reauth_sel.base_trust,
+                        "verified": reauth_sel.verified,
+                    }
+                )
+            )
+        source_selections: tuple[Selection, ...] = tuple(joined_selections)
+    else:
+        source_selections = turn_snapshot.selections
 
     for sel in source_selections:
         if sel.selected:
@@ -582,6 +659,7 @@ def missed(
         grader_id=turn_snapshot.grader_id,
         visible_pipelines=effective_scope.visible_pipelines,
         access_filter=effective_scope.access_filter,
+        principal_id=effective_scope.principal_id,
         items=baseline_items,
         allow_live_provider=turn_snapshot.allow_live_provider,
     )

@@ -480,6 +480,7 @@ def _filter_authorized_outcomes(
     raw_outcomes: Sequence[Any],
     chunk_records: Mapping[str, Mapping[str, Any]],
     scope: InsightScope,
+    requested_pipeline: str | None = None,
 ) -> tuple[Outcome, ...]:
     """Filter outcomes strictly by authorized chunk & pipeline ownership.
 
@@ -487,12 +488,17 @@ def _filter_authorized_outcomes(
     - unscoped outcomes (``chunk_ids`` empty: authorization cannot be established)
     - outcomes with any missing, tombstoned, or unauthorized chunk (mixed-access rejected)
     - outcomes with an explicit foreign ``pipeline_id`` attribute
+    - outcomes or non-global chunks outside ``requested_pipeline`` when set
     """
     authorized: list[Outcome] = []
     for o in raw_outcomes:
         outcome_pipeline = getattr(o, "pipeline_id", None)
-        if outcome_pipeline is not None and not scope.allows(pipeline_id=str(outcome_pipeline)):
-            continue
+        if outcome_pipeline is not None:
+            outcome_pid = str(outcome_pipeline)
+            if not scope.allows(pipeline_id=outcome_pid):
+                continue
+            if requested_pipeline is not None and outcome_pid not in (requested_pipeline, "global"):
+                continue
         cids = tuple(str(c) for c in (getattr(o, "chunk_ids", ()) or ()) if c)
         if not cids:
             # Unscoped outcome cannot establish authorization
@@ -513,6 +519,13 @@ def _filter_authorized_outcomes(
                 base_trust=chunk.base_trust,
                 verified=chunk.verified,
                 src=chunk.src,
+            ):
+                all_allowed = False
+                break
+            if (
+                requested_pipeline is not None
+                and chunk.scope != "global"
+                and chunk.pipeline_id != requested_pipeline
             ):
                 all_allowed = False
                 break
@@ -655,7 +668,12 @@ def capture_snapshot_sync(
     missing_outcome_cids = [cid for cid in outcome_cids if cid not in outcome_records]
     if missing_outcome_cids and hasattr(store, "get_chunk_records_by_ids"):
         outcome_records.update(store.get_chunk_records_by_ids(missing_outcome_cids))
-    outcomes = _filter_authorized_outcomes(raw_outcomes, outcome_records, scope)
+    outcomes = _filter_authorized_outcomes(
+        raw_outcomes,
+        outcome_records,
+        scope,
+        requested_pipeline=pipeline_id,
+    )
 
     tasks: list[TaskInfo] = []
     task_list_complete = True
@@ -811,7 +829,12 @@ async def capture_snapshot_async(
     missing_outcome_cids = [cid for cid in outcome_cids if cid not in outcome_records]
     if missing_outcome_cids and hasattr(store, "async_get_chunk_records_by_ids"):
         outcome_records.update(await store.async_get_chunk_records_by_ids(missing_outcome_cids))
-    outcomes = _filter_authorized_outcomes(raw_outcomes, outcome_records, scope)
+    outcomes = _filter_authorized_outcomes(
+        raw_outcomes,
+        outcome_records,
+        scope,
+        requested_pipeline=pipeline_id,
+    )
 
     tasks: list[TaskInfo] = []
     task_list_complete = True
