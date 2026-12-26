@@ -65,7 +65,7 @@ class QuarantinePolicy:
     # Distinct origins needed before a recommendation goes beyond observing.
     contest_origins: int = 1
     review_origins: int = 2
-    # base_trust above the best derivation source by more than this is a jump.
+    # A new version with this much more base_trust than the one it replaces is a jump.
     trust_jump_margin: float = 0.2
 
     def __post_init__(self) -> None:
@@ -173,24 +173,20 @@ class Quarantine:
             [item_id], edge_types=["contradicts"], direction="both", limit=limit
         )
         others = [e.src_chunk_id if e.dst_chunk_id == item_id else e.dst_chunk_id for e in edges]
-        parents = self.sources.store.get_chunk_edges(
-            [item_id], edge_types=["derived_from", "caused_by"], direction="out", limit=limit
-        )
         view = self.sources.resolve_many(
-            [*others, *(e.dst_chunk_id for e in parents)],
-            lambda c: grant.can_see(c, scope.pipeline_id), now=self.clock.now(),
+            others, lambda c: grant.can_see(c, scope.pipeline_id), now=self.clock.now()
         )
         for other in dict.fromkeys(others):
             opponent = view[other]
             # A superseded or withdrawn objection counts as resolved.
             if opponent.chunk is not None and opponent.chunk.chunk_id == other:
                 found.append(Signal("contradiction", opponent.chunk.written_by, other))
-        trusts = [
-            float(s.chunk.base_trust) for e in parents if (s := view[e.dst_chunk_id]).chunk is not None
-        ]
-        if trusts and item.src != "user_verified" and (
-            float(item.base_trust) > max(trusts) + self.policy.trust_jump_margin
-        ):
+        # NCP itself caps derived chunks at their sources. What it allows is a new version
+        # that claims far more trust without a better kind of source.
+        replaced = [r["chunk"] for r in self.sources.records(parse_supersedes_ids(item.supersedes)).values()
+                    if r.get("chunk") is not None and grant.can_see(r["chunk"], scope.pipeline_id)]
+        before = [float(c.base_trust) for c in replaced if c.src == item.src]
+        if before and float(item.base_trust) > max(before) + self.policy.trust_jump_margin:
             found.append(Signal("trust_jump", item.written_by, item_id))
         return found
 

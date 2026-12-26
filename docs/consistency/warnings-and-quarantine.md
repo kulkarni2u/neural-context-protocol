@@ -9,8 +9,9 @@ one warning per change:
 1. `active_contract`: the owner of an affected, unexpired contract.
 2. `subscription:<role>`: someone who subscribed to an affected source.
 3. `ontology_path:<role>`: someone whose subscribed entity reaches the source
-   along the relation types they named. Bind sources to entities with
-   `describe_source`, and pass `ontology=FacadeOntologyPaths(facade, namespace)`.
+   along verified relations of the types they named, in the pipeline's own
+   ontology namespace. Bind sources to entities with `describe_source`, and
+   pass `ontology=FacadeOntologyPaths(facade)`.
 
 Similar text is never a reason. If the ontology is missing or fails, that is
 logged as `ontology_unavailable`; holds and other recipients are not affected.
@@ -84,8 +85,9 @@ objecting fifty times counts once. **It never changes anything**; a person or
 service with the `verify` or `admin` capability decides.
 
 Signals come from `record_signal` (the origin is the authenticated principal),
-from live `contradicts` edges, and from an item whose trust is well above
-everything it was derived from. For edges the origin is the chunk's
+from live `contradicts` edges, and from a new version that claims much more
+trust (0.2) than the one it replaces, with the same kind of source. NCP itself
+caps derived chunks at the trust of their sources. For edges the origin is the chunk's
 `written_by`, which NCP does not authenticate for direct store writers.
 
 | From | To | Who | Needs |

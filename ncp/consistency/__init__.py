@@ -5,10 +5,13 @@ Bare NCP callers (``ncp.api``, the CLI, the MCP server) bypass the overlay.
 """
 
 from ncp.consistency.access import Grant, PrincipalDirectory, Scope, StaticDirectory
+from ncp.consistency.aio import AsyncConsistency
+from ncp.consistency.branches import Approval, Branch, BranchEntry, MergeResult, Proposal
 from ncp.consistency.clock import Clock, ManualClock, SystemClock
 from ncp.consistency.contracts import Assumption, Comparison, Contract, ContractStatus, Validation
 from ncp.consistency.errors import ConsistencyError
 from ncp.consistency.impact import ImpactResult, WalkLimits
+from ncp.consistency.maintenance import Lease, MaintenanceLimits, MaintenanceReport, WorkerReport
 from ncp.consistency.notify import (
     DeliveryPolicy, DeliveryReport, DisabledTransport, FacadeOntologyPaths, RecipientDecision, Subscription,
 )
@@ -19,9 +22,11 @@ from ncp.consistency.state import Sidecar
 from ncp.consistency.wrapper import Consistency
 
 __all__ = [
-    "Assumption", "Clock", "Comparison", "Consistency", "ConsistencyError", "Contract",
-    "ContractStatus", "DeliveryPolicy", "DeliveryReport", "DisabledTransport", "FacadeOntologyPaths",
-    "Grant", "GuardedChunk", "ImpactResult", "ItemStatus", "ManualClock", "PrincipalDirectory",
-    "QuarantinePolicy", "RecipientDecision", "Recommendation", "Scope", "Sidecar", "Signal",
-    "StaticDirectory", "Subscription", "SystemClock", "Validation", "WalkLimits", "evaluate",
+    "Approval", "Assumption", "AsyncConsistency", "Branch", "BranchEntry", "Clock", "Comparison",
+    "Consistency", "ConsistencyError", "Contract", "ContractStatus", "DeliveryPolicy", "DeliveryReport",
+    "DisabledTransport", "FacadeOntologyPaths", "Grant", "GuardedChunk", "ImpactResult", "ItemStatus",
+    "Lease", "MaintenanceLimits", "MaintenanceReport", "ManualClock", "MergeResult", "PrincipalDirectory",
+    "Proposal", "QuarantinePolicy", "RecipientDecision", "Recommendation", "Scope", "Sidecar", "Signal",
+    "StaticDirectory", "Subscription", "SystemClock", "Validation", "WalkLimits", "WorkerReport",
+    "evaluate",
 ]

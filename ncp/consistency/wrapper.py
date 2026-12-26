@@ -2,21 +2,27 @@
 
     guarded = Consistency.open("team.db", store=store, directory=directory, scope=scope)
 
-Only calls made through this object see contracts, holds and quarantine.
+Only calls made through this object see contracts, holds, quarantine and branches.
 ``ncp.api``, the CLI, the MCP server and bare stores bypass the overlay.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ncp.config import NCPConfig
 from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize
+from ncp.consistency.branches import (
+    Approval, Branch, BranchEntry, Branches, Difference, MergeResult, Proposal,
+)
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.contracts import Assumption, Contract, ContractRegistry, Validation
 from ncp.consistency.impact import ImpactEngine, ImpactResult, WalkLimits
+from ncp.consistency.maintenance import (
+    Lease, Maintenance, MaintenanceLimits, MaintenanceReport, StopToken, WorkerReport,
+)
 from ncp.consistency.notify import (
     DeliveryPolicy, DeliveryReport, Notifier, OntologyPaths, Subscription, Transport,
 )
@@ -36,6 +42,7 @@ class Consistency:
         clock: Clock | None = None, config: NCPConfig | None = None, limits: WalkLimits | None = None,
         transport: Transport | None = None, delivery: DeliveryPolicy | None = None,
         ontology: OntologyPaths | None = None, quarantine_policy: QuarantinePolicy | None = None,
+        publishing: bool = True,
     ) -> None:
         self.state = state
         self.scope = scope
@@ -50,6 +57,9 @@ class Consistency:
         self.quarantine = Quarantine(state, self.sources, directory, self.clock, self.contracts,
                                      policy=quarantine_policy)
         self.reads = GuardedReads(state, self.sources, directory, self.clock)
+        self.branches = Branches(state, self.sources, directory, self.clock, self.contracts, self.impacts,
+                                 publishing=publishing)
+        self.maintenance = Maintenance(state, self.sources, directory, self.clock, self.impacts, self.notifier)
 
     @classmethod
     def open(
@@ -163,3 +173,79 @@ class Consistency:
 
     def lookup_memo(self, signature: str) -> dict[str, object] | None:
         return self.reads.lookup_memo(signature, self.scope)
+
+    # -- branches (feature 08) ---------------------------------------------
+
+    def fork(self, base_revisions: Mapping[str, str], *, name: str) -> Branch:
+        return self.branches.fork(base_revisions, self.scope, name=name)
+
+    def branch(self, branch_id: str) -> Branch:
+        return self.branches.get(branch_id, self.scope)
+
+    def put_entry(self, branch_id: str, expected_revision: int, entry: BranchEntry) -> int:
+        return self.branches.put(branch_id, expected_revision, entry, self.scope)
+
+    def reject_entry(
+        self, branch_id: str, expected_revision: int, item_key: str, reason: str,
+        *, conditions: Sequence[str] = (),
+    ) -> int:
+        return self.branches.reject(
+            branch_id, expected_revision, item_key, reason, self.scope, conditions=conditions
+        )
+
+    def rebase(self, branch_id: str, expected_revision: int, base_revisions: Mapping[str, str]) -> int:
+        return self.branches.rebase(branch_id, expected_revision, base_revisions, self.scope)
+
+    def abandon(self, branch_id: str, expected_revision: int, reason: str) -> None:
+        self.branches.abandon(branch_id, expected_revision, reason, self.scope)
+
+    def compare(self, left: str, right: str = "main") -> list[Difference]:
+        return self.branches.compare(left, right, self.scope)
+
+    def propose_merge(self, branch_id: str, expected_base: Mapping[str, str]) -> Proposal:
+        return self.branches.propose_merge(branch_id, expected_base, self.scope)
+
+    def approve(self, proposal_id: str, expected_digest: str, reason: str) -> Approval:
+        return self.branches.approve(proposal_id, expected_digest, reason, self.scope)
+
+    def apply(self, approval_id: str, request_id: str) -> MergeResult:
+        return self.branches.apply(approval_id, request_id, self.scope)
+
+    def unfinished_merges(self) -> list[dict[str, str]]:
+        return self.branches.unfinished(self.scope)
+
+    # -- maintenance (feature 12) --------------------------------------------
+
+    def plan(self, *, now: float | None = None, limits: MaintenanceLimits | None = None) -> MaintenanceReport:
+        return self.maintenance.plan(self.clock.now() if now is None else now, limits, self.scope)
+
+    def run_once(
+        self, *, dry_run: bool = True, limits: MaintenanceLimits | None = None, lease: Lease | None = None,
+        stop_token: StopToken | None = None,
+    ) -> MaintenanceReport:
+        return self.maintenance.run_once(
+            self.scope, dry_run=dry_run, limits=limits, lease=lease, stop_token=stop_token
+        )
+
+    def worker(
+        self, interval: float, lease: Lease, stop_token: StopToken, *, dry_run: bool = True,
+        limits: MaintenanceLimits | None = None, max_passes: int | None = None,
+        on_report: Callable[[MaintenanceReport], None] | None = None,
+    ) -> WorkerReport:
+        """Blocks until ``stop_token`` is set. Start it in a thread or process of your own."""
+        return self.maintenance.worker(
+            interval, lease, stop_token, self.scope, dry_run=dry_run, limits=limits,
+            max_passes=max_passes, on_report=on_report,
+        )
+
+    def pause_maintenance(self, reason: str) -> None:
+        self.maintenance.pause(self.scope, reason)
+
+    def unpause_maintenance(self, reason: str) -> None:
+        self.maintenance.unpause(self.scope, reason)
+
+    def maintenance_status(self) -> dict[str, Any]:
+        return self.maintenance.status(self.scope)
+
+    def recommendations(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self.maintenance.recommendations(self.scope, limit=limit)

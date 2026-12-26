@@ -133,24 +133,24 @@ class OntologyPaths(Protocol):
 
 
 class FacadeOntologyPaths:
-    """Paths through the baseline ontology, read with the subscriber's own authority."""
+    """Paths over verified relations of the pipeline's ontology, read with the
+    subscriber's own authority as NCP itself maps it."""
 
-    def __init__(self, facade: Any, namespace: str) -> None:
+    def __init__(self, facade: Any, *, tenant_id: str = "default") -> None:
         self._facade = facade
-        self._namespace = namespace
+        self._tenant_id = tenant_id
 
     def connects(
         self, scope: Scope, grant: Grant, start: str, targets: frozenset[str],
         relation_types: tuple[str, ...], max_hops: int,
     ) -> bool:
-        from ncp.ontology.models import AuthContext, GraphQuery
-        from ncp.ontology.models import Scope as OntologyScope
+        from ncp.ontology.facade import auth_context_for
+        from ncp.ontology.models import GraphQuery
 
         if not self._facade.enabled:
-            return False
-        auth = AuthContext(
-            principal_id=grant.principal.name, capabilities=frozenset({"read"}),
-            scope=OntologyScope(tenant_id=scope.principal_scope, namespace=self._namespace),
+            raise EvidenceUnavailable("the ontology is disabled")
+        auth = auth_context_for(
+            grant.principal, scope.pipeline_id, config=self._facade.config, tenant_id=self._tenant_id
         )
         found = self._facade.store.traverse(
             GraphQuery(seeds=(UUID(start),), relation_types=relation_types, max_hops=max_hops,

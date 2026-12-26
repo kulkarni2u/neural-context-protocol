@@ -1,0 +1,80 @@
+# Knowledge branches
+
+A branch keeps competing explanations apart from main until one has been
+reviewed. Entries live in the sidecar only, so `search`, `read` and every bare
+NCP caller see nothing of them. This has nothing to do with Git branches or
+with the source systems themselves.
+
+```python
+base = {"lag_report": guarded.source("lag_report").revision}
+branch = guarded.fork(base, name="partition-skew")
+guarded.put_entry(branch.branch_id, 1, BranchEntry(
+    "cause", "Skewed keys overload a few partitions", evidence_ids=("measure",)))
+proposal = guarded.propose_merge(branch.branch_id, base)
+approval = reviewer.approve(proposal.proposal_id, proposal.digest, "evidence checked")
+result = guarded.apply(approval.approval_id, request_id="merge-42")
+```
+
+## Rules
+
+- A branch pins source revisions that are current when it is forked. Only its
+  owner and reviewers can see it.
+- An entry is `agent_inferred` or `synthesis`, within NCP's own trust ceiling.
+  It cannot claim to be an observation or a human statement. It needs live
+  `tool_result` or `user_verified` evidence before it can be proposed.
+- `reject_entry` keeps a hypothesis that was ruled out, with the reason and
+  the conditions it was tested under.
+- The approver is a reviewer other than the proposer, and approves one digest:
+  this content on this base. An approval lasts 24 hours.
+
+## Conflicts
+
+`compare(branch, "main")` or `compare(branch, other)` looks at each target
+three ways: pinned base, current main, and the entries.
+
+| Status | Meaning |
+|---|---|
+| `unchanged` | Main is at the pinned revision; no entry |
+| `main_changed` | Main moved; no entry of yours is involved |
+| `left_only`, `right_only` | One side has an entry; main has not moved |
+| `same` | Both branches say the same |
+| `conflict` | Main moved under an entry, both branches replace it differently, or they pin different revisions |
+
+Example: two branches start from `cause` at revision R1, and each replaces it.
+The first is promoted, so `cause` moves to R2. Applying the second returns
+`{"status": "stale", "reason": "base_changed"}` and writes nothing. Its owner
+calls `rebase` with the current revision, writes the entry again with R2 in
+mind, and proposes again; the old approval does not carry over.
+
+A proposal is `blocked` and lists its `conflicts`: `base_changed`,
+`competing_entries`, `written_against_older_base`,
+`would_replace_verified_source`, `base_in_other_pipeline`, `base_held`,
+`no_evidence`, or why the evidence was refused.
+
+## Applying
+
+The sidecar and the NCP store cannot commit together, so promotion is made
+repeatable. The chunk id is derived from the proposal, the request id and the
+entry. `apply` first looks for chunks an earlier attempt already wrote.
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `applied` | Everything is visible in main | Nothing. Repeating returns the same result |
+| `partial` | Some entries are, or may be, visible; `items` says which | Fix the cause and call `apply` again with the **same `request_id`** |
+| `pending` | Nothing is visible, e.g. publishing is off | Call again later, same `request_id` |
+| `stale` | Base, branch or approval is out of date; nothing written | Rebase and propose again |
+
+If a call ends without a result (timeout, crash), its outcome is unknown until
+you repeat it with the same `request_id`. `unfinished_merges()` and the
+maintenance backlog list merges that stopped part way.
+
+An entry that was published and has since been removed from NCP is reported as
+`withdrawn` and never written again, so that merge stays `partial`.
+
+Promoting a replacement supersedes the old chunk and is ingested like any
+other change, so contracts on the old version are held.
+
+Limits: the base is checked right before each write, but NCP has no
+compare-and-set, so a bare writer can still get in between. That is reported
+as `not_linked`, and both versions stay visible until someone resolves it.
+Between writing an entry and retiring the old chunk, both are briefly visible.
