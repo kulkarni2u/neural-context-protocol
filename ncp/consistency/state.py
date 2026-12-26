@@ -1,0 +1,353 @@
+"""The consistency sidecar: one access-restricted SQLite file on one host.
+
+The NCP store stays authoritative. This file holds references, revisions,
+holds, queues and audit rows; it never holds copies of source chunks. (Branch
+items hold text authored in the branch, which exists nowhere else.)
+
+The journal is SQLite's rollback journal, not WAL, so opening the file
+read-only leaves no ``-wal``/``-shm`` files behind and a dry run cannot change
+a byte on disk.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import sqlite3
+import stat
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+from ncp.consistency.access import Scope
+from ncp.consistency.clock import Clock, SystemClock
+from ncp.consistency.errors import StateBusy, StateError
+from ncp.consistency.schema import APPLICATION_ID, MIGRATIONS
+
+Guard = Callable[[sqlite3.Connection], None]
+Migrations = Sequence[tuple[int, Sequence[str]]]
+
+# Set by the maintenance worker: every write transaction re-checks the lease.
+_GUARD: ContextVar[Guard | None] = ContextVar("ncp_consistency_guard", default=None)
+
+
+@contextmanager
+def fenced(guard: Guard) -> Iterator[None]:
+    """Run ``guard`` inside every sidecar write transaction opened in this block."""
+    token = _GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _GUARD.reset(token)
+
+
+def dumps(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(*parts: object) -> str:
+    """SHA-256 over an unambiguous encoding of ``parts``."""
+    return hashlib.sha256(dumps(list(parts)).encode("utf-8")).hexdigest()
+
+
+def _is_busy(exc: sqlite3.OperationalError) -> bool:
+    return exc.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _checksum(statements: Sequence[str]) -> str:
+    return digest(*(" ".join(s.split()) for s in statements))
+
+
+class Sidecar:
+    """Connection, migration, transaction and backup handling for the sidecar."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        clock: Clock | None = None,
+        read_only: bool = False,
+        lock_attempts: int = 60,
+        lock_wait_ms: int = 100,
+        migrations: Migrations = MIGRATIONS,
+    ) -> None:
+        self.path = Path(path).expanduser().absolute()
+        self.clock = clock or SystemClock()
+        self.read_only = read_only
+        self.lock_attempts = max(1, int(lock_attempts))
+        self.lock_wait_ms = max(1, int(lock_wait_ms))
+        self._migrations = tuple(migrations)
+        if read_only:
+            if not self.path.exists():
+                raise StateError(f"no sidecar at {self.path}; a read-only open does not create one")
+            _check_file(self.path)
+            with self._connection() as connection:
+                self._check_version(connection, allow_older=False)
+        else:
+            _prepare_file(self.path)
+            self._migrate()
+
+    # -- connections -----------------------------------------------------
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        try:
+            if self.read_only:
+                connection = sqlite3.connect(
+                    f"{self.path.as_uri()}?mode=ro", uri=True, isolation_level=None,
+                    timeout=self.lock_wait_ms / 1000,
+                )
+            else:
+                connection = sqlite3.connect(
+                    self.path, isolation_level=None, timeout=self.lock_wait_ms / 1000
+                )
+        except sqlite3.Error as exc:
+            raise StateError(f"cannot open sidecar {self.path}: {exc}") from exc
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            # Without this, INSERT OR REPLACE would delete an audit row unnoticed.
+            connection.execute("PRAGMA recursive_triggers=ON")
+            # Reads the file, so another process committing can block it.
+            self._retry(lambda: connection.execute("PRAGMA synchronous=FULL"))
+            yield connection
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy(exc):
+                raise StateBusy(f"sidecar {self.path} is locked") from exc
+            raise StateError(f"sidecar operation failed: {exc}") from exc
+        finally:
+            connection.close()
+
+    def _retry(self, action: Callable[[], Any]) -> Any:
+        """Run ``action`` until it is not blocked by a lock, a bounded number of times."""
+        for attempt in range(self.lock_attempts):
+            try:
+                return action()
+            except sqlite3.OperationalError as exc:
+                if not _is_busy(exc) or attempt == self.lock_attempts - 1:
+                    raise
+                time.sleep(random.uniform(0.001, 0.02))  # SQLite already waited lock_wait_ms
+        raise AssertionError("unreachable")
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """One explicit write transaction: all of it commits, or none of it."""
+        if self.read_only:
+            raise StateError("sidecar is open read-only")
+        with self._connection() as connection:
+            self._retry(lambda: connection.execute("BEGIN IMMEDIATE"))
+            try:
+                guard = _GUARD.get()
+                if guard is not None:
+                    guard(connection)
+                yield connection
+                # A reader can hold the commit back; the transaction stays open meanwhile.
+                self._retry(lambda: connection.execute("COMMIT"))
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        """A consistent read snapshot."""
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            # The snapshot (and its lock) is taken by the first read, so retry that one.
+            self._retry(lambda: connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone())
+            try:
+                yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    # -- schema ----------------------------------------------------------
+
+    @property
+    def latest_version(self) -> int:
+        return self._migrations[-1][0]
+
+    def _check_version(self, connection: sqlite3.Connection, *, allow_older: bool) -> int:
+        application_id = connection.execute("PRAGMA application_id").fetchone()[0]
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        tables = connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+        if application_id != APPLICATION_ID and (tables or not allow_older):
+            raise StateError(f"{self.path} is not an NCP consistency sidecar")
+        if version > self.latest_version:
+            raise StateError(
+                f"sidecar schema v{version} is newer than this package supports (v{self.latest_version})"
+            )
+        if version < self.latest_version and not allow_older:
+            raise StateError(f"sidecar schema v{version} needs a migration; open it for writing first")
+        if version:
+            applied = dict(connection.execute("SELECT version, checksum FROM schema_migrations").fetchall())
+            for number, statements in self._migrations:
+                if number <= version and applied.get(number) != _checksum(statements):
+                    raise StateError(f"sidecar migration v{number} does not match this package")
+        return version
+
+    def _migrate(self) -> None:
+        with self._connection() as connection:
+            self._retry(lambda: connection.execute("BEGIN IMMEDIATE"))
+            try:
+                version = self._check_version(connection, allow_older=True)
+                if version == 0:
+                    connection.execute(f"PRAGMA application_id={APPLICATION_ID}")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS schema_migrations"
+                        " (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at REAL NOT NULL)"
+                    )
+                for number, statements in self._migrations:
+                    if number <= version:
+                        continue
+                    for statement in statements:
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migrations VALUES (?, ?, ?)",
+                        (number, _checksum(statements), self.clock.now()),
+                    )
+                    connection.execute(f"PRAGMA user_version={int(number)}")
+                self._retry(lambda: connection.execute("COMMIT"))
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def schema_version(self) -> int:
+        with self.read() as connection:
+            return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+    # -- audit -----------------------------------------------------------
+
+    def audit(
+        self,
+        connection: sqlite3.Connection,
+        scope: Scope,
+        action: str,
+        entity_kind: str,
+        entity_id: str,
+        *,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        reason: str | None = None,
+        evidence_id: str | None = None,
+        **detail: object,
+    ) -> None:
+        """Append one audit row in the caller's transaction (never updated or deleted)."""
+        connection.execute(
+            "INSERT INTO audit (principal_scope, pipeline_id, at, actor, action, entity_kind, entity_id,"
+            " from_state, to_state, reason, evidence_id, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*scope.key, self.clock.now(), scope.principal, action, entity_kind, entity_id,
+             from_state, to_state, reason, evidence_id, dumps(detail)),
+        )
+
+    def timeline(self, scope: Scope, entity_kind: str, entity_id: str, *, limit: int = 200) -> list[dict]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=?"
+                " AND entity_id=? ORDER BY seq LIMIT ?",
+                (*scope.key, entity_kind, entity_id, limit),
+            ).fetchall()
+        return [
+            {
+                "at": row["at"], "actor": row["actor"], "action": row["action"],
+                "from": row["from_state"], "to": row["to_state"], "reason": row["reason"],
+                "evidence_id": row["evidence_id"], **json.loads(row["detail_json"]),
+            }
+            for row in rows
+        ]
+
+    # -- overlay ---------------------------------------------------------
+
+    def held_ids(self, scope: Scope) -> set[str]:
+        """Chunk ids under quarantine or retired in this scope."""
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=?"
+                " AND state IN ('quarantined', 'retired')",
+                scope.key,
+            ).fetchall()
+        return {chunk_id for row in rows for chunk_id in json.loads(row["covered_json"])}
+
+    # -- backup ----------------------------------------------------------
+
+    def backup(self, destination: str | Path) -> Path:
+        """Copy a consistent snapshot to a new, access-restricted file."""
+        target = Path(destination).expanduser().absolute()
+        _create_file(target)
+        try:
+            with self._connection() as source:
+                copy = sqlite3.connect(target)
+                try:
+                    source.backup(copy)
+                finally:
+                    copy.close()
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+
+    @classmethod
+    def restore(cls, backup: str | Path, destination: str | Path, *, clock: Clock | None = None) -> Sidecar:
+        """Restore a backup to a new path. Never overwrites an existing sidecar.
+
+        Holds, queues and cursors come back exactly as saved. Leases are
+        released and their tokens bumped, so a worker that outlived the
+        restore cannot commit. Follow with a poll: sources may have moved
+        since the backup was taken.
+        """
+        source_path = Path(backup).expanduser().absolute()
+        saved = cls(source_path, clock=clock, read_only=True)
+        with saved.read() as connection:
+            if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise StateError("backup failed its integrity check")
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise StateError("backup failed its foreign key check")
+        saved.backup(destination)
+        restored = cls(destination, clock=clock)
+        with restored.transaction() as connection:
+            connection.execute(
+                "UPDATE jobs SET holder=NULL, lease_expires_at=NULL, lease_token=lease_token+1"
+            )
+        return restored
+
+
+def _create_file(path: Path) -> None:
+    if not path.parent.is_dir():
+        raise StateError(f"directory {path.parent} does not exist")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.close(os.open(path, flags, 0o600))
+    except FileExistsError as exc:
+        raise StateError(f"{path} already exists") from exc
+    except OSError as exc:
+        raise StateError(f"cannot create {path}: {exc.strerror}") from exc
+
+
+def _check_file(path: Path) -> None:
+    """Refuse a sidecar that other users could read or swap out."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise StateError(f"{path} is not a regular file")
+    if os.name == "posix":
+        if info.st_uid != os.geteuid():
+            raise StateError(f"{path} belongs to another user")
+        if info.st_mode & 0o077:
+            raise StateError(f"{path} is accessible to other users; run chmod 600 on it")
+
+
+def _prepare_file(path: Path) -> None:
+    if os.path.lexists(path):
+        _check_file(path)
+        return
+    try:
+        _create_file(path)
+    except StateError:
+        if not os.path.lexists(path):
+            raise
+        _check_file(path)  # another process created it first

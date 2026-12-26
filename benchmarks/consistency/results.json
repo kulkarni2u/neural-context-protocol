@@ -1,0 +1,306 @@
+{
+  "benchmark": "consistency",
+  "data": "synthetic",
+  "environment": {
+    "python": "3.13.18",
+    "sqlite": "3.55.0",
+    "system": "Linux x86_64",
+    "cpus": 4
+  },
+  "results": [
+    {
+      "backend": "sqlite",
+      "dependencies": 100,
+      "contracts": 10,
+      "register": {
+        "p50_ms": 3.378,
+        "p95_ms": 3.551,
+        "max_ms": 3.551,
+        "n": 10
+      },
+      "validate": {
+        "p50_ms": 1.744,
+        "p95_ms": 1.802,
+        "max_ms": 1.921,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 8.243,
+        "p95_ms": 9.36,
+        "max_ms": 9.36,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 31.589,
+        "p95_ms": 56.727,
+        "max_ms": 64.117,
+        "n": 30
+      },
+      "outbox_backlog_after_change": 10,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 30,
+        "sends": 34,
+        "crashes_after_send": 4,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 10,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "sidecar_bytes": 294912
+    },
+    {
+      "backend": "sqlite",
+      "dependencies": 1000,
+      "contracts": 100,
+      "register": {
+        "p50_ms": 3.449,
+        "p95_ms": 3.733,
+        "max_ms": 4.027,
+        "n": 100
+      },
+      "validate": {
+        "p50_ms": 1.734,
+        "p95_ms": 1.789,
+        "max_ms": 1.94,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 15.228,
+        "p95_ms": 16.889,
+        "max_ms": 16.889,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 281.39,
+        "p95_ms": 523.154,
+        "max_ms": 582.577,
+        "n": 300
+      },
+      "outbox_backlog_after_change": 100,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 300,
+        "sends": 349,
+        "crashes_after_send": 49,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 100,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          50,
+          0,
+          0,
+          0
+        ]
+      },
+      "sidecar_bytes": 1335296
+    },
+    {
+      "backend": "sqlite",
+      "dependencies": 10000,
+      "contracts": 1000,
+      "register": {
+        "p50_ms": 3.649,
+        "p95_ms": 4.179,
+        "max_ms": 16.614,
+        "n": 1000
+      },
+      "validate": {
+        "p50_ms": 1.778,
+        "p95_ms": 1.835,
+        "max_ms": 1.925,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 93.842,
+        "p95_ms": 97.892,
+        "max_ms": 97.892,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 2855.439,
+        "p95_ms": 5342.78,
+        "max_ms": 5707.191,
+        "n": 3000
+      },
+      "outbox_backlog_after_change": 1000,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 3000,
+        "sends": 3499,
+        "crashes_after_send": 499,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 1000,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          950,
+          900,
+          850,
+          800
+        ]
+      },
+      "sidecar_bytes": 11165696
+    },
+    {
+      "backend": "pgvector",
+      "dependencies": 100,
+      "contracts": 10,
+      "register": {
+        "p50_ms": 3.833,
+        "p95_ms": 4.41,
+        "max_ms": 4.41,
+        "n": 10
+      },
+      "validate": {
+        "p50_ms": 2.027,
+        "p95_ms": 2.195,
+        "max_ms": 2.613,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 9.123,
+        "p95_ms": 9.317,
+        "max_ms": 9.317,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 42.283,
+        "p95_ms": 89.209,
+        "max_ms": 92.58,
+        "n": 30
+      },
+      "outbox_backlog_after_change": 10,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 30,
+        "sends": 34,
+        "crashes_after_send": 4,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 10,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "sidecar_bytes": 294912
+    },
+    {
+      "backend": "pgvector",
+      "dependencies": 1000,
+      "contracts": 100,
+      "register": {
+        "p50_ms": 3.961,
+        "p95_ms": 4.618,
+        "max_ms": 5.042,
+        "n": 100
+      },
+      "validate": {
+        "p50_ms": 2.388,
+        "p95_ms": 2.674,
+        "max_ms": 2.907,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 16.573,
+        "p95_ms": 17.02,
+        "max_ms": 17.02,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 233.544,
+        "p95_ms": 429.547,
+        "max_ms": 455.294,
+        "n": 300
+      },
+      "outbox_backlog_after_change": 100,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 300,
+        "sends": 349,
+        "crashes_after_send": 49,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 100,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          50,
+          0,
+          0,
+          0
+        ]
+      },
+      "sidecar_bytes": 1323008
+    },
+    {
+      "backend": "pgvector",
+      "dependencies": 10000,
+      "contracts": 1000,
+      "register": {
+        "p50_ms": 4.328,
+        "p95_ms": 5.648,
+        "max_ms": 7.431,
+        "n": 1000
+      },
+      "validate": {
+        "p50_ms": 1.987,
+        "p95_ms": 2.111,
+        "max_ms": 2.456,
+        "n": 200
+      },
+      "record_change_affecting_all_contracts": {
+        "p50_ms": 90.148,
+        "p95_ms": 93.923,
+        "max_ms": 93.923,
+        "n": 3
+      },
+      "notification_lag": {
+        "p50_ms": 2251.88,
+        "p95_ms": 4212.053,
+        "max_ms": 4683.536,
+        "n": 3000
+      },
+      "outbox_backlog_after_change": 1000,
+      "outbox_backlog_after_delivery": 0,
+      "delivery": {
+        "warnings": 3000,
+        "sends": 3499,
+        "crashes_after_send": 499,
+        "lost": 0,
+        "duplicates_with_effect": 0
+      },
+      "budgeted_backlog": {
+        "queued": 1000,
+        "limit_per_pass": 50,
+        "remaining_by_pass": [
+          950,
+          900,
+          850,
+          800
+        ]
+      },
+      "sidecar_bytes": 11169792
+    }
+  ]
+}
