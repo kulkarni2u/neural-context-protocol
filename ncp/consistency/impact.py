@@ -497,6 +497,11 @@ class ImpactEngine:
             ).fetchall()
         return [row["change_id"] for row in rows]
 
+    def visited(self, change_id: str, scope: Scope) -> int:
+        """How many chunks a walk has reached. For budgets; it counts hidden chunks too."""
+        row = self._row(scope, change_id)
+        return 0 if row is None else len(Walk.from_json(row["cursor_json"]).visited)
+
     @staticmethod
     def _view(scope: Scope) -> Callable[[Any], bool]:
         return lambda chunk: in_pipeline(chunk, scope.pipeline_id)

@@ -2,7 +2,7 @@
 
     guarded = Consistency.open("team.db", store=store, directory=directory, scope=scope)
 
-Only calls made through this object see contracts and holds.
+Only calls made through this object see contracts, holds and quarantine.
 ``ncp.api``, the CLI, the MCP server and bare stores bypass the overlay.
 """
 
@@ -17,8 +17,15 @@ from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.contracts import Assumption, Contract, ContractRegistry, Validation
 from ncp.consistency.impact import ImpactEngine, ImpactResult, WalkLimits
+from ncp.consistency.notify import (
+    DeliveryPolicy, DeliveryReport, Notifier, OntologyPaths, Subscription, Transport,
+)
+from ncp.consistency.quarantine import (
+    GuardedChunk, GuardedReads, ItemStatus, Quarantine, QuarantinePolicy, Recommendation, SignalKind, State,
+)
 from ncp.consistency.sources import SourceState, Sources
 from ncp.consistency.state import Sidecar
+from ncp.types import Whisper
 
 
 class Consistency:
@@ -27,6 +34,8 @@ class Consistency:
     def __init__(
         self, state: Sidecar, *, store: Any, directory: PrincipalDirectory, scope: Scope,
         clock: Clock | None = None, config: NCPConfig | None = None, limits: WalkLimits | None = None,
+        transport: Transport | None = None, delivery: DeliveryPolicy | None = None,
+        ontology: OntologyPaths | None = None, quarantine_policy: QuarantinePolicy | None = None,
     ) -> None:
         self.state = state
         self.scope = scope
@@ -34,7 +43,13 @@ class Consistency:
         self.clock = clock or state.clock
         self.sources = Sources(store, config=config)
         self.contracts = ContractRegistry(state, self.sources, directory, self.clock)
-        self.impacts = ImpactEngine(state, self.sources, directory, self.clock, limits=limits)
+        self.notifier = Notifier(state, self.sources, directory, self.clock, transport=transport,
+                                 policy=delivery, ontology=ontology)
+        self.impacts = ImpactEngine(state, self.sources, directory, self.clock, limits=limits,
+                                    planner=self.notifier)
+        self.quarantine = Quarantine(state, self.sources, directory, self.clock, self.contracts,
+                                     policy=quarantine_policy)
+        self.reads = GuardedReads(state, self.sources, directory, self.clock)
 
     @classmethod
     def open(
@@ -95,3 +110,56 @@ class Consistency:
 
     def poll(self, **kwargs: Any) -> tuple[list[ImpactResult], str | None]:
         return self.impacts.poll(self.scope, **kwargs)
+
+    # -- whispers (feature 07) ---------------------------------------------
+
+    def subscribe(self, *, role: str, expires_at: float, **selector: Any) -> Subscription:
+        return self.notifier.subscribe(self.scope, role=role, expires_at=expires_at, **selector)
+
+    def cancel_subscription(self, subscription_id: str) -> None:
+        self.notifier.cancel(subscription_id, self.scope)
+
+    def describe_source(self, source_id: str, entity_id: str) -> None:
+        self.notifier.describe_source(source_id, entity_id, self.scope)
+
+    def deliver_due(self, *, now: float | None = None, limit: int = 100) -> DeliveryReport:
+        return self.notifier.deliver_due(self.clock.now() if now is None else now, limit, self.scope)
+
+    def receive(self, whisper: Whisper) -> bool:
+        return self.notifier.receive(whisper, self.scope)
+
+    def warnings(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self.notifier.warnings(self.scope, limit=limit)
+
+    def decision_log(self, change_id: str) -> list[dict[str, Any]]:
+        return self.notifier.decision_log(change_id, self.scope)
+
+    # -- quarantine (feature 04) -------------------------------------------
+
+    def record_signal(self, item_id: str, kind: SignalKind, *, evidence_id: str = "") -> None:
+        self.quarantine.record_signal(item_id, kind, self.scope, evidence_id=evidence_id)
+
+    def assess(self, item_id: str) -> Recommendation:
+        return self.quarantine.assess(item_id, self.scope)
+
+    def item_status(self, item_id: str) -> ItemStatus:
+        return self.quarantine.status(item_id, self.scope)
+
+    def transition(
+        self, item_id: str, expected_revision: int, reason: str, evidence_id: str | None = None, *, to: State
+    ) -> ItemStatus:
+        return self.quarantine.transition(item_id, expected_revision, self.scope, reason, evidence_id, to=to)
+
+    def item_history(self, item_id: str) -> list[dict[str, Any]]:
+        return self.quarantine.history(item_id, self.scope)
+
+    # -- filtered reads ----------------------------------------------------
+
+    def search(self, text: str, *, k: int = 4, **options: Any) -> list[GuardedChunk]:
+        return self.reads.search(text, self.scope, k=k, **options)
+
+    def read(self, chunk_ids: Sequence[str]) -> list[GuardedChunk]:
+        return self.reads.read(chunk_ids, self.scope)
+
+    def lookup_memo(self, signature: str) -> dict[str, object] | None:
+        return self.reads.lookup_memo(signature, self.scope)

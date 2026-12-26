@@ -203,9 +203,9 @@ class Sources:
         return done
 
     def lineage(self, state: SourceState) -> frozenset[str]:
-        """All known version ids of a source: the chain walked plus the head's predecessors."""
+        """All known version ids of a source: the chain walked plus every predecessor."""
         seen = set(state.chain)
-        frontier = [state.chain[-1]] if state.chain else []
+        frontier = sorted(seen)
         while frontier and len(seen) < MAX_LINEAGE:
             found: set[str] = set()
             for record in self.records(frontier).values():

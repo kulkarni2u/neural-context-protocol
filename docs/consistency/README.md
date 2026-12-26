@@ -4,7 +4,7 @@
 true, and keeps the task from quietly carrying on.
 
 > **Bare NCP callers bypass all of this.** Only calls made through
-> `ncp.consistency.Consistency` see contracts and holds. `ncp.api`, the `ncp`
+> `ncp.consistency.Consistency` see contracts, holds and quarantine. `ncp.api`, the `ncp`
 > CLI, the MCP server, hooks and direct store access behave exactly as before:
 > they read and write without checking anything here. Changes they make are
 > found later, by polling. See [the latency window](contracts.md#the-latency-window).
@@ -43,6 +43,7 @@ A `VALID` result is a reading, not a permission or a lock
 ## Topics
 
 - [Contracts and impacts](contracts.md): states, transitions, holds, latency.
+- [Warnings and quarantine](warnings-and-quarantine.md): recipients, delivery, holding items back.
 
 ## The sidecar
 

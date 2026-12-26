@@ -535,3 +535,16 @@ def test_concurrent_registrars_and_updater_leave_no_contract_behind(world: Any) 
             continue
         assert world.rows("holds", "status='open' AND contract_id=?", contract_id), contract_id
         assert api.validate(contract_id, contract.revision).status is not ContractStatus.VALID
+
+
+def test_one_change_seen_by_poll_and_validate_opens_one_hold(world: Any) -> None:
+    """The impact may be filed under an older id of the source than the contract names."""
+    world.write("v1", "one")
+    alice = world.as_("alice")
+    alice.register("first", [Assumption("a", "v1")], world.clock.now() + 60)
+    world.replace("v1", "v2", "two")
+    contract = alice.register("second", [Assumption("a", "v2")], world.clock.now() + 60)
+    world.replace("v2", "v3", "three")
+    alice.poll()
+    assert alice.validate(contract.contract_id, 2).contract_revision == 2
+    assert len(alice.open_holds(contract.contract_id)) == 1

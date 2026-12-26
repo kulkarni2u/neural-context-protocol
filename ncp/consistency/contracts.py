@@ -435,6 +435,8 @@ class ContractRegistry:
         return check
 
     def _record_drift(self, contract: Contract, check: _Check, scope: Scope) -> int:
+        # The whole lineage, as in an impact: the hold may be filed under an older id.
+        lineages = {s: self.sources.lineage(check.states[s]) for s in check.drift.values()}
         with self.state.transaction() as connection:
             latest = self._load(connection, scope, contract.contract_id)
             if latest is None:
@@ -445,7 +447,7 @@ class ContractRegistry:
                 place_hold(
                     self.state, connection, scope, contract.contract_id, source_id, source_id,
                     required_revision, change_id="validate",
-                    lineage=frozenset(check.states[source_id].chain),
+                    lineage=lineages[source_id],
                 )
             refreshed = self._load(connection, scope, contract.contract_id)
             assert refreshed is not None
