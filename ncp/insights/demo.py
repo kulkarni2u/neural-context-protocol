@@ -134,6 +134,8 @@ def build_kafka_demo_case(*, seed: int = 42) -> dict[str, Any]:
 
     return {
         "schema_version": "v1",
+        "synthetic": True,
+        "evaluator": "kafka_demo_v1",
         "seed": seed,
         "scope_id": scope_id,
         "policy_revision": "pol-kafka-v1",

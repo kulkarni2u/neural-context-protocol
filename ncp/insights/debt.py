@@ -267,6 +267,8 @@ def rank_issues(
 
     # 1. Inspect visible observations
     for obs in visible_obs.values():
+        if obs.quarantined or obs.tombstoned:
+            continue
         cause = obs.aliased_to or obs.id
         obs_scope = obs.scope_id or obs.pipeline_id or snapshot.scope_id
         affected = tasks_by_obs.get(obs.id, set()) | tasks_by_obs.get(cause, set())
@@ -325,6 +327,21 @@ def rank_issues(
                     reason=f"Derivation depth {obs.derivation_depth} exceeds {max_derivation_depth}.",
                 ),
             )
+
+    if not snapshot.task_list_complete:
+        incomplete_items[(snapshot.scope_id, "task_list")] = IncompleteCoverageItem(
+            item_id="task_list",
+            scope_id=snapshot.scope_id,
+            status="incomplete_task_list",
+            reason=snapshot.task_list_error or "task_list_incomplete",
+        )
+    if not snapshot.search_complete:
+        incomplete_items[(snapshot.scope_id, "chunk_search")] = IncompleteCoverageItem(
+            item_id="chunk_search",
+            scope_id=snapshot.scope_id,
+            status="incomplete_search",
+            reason=",".join(snapshot.search_reasons) or "bounded_search",
+        )
 
     # 2. Inspect outcomes on snapshot for repeated low utility vs unknown utility
     outcomes_by_chunk: dict[str, list[float]] = {}
@@ -454,6 +471,14 @@ def rank_issues(
                     reason=",".join(rep.reasons) or "empty_checklist",
                 )
         elif isinstance(rep, AblationResult):
+            if rep.unevaluated:
+                incomplete_items[(rep.scope_id, rep.turn_id)] = IncompleteCoverageItem(
+                    item_id=rep.turn_id,
+                    scope_id=rep.scope_id,
+                    status="UNEVALUATED",
+                    reason="no_declared_evaluator",
+                )
+                continue
             for pair in rep.pairs:
                 if pair.utility_delta <= 0.0 and pair.n_pairs >= min_low_utility_trials:
                     _record(

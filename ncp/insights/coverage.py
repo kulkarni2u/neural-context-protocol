@@ -401,15 +401,27 @@ def coverage(
 
     for req in sorted(req_tuple, key=lambda r: (r.scope_id, r.key)):
         matched = by_scoped_key.get((req.scope_id, req.key), [])
-        # Exclude future observations beyond as_of
-        in_time = [obs for obs in matched if obs.observed_at <= as_of_dt]
+        # Exclude future observations beyond as_of (keep unknown-age observed_at=None for unknown handling)
+        in_time = [
+            obs for obs in matched if obs.observed_at is None or obs.observed_at <= as_of_dt
+        ]
         # Exclude observations superseded by another visible observation observed by as_of
         superseded_ids = {
             obs.id
             for obs in in_time
-            if obs.superseded_by and obs.superseded_by in obs_by_id and obs_by_id[obs.superseded_by].observed_at <= as_of_dt
+            if obs.superseded_by
+            and obs.superseded_by in obs_by_id
+            and (
+                obs_by_id[obs.superseded_by].observed_at is None
+                or obs_by_id[obs.superseded_by].observed_at <= as_of_dt
+            )
         }
-        active = [obs for obs in in_time if obs.id not in superseded_ids and not obs.tombstoned]
+        # Quarantined or tombstoned or superseded observations never contribute to coverage.
+        active = [
+            obs
+            for obs in in_time
+            if obs.id not in superseded_ids and not obs.tombstoned and not obs.quarantined
+        ]
 
         if not active:
             if not effective_search_complete:
@@ -443,16 +455,20 @@ def coverage(
             continue
 
         evidence_ids = tuple(sorted(obs.id for obs in active))
-        latest_ts = max(obs.observed_at for obs in active)
+        known_times = [obs.observed_at for obs in active if obs.observed_at is not None]
+        latest_ts_iso = max(known_times).isoformat() if known_times else None
 
         # 1. Resolve conflicts FIRST
         has_explicit_contradiction = any(
             bool(obs.contradicted_by) or bool(obs.dissent_from) for obs in active
         )
-        # Also check if any visible observation dissents against an active one
         active_ids = set(evidence_ids)
         external_dissent = any(
-            obs.dissent_from in active_ids for obs in visible_obs if obs.observed_at <= as_of_dt and not obs.tombstoned
+            obs.dissent_from in active_ids
+            for obs in visible_obs
+            if (obs.observed_at is None or obs.observed_at <= as_of_dt)
+            and not obs.tombstoned
+            and not obs.quarantined
         )
         distinct_digests = {obs.value_digest for obs in active if obs.value_digest is not None}
         if has_explicit_contradiction or external_dissent or len(distinct_digests) > 1:
@@ -467,39 +483,59 @@ def coverage(
                     root_ids=(),
                     evidence_ids=evidence_ids,
                     reasons=("conflicting_evidence",),
-                    observed_at=latest_ts.isoformat(),
+                    observed_at=latest_ts_iso,
                 )
             )
             continue
 
-        # 2. Check freshness
+        # 2. Check freshness (unknown age -> unknown when freshness_seconds is configured)
         fresh_obs: list[Observation] = []
+        unknown_age_obs: list[Observation] = []
         for obs in active:
             if obs.expiry is not None and obs.expiry <= as_of_dt:
                 continue
             if obs.valid_to is not None and obs.valid_to <= as_of_dt:
                 continue
             if req.freshness_seconds is not None:
+                if obs.observed_at is None:
+                    unknown_age_obs.append(obs)
+                    continue
                 age = (as_of_dt - obs.observed_at).total_seconds()
                 if age > req.freshness_seconds:
                     continue
             fresh_obs.append(obs)
 
         if not fresh_obs:
-            stale_list.append(
-                CoverageFinding(
-                    key=req.key,
-                    scope_id=req.scope_id,
-                    status="stale",
-                    severity=req.severity,
-                    min_roots=req.min_roots,
-                    independent_count=0,
-                    root_ids=(),
-                    evidence_ids=evidence_ids,
-                    reasons=("stale_or_expired_evidence",),
-                    observed_at=latest_ts.isoformat(),
+            if unknown_age_obs:
+                unknown_list.append(
+                    CoverageFinding(
+                        key=req.key,
+                        scope_id=req.scope_id,
+                        status="unknown",
+                        severity=req.severity,
+                        min_roots=req.min_roots,
+                        independent_count=0,
+                        root_ids=(),
+                        evidence_ids=evidence_ids,
+                        reasons=("unknown_observation_age",),
+                        observed_at=latest_ts_iso,
+                    )
                 )
-            )
+            else:
+                stale_list.append(
+                    CoverageFinding(
+                        key=req.key,
+                        scope_id=req.scope_id,
+                        status="stale",
+                        severity=req.severity,
+                        min_roots=req.min_roots,
+                        independent_count=0,
+                        root_ids=(),
+                        evidence_ids=evidence_ids,
+                        reasons=("stale_or_expired_evidence",),
+                        observed_at=latest_ts_iso,
+                    )
+                )
             continue
 
         # 3. Check verification
@@ -508,6 +544,8 @@ def coverage(
         else:
             verified_obs = list(fresh_obs)
 
+        fresh_known_times = [obs.observed_at for obs in fresh_obs if obs.observed_at is not None]
+        fresh_latest_iso = max(fresh_known_times).isoformat() if fresh_known_times else None
         if not verified_obs:
             unverified_list.append(
                 CoverageFinding(
@@ -520,7 +558,7 @@ def coverage(
                     root_ids=(),
                     evidence_ids=tuple(sorted(obs.id for obs in fresh_obs)),
                     reasons=("unverified_evidence",),
-                    observed_at=max(obs.observed_at for obs in fresh_obs).isoformat(),
+                    observed_at=fresh_latest_iso,
                 )
             )
             continue
@@ -536,7 +574,8 @@ def coverage(
             now=as_of_dt.timestamp(),
         )
         ver_ids = tuple(sorted(obs.id for obs in verified_obs))
-        ver_latest = max(obs.observed_at for obs in verified_obs).isoformat()
+        ver_known_times = [obs.observed_at for obs in verified_obs if obs.observed_at is not None]
+        ver_latest = max(ver_known_times).isoformat() if ver_known_times else None
         if support.incomplete:
             unknown_list.append(
                 CoverageFinding(
@@ -584,6 +623,11 @@ def coverage(
             )
 
     ratio = len(verified_list) / len(req_tuple)
+    extra_reasons = (
+        tuple(authorized_evidence.search_reasons)
+        if isinstance(authorized_evidence, Snapshot) and authorized_evidence.search_reasons
+        else (("incomplete_search",) if not effective_search_complete else ())
+    )
     result = CoverageResult(
         verified=tuple(verified_list),
         contested=tuple(contested_list),
@@ -600,7 +644,7 @@ def coverage(
         as_of=as_of_dt.isoformat(),
         scope_id=resolved_scope.scope_id,
         policy_revision=resolved_scope.policy_revision,
-        reasons=() if effective_search_complete else ("incomplete_search",),
+        reasons=extra_reasons,
     )
     recheck_access_before_export(
         scope=resolved_scope,

@@ -137,6 +137,7 @@ class InsightScope(_ImmutableContract):
 
     scope_id: str
     policy_revision: str
+    principal_id: str | None = None
     as_of: datetime | None = None
     visible_pipelines: tuple[str, ...] | None = None
     access_filter: AccessFilter | None = None
@@ -145,6 +146,13 @@ class InsightScope(_ImmutableContract):
     @classmethod
     def _validate_ids(cls, value: str, info: object) -> str:
         return ensure_scoped_id(value, getattr(info, "field_name", "id"))
+
+    @field_validator("principal_id")
+    @classmethod
+    def _validate_principal_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return ensure_scoped_id(value, "principal_id")
 
     @field_validator("as_of", mode="before")
     @classmethod
@@ -189,7 +197,16 @@ class InsightScope(_ImmutableContract):
 
     @property
     def boundary_hash(self) -> str:
-        return f"{self.policy_revision}:{access_filter_fingerprint(self.access_filter, self.visible_pipelines)}"
+        """Canonical identity covering scope_id, principal_id, policy_revision, and filters."""
+        payload = {
+            "scope_id": self.scope_id,
+            "principal_id": self.principal_id,
+            "policy_revision": self.policy_revision,
+            "filter": access_filter_fingerprint(self.access_filter, self.visible_pipelines),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
+        return f"{self.scope_id}:{self.policy_revision}:{digest}"
 
 
 class Observation(_ImmutableContract):
@@ -199,7 +216,8 @@ class Observation(_ImmutableContract):
     revision: str = "1"
     source_event: str | None = None
     parent_ids: tuple[str, ...] = ()
-    observed_at: datetime
+    observed_at: datetime | None = None
+    captured_at: datetime | None = None
     pipeline_id: str | None = None
     scope: Literal["pipeline", "global"] = "pipeline"
     scope_id: str | None = None
@@ -207,6 +225,7 @@ class Observation(_ImmutableContract):
     src: ChunkSource = "tool_result"
     base_trust: float = Field(default=0.7, ge=0.0, le=1.0)
     verified: bool = False
+    quarantined: bool = False
     claim_id: str | None = None
     key: str | None = None
     value_digest: str | None = None
@@ -244,10 +263,12 @@ class Observation(_ImmutableContract):
             raise SnapshotValidationError(f"{getattr(info, 'field_name', 'ids')} must be a sequence")
         return tuple(ensure_scoped_id(item, f"{getattr(info, 'field_name', 'ids')}[]") for item in value)
 
-    @field_validator("observed_at", mode="before")
+    @field_validator("observed_at", "captured_at", mode="before")
     @classmethod
-    def _validate_observed_at(cls, value: object) -> datetime:
-        return ensure_utc_datetime(value, "observed_at")
+    def _validate_observed_at(cls, value: object, info: object) -> datetime | None:
+        if value is None:
+            return None
+        return ensure_utc_datetime(value, getattr(info, "field_name", "observed_at"))
 
     @field_validator("valid_from", "valid_to", "expiry", mode="before")
     @classmethod
@@ -350,6 +371,7 @@ class Snapshot(_ImmutableContract):
     schema_version: str = SCHEMA_VERSION_V1
     scope_id: str
     policy_revision: str
+    principal_id: str | None = None
     as_of: datetime
     turn_id: str
     task_class: str
@@ -357,6 +379,9 @@ class Snapshot(_ImmutableContract):
     access_filter: AccessFilter | None = None
     budget_tokens: int = Field(default=0, ge=0)
     search_complete: bool = True
+    search_reasons: tuple[str, ...] = ()
+    task_list_complete: bool = True
+    task_list_error: str | None = None
     observations: tuple[Observation, ...] = ()
     selections: tuple[Selection, ...] = ()
     outcomes: tuple[Outcome, ...] = ()
@@ -371,6 +396,13 @@ class Snapshot(_ImmutableContract):
     @classmethod
     def _check_scoped_ids(cls, value: str, info: object) -> str:
         return ensure_scoped_id(value, getattr(info, "field_name", "id"))
+
+    @field_validator("principal_id")
+    @classmethod
+    def _check_principal_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return ensure_scoped_id(value, "principal_id")
 
     @field_validator("as_of", mode="before")
     @classmethod
@@ -401,6 +433,7 @@ class Snapshot(_ImmutableContract):
         return InsightScope(
             scope_id=self.scope_id,
             policy_revision=self.policy_revision,
+            principal_id=self.principal_id,
             as_of=self.as_of,
             visible_pipelines=self.visible_pipelines,
             access_filter=self.access_filter,
@@ -426,6 +459,7 @@ def parse_scope_context(
         return InsightScope(
             scope_id=scope["scope_id"],
             policy_revision=scope["policy_revision"],
+            principal_id=scope.get("principal_id"),
             as_of=scope.get("as_of"),
             visible_pipelines=scope.get("visible_pipelines"),
             access_filter=scope.get("access_filter"),

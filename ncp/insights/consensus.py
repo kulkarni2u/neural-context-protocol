@@ -178,6 +178,26 @@ def _is_dissent_report(
     return False
 
 
+def _is_quarantined(
+    node_id: str,
+    store: Any,
+    obs_map: Mapping[str, Observation],
+) -> bool:
+    obs = obs_map.get(node_id)
+    if obs is not None and obs.quarantined:
+        return True
+    getter = getattr(store, "get_chunk_records_by_ids", None)
+    if callable(getter):
+        rec = getter([node_id]).get(node_id)
+        chunk: SubconsciousChunk | None = rec.get("chunk") if rec else None
+        if chunk is not None and any(
+            c in {"quarantined", "quarantined:true", "status:quarantined"}
+            for c in chunk.conditions
+        ):
+            return True
+    return False
+
+
 def _terminal_roots_from_explanation(exp: ChunkExplanation) -> list[str]:
     """Compute canonical terminal lineage roots from ``exp``, collapsing aliases."""
     if not exp.found:
@@ -263,6 +283,10 @@ def assess_support(
     support_item_count = 0
 
     for sid in unique_supporting:
+        if _is_quarantined(sid, resolved_store, obs_map):
+            reasons.add("quarantined_excluded")
+            continue
+
         exp = explain_chunk(
             resolved_store,
             sid,
@@ -292,6 +316,11 @@ def assess_support(
             reasons.add("dissent_separated")
             continue
 
+        roots_for_sid = _terminal_roots_from_explanation(exp)
+        if any(_is_quarantined(rid, resolved_store, obs_map) for rid in roots_for_sid):
+            reasons.add("quarantined_excluded")
+            continue
+
         support_item_count += 1
         if exp.root_contradicted or exp.has_contradicted_source:
             reasons.add("contradicted_evidence")
@@ -303,7 +332,7 @@ def assess_support(
         if exp.has_expired_source or exp.has_superseded_source:
             warnings.add("stale_or_superseded_ancestor")
 
-        for root_id in _terminal_roots_from_explanation(exp):
+        for root_id in roots_for_sid:
             support_roots.add(root_id)
 
     for did in explicit_dissent:

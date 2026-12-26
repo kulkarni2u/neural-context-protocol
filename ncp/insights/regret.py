@@ -161,9 +161,13 @@ class RegretResult:
     reasons: tuple[str, ...]
     scope_id: str = ""
     policy_revision: str = ""
+    status: str = "evaluated"
+    unevaluated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "status": self.status,
+            "unevaluated": self.unevaluated,
             "exclusion_stage": self.exclusion_stage,
             "paired_gain": self.paired_gain,
             "token_difference": self.token_difference,
@@ -231,8 +235,6 @@ class RetrievalTraceWrapper:
                 tokens = int(item["tokens"])
                 obs_dt = item.get("observed_at", self.scope.as_of)
 
-            # Security boundary: drop unauthorized candidates before recording
-            # anything (do not reveal hidden IDs or counts).
             if not self.scope.allows(
                 pipeline_id=pid,
                 scope=sc,
@@ -296,6 +298,8 @@ def _no_saving(
     reason: str,
     scope_id: str = "",
     policy_revision: str = "",
+    status: str = "evaluated",
+    unevaluated: bool = False,
 ) -> RegretResult:
     return RegretResult(
         exclusion_stage=stage,
@@ -312,6 +316,8 @@ def _no_saving(
         reasons=(reason,),
         scope_id=scope_id,
         policy_revision=policy_revision,
+        status=status,
+        unevaluated=unevaluated,
     )
 
 
@@ -339,7 +345,6 @@ def _build_budget_swapped_items(
         return None
     kept = list(selected_sels)
     total = sum(s.tokens for s in kept) + candidate_sel.tokens
-    # Evict lowest priority (highest rank index) until total fits in budget_tokens
     kept_sorted = sorted(kept, key=lambda s: s.rank)
     while kept_sorted and total > budget_tokens:
         dropped = kept_sorted.pop()
@@ -386,6 +391,7 @@ def missed(
     runner: RunnerFn,
     *,
     current_scope: InsightScope | None = None,
+    reauthorized_selections: Sequence[Selection] | None = None,
     seed: int | Sequence[int] = 42,
 ) -> RegretResult:
     """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget."""
@@ -406,15 +412,30 @@ def missed(
     )
     snap_scope = turn_snapshot.insight_scope()
     effective_scope = current_scope or snap_scope
-    if current_scope is not None and (
-        current_scope.scope_id != snap_scope.scope_id
-        or current_scope.policy_revision != snap_scope.policy_revision
-    ):
-        # Access policy changed: recheck and invalidate any stale assumption.
-        pass
 
-    # 1. Recheck current access BEFORE revealing anything.
-    # Unauthorized items must be indistinguishable from absent (never expose IDs/counts).
+    # A-05: Reject scope/principal identity mismatches immediately (zero runner calls).
+    if (
+        effective_scope.scope_id != snap_scope.scope_id
+        or effective_scope.principal_id != snap_scope.principal_id
+    ):
+        return _no_saving(
+            stage="unknown",
+            reason="scope_identity_mismatch",
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
+        )
+
+    # A-05: Policy or filter change requires fresh authorization of the entire replay input.
+    policy_changed = effective_scope.boundary_hash != snap_scope.boundary_hash
+    if policy_changed and reauthorized_selections is None:
+        return _no_saving(
+            stage="unknown",
+            reason="policy_changed_requires_fresh_authorization",
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
+        )
+
+    # 1. Recheck current access for the candidate BEFORE revealing anything.
     if not effective_scope.allows(
         pipeline_id=sol.pipeline_id,
         scope=sol.scope,
@@ -425,32 +446,72 @@ def missed(
         return _no_saving(
             stage="unknown",
             reason="candidate_unavailable_or_unauthorized",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
-    # 2. Revoked items yield no claimed saving.
+    # 2. Revoked candidate yields no claimed saving (zero runner calls).
     if sol.revoked:
         return _no_saving(
             stage="filtering",
             reason="revoked_item",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
-    # 3. Require availability at the original turn (fixes learned after the incident yield no saving).
+    # 3. Require availability at the original turn.
     if sol.observed_at > turn_snapshot.as_of:
         return _no_saving(
             stage="unknown",
             reason="learned_after_original_turn",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
-    # 4. Locate candidate in the authorized retrieval-time selection trace (never reconstruct from DB).
+    # 4. Validate the ENTIRE replay input (freshly authorized if policy changed).
+    source_selections = (
+        tuple(reauthorized_selections)
+        if reauthorized_selections is not None
+        else turn_snapshot.selections
+    )
+    if reauthorized_selections is not None:
+        # Ensure fresh authorization covers every selected baseline item from the snapshot.
+        reauth_by_id = {s.candidate_id: s for s in source_selections}
+        for orig_sel in turn_snapshot.selections:
+            if orig_sel.selected and orig_sel.candidate_id not in reauth_by_id:
+                return _no_saving(
+                    stage="unknown",
+                    reason="missing_fresh_baseline_authorization",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+
+    for sel in source_selections:
+        if sel.selected:
+            if sel.revoked:
+                return _no_saving(
+                    stage="filtering",
+                    reason="revoked_baseline_item",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+            if not effective_scope.allows(
+                pipeline_id=sel.pipeline_id,
+                scope=sel.scope,
+                base_trust=sel.base_trust,
+                verified=sel.verified,
+                src=sel.src,
+            ):
+                return _no_saving(
+                    stage="unknown",
+                    reason="unauthorized_baseline_item",
+                    scope_id=effective_scope.scope_id,
+                    policy_revision=effective_scope.policy_revision,
+                )
+
     visible_selections = [
         sel
-        for sel in turn_snapshot.selections
+        for sel in source_selections
         if effective_scope.allows(
             pipeline_id=sel.pipeline_id,
             scope=sel.scope,
@@ -467,22 +528,22 @@ def missed(
         return _no_saving(
             stage="unknown",
             reason="candidate_not_in_turn_trace",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
     if candidate_sel.revoked:
         return _no_saving(
             stage="filtering",
             reason="revoked_item",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
     if candidate_sel.observed_at is not None and candidate_sel.observed_at > turn_snapshot.as_of:
         return _no_saving(
             stage="unknown",
             reason="learned_after_original_turn",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
     stage: SelectionStage = candidate_sel.stage
@@ -490,8 +551,8 @@ def missed(
         return _no_saving(
             stage="selected",
             reason="already_selected",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
     selected_sels = [sel for sel in visible_selections if sel.selected]
@@ -505,15 +566,14 @@ def missed(
         return _no_saving(
             stage=stage,
             reason="candidate_exceeds_turn_budget",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
-    # Note: later_solution.later_evidence_ids is explicitly NOT added to swapped_items.
     turn_ctx = TurnContext(
         turn_id=turn_snapshot.turn_id,
-        scope_id=turn_snapshot.scope_id,
-        policy_revision=turn_snapshot.policy_revision,
+        scope_id=effective_scope.scope_id,
+        policy_revision=effective_scope.policy_revision,
         as_of=turn_snapshot.as_of,
         task_id=turn_snapshot.task_id,
         task_class=turn_snapshot.task_class,
@@ -546,8 +606,8 @@ def missed(
         return _no_saving(
             stage=stage,
             reason="all_replay_pairs_failed",
-            scope_id=turn_snapshot.scope_id,
-            policy_revision=turn_snapshot.policy_revision,
+            scope_id=effective_scope.scope_id,
+            policy_revision=effective_scope.policy_revision,
         )
 
     paired: PairedResult = paired_comparison(baseline_qs, swapped_qs)
@@ -577,8 +637,8 @@ def missed(
         claimed_saving=claimed,
         avoided_tokens_estimate=avoided_est if claimed else None,
         reasons=(f"excluded_at_{stage}",),
-        scope_id=turn_snapshot.scope_id,
-        policy_revision=turn_snapshot.policy_revision,
+        scope_id=effective_scope.scope_id,
+        policy_revision=effective_scope.policy_revision,
     )
     recheck_access_before_export(scope=effective_scope, payload=result.to_dict())
     return result

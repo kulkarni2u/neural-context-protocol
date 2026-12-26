@@ -204,12 +204,16 @@ class AblationResult:
     turn_id: str
     scope_id: str
     policy_revision: str
+    status: str = "evaluated"
+    unevaluated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "turn_id": self.turn_id,
             "scope_id": self.scope_id,
             "policy_revision": self.policy_revision,
+            "status": self.status,
+            "unevaluated": self.unevaluated,
             "utility_delta": dict(self.utility_delta),
             "token_delta": dict(self.token_delta),
             "pairs": [p.to_dict() for p in self.pairs],
