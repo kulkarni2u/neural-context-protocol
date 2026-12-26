@@ -1,9 +1,9 @@
 # Context policies
 
 `ncp/context_policy.py` provides a validated registry of named context policies and a pure
-resolver. Context assembly selects a policy per request by name: `ncp_get_context` takes a
-`context_policy` argument, and `ncp.api.get_context`, `run` and `stream` take a `context_policy`
-keyword. No policy is selected automatically, and requests that do not name one behave exactly as
+resolver. A request selects a policy by name: `ncp_get_context` takes a `context_policy`
+argument, and `ncp.api.get_context`, `run` and `stream` take a `context_policy` keyword. Other read
+paths also accept it for [access filtering](#access-filters). No policy is selected automatically, and requests that do not name one behave exactly as
 before.
 
 ## Configuration
@@ -22,9 +22,60 @@ Only these existing settings can be overridden (anything else is rejected):
   `adaptive_budget_ceiling_tokens`.
 - `distillation`: `enabled`, `min_chunk_tokens`.
 
-Identity, signature/grounding, handoff, store/backend, embedding/provider, memoization,
+A policy can also carry an `access` table, which has no deployment-wide counterpart. See
+[Access filters](#access-filters).
+
+Identity, signature/grounding settings, handoff, store/backend, embedding/provider, memoization,
 pipeline-dollar governance, scoring trust weights and `budget.max_tokens_per_call` cannot be set
 by a policy.
+
+## Access filters
+
+Access filters are unreleased (after 1.9.7).
+
+`[context_policies.<name>.access]` drops chunks before they are ranked. A chunk must pass every
+constraint that is set.
+
+| Key | Keeps a chunk only if |
+|---|---|
+| `pipelines` | its `pipeline_id` is in the list. A chunk with no `pipeline_id` is dropped. `scope = "global"` does not exempt a chunk from another pipeline. |
+| `min_trust` | its stored `base_trust` is at least this value (`0.0` to `1.0`). |
+| `require_verified` | (when `true`) its authorship signature was verified at ingest. This is the `verified` flag, not `src = "user_verified"`. |
+| `allowed_src` | its `src` is in the list: `user_verified`, `tool_result`, `agent_inferred`, `synthesis`, `subcon_retrieved` or `skill_ref`. |
+
+`pipelines` and `allowed_src` must not be empty lists. An `access` table that sets no constraint
+filters nothing.
+
+```toml
+[context_policies.reviewed]
+version = 1
+
+[context_policies.reviewed.access]
+pipelines = ["release-42"]
+min_trust = 0.6
+allowed_src = ["user_verified", "tool_result"]
+```
+
+Where the filter applies:
+
+| Read path | Effect of the filter |
+|---|---|
+| `ncp_get_context`; `ncp.api.get_context`, `run`, `stream` | Filters retrieved chunks, edge-expanded neighbors, recent-turn references and the cold-start summary. Named skills that fail are reported missing. |
+| `ncp_fetch`, `ncp_recall` | Filters the results. |
+| `ncp_skill` (`get`, `list`, `recall`) | A skill whose manifest fails is not found or not listed. |
+| `ncp_lookup_memo`, and memo reuse in `run` / `stream` | The memo is used only if every source chunk it references exists and passes. A memo with no source chunks is rejected. |
+| `ncp_explain_chunk`, `ncp.api.explain_chunk`, `ncp explain --chunk <id> --context-policy <name>` | Rejected chunks are reported as missing. |
+
+Things that follow from these rules:
+
+- With `allowed_src` set, skills are visible only if the list includes `skill_ref`.
+- Recent-turn references are read as `src = "subcon_retrieved"` with trust `0.7`, and the cold-start
+  summary as `synthesis` with trust `0.7`. An `allowed_src` or `min_trust` that excludes those
+  values drops them, and so does `require_verified`.
+
+**The filter is not an authorization boundary on its own.** The caller chooses the policy, and a
+request that names none is not filtered. To restrict what a caller can reach, use
+`[principals]` (see "Principals" in [the HTTP API](./NCP_HTTP_API.md)).
 
 ## Precedence
 
@@ -104,9 +155,8 @@ adaptive_budget_floor_tokens = 300
 adaptive_budget_ceiling_tokens = 2000
 ```
 
-An evidence-oriented *tuning* example. It only widens graph expansion and fan-in reduction; it is
-**not** an authorization, provenance, signature or minimum-trust guarantee (source-layer
-allowlists and minimum trust need retrieval integration first):
+An evidence-oriented *tuning* example. It only widens graph expansion and fan-in reduction, and
+filters nothing. To require a source or a minimum trust, add an [access filter](#access-filters):
 
 ```toml
 [context_policies.evidence-tuned-v1]
@@ -151,6 +201,10 @@ What a selected policy changes for that request only:
 - The `ncp_get_context` response (and the streamed `handler_result`) carries a `context_policy`
   block: `name`, `version`, `sha256`, `max_tokens_cap`, and `max_tokens_capped_from` when the
   request's `max_tokens` was lowered.
+- The policy's `access` filter applies, as described above. On `ncp_fetch`, `ncp_recall`,
+  `ncp_skill`, `ncp_lookup_memo` and the explain calls, only the access filter applies; the
+  retrieval, budget and distillation overrides do not. Pass `context_policy` on each of those
+  calls: naming it on `ncp_get_context` does not carry over.
 
 Errors: an unknown name raises `UnknownContextPolicyError`, an invalid definition or an
 out-of-bounds resolved budget raises `ContextPolicyError` (both `ValueError`s; over MCP they are
@@ -159,11 +213,10 @@ loaded config is rejected.
 
 ## Not covered
 
-- Only context assembly consults a policy. `ncp_fetch`, decision packets, memoization,
-  skill-cache reads and whispers ignore it.
-- Policies tune retrieval; they are not an authorization, provenance or minimum-trust boundary.
-  Before any such claim, every read path above needs auditing, and a minimum-trust gate is not
-  the same as reweighting trust in ranking.
+- Whispers, decision reads and decision packets, `ncp_overview`, the task ledger, ontology
+  enrichment (including the paths appended to `ncp_get_context`) and writes do not consult a
+  policy.
+- Access filters are not authorization: see [Access filters](#access-filters).
 - There is no deployment-wide default policy; each request must name one.
-- The policy hash identifies the policy definition, not effective deployment behavior; request
-  explanations should eventually report both.
+- The policy hash identifies the policy definition, access rules included, not effective
+  deployment behavior; request explanations should eventually report both.

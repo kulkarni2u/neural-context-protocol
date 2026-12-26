@@ -354,6 +354,25 @@ written_at_drift: float — drift level reported when this memory was written
 
 The effect: each agent receives context ranked by how much it should believe it, not just by recency.
 
+**Trust rules on writes** (unreleased, after 1.9.7):
+
+- A write that is not `src="user_verified"` cannot replace a `user_verified` chunk, through `supersedes` or a `supersedes` edge. Both chunks stay current, and `ncp_write_memory` records a `contradicts` edge and returns `supersede_refused`.
+- A derived chunk (`caused_by` / `derived_from`) cannot carry more `base_trust` than its sources, or be `global` when a source is pipeline-scoped. A `user_verified` chunk keeps its own trust and scope.
+
+**Provenance and access rules** (unreleased, after 1.9.7). `ncp_explain_chunk`, `ncp.api.explain_chunk` and `ncp explain --chunk <id>` give a read-only walk of where one chunk came from. A named context policy can also filter chunks before ranking:
+
+```toml
+[context_policies.reviewed]
+version = 1
+
+[context_policies.reviewed.access]
+pipelines = ["release-42"]
+min_trust = 0.6
+allowed_src = ["user_verified", "tool_result"]
+```
+
+The filter (which also supports `require_verified`) applies only to requests that name the policy with `context_policy`, so it is not an authorization boundary on its own; use `[principals]` for that. Chunks it rejects show up as missing in provenance walks. See [context policies](./docs/NCP_CONTEXT_POLICY.md).
+
 Per-chunk trust is only half the story. Trust on the bus also attaches to *who wrote it* — see agent identity and reputation below.
 
 -----
@@ -688,6 +707,7 @@ ncp_record_decision  — capture a decision trace, and a typed DecisionRecord wh
 ncp_get_decision     — read one typed decision by id
 ncp_compile_decision_query — compile a bounded decision packet for any decision backend
 ncp_record_outcome   — attach outcome feedback to chunks, turns, or a decision
+ncp_explain_chunk    — read-only provenance walk for one chunk (unreleased; full profile)
 ncp_lookup_memo      — check for reusable completed work by signature
 ncp_record_memo      — store reusable completed work by signature
 ncp_wait_whispers    — block until a whisper is queued for this agent (peeks, never drains)
@@ -733,6 +753,13 @@ for piece in ncp.stream(agent=fixer, turn="..."):  # streamed variant
 
 The coordination functions live on `ncp.api`: `wait_whispers` and `subscribe` (push delivery), `create_task`, `claim_task`, `heartbeat_task`, `release_task`, `complete_task`, `cancel_task`, `get_task` and `list_tasks` (task ledger, synchronous stores), and `overview`. They return the same results as the matching MCP tools.
 
+Unreleased additions (after 1.9.7):
+
+- `explain_chunk` walks one chunk's provenance.
+- `watch_tasks` blocks until a ledger task you created has progress or has ended.
+- `async_task_loop` is a reference Claude Messages API loop that runs ledger tasks as async tool calls. It needs `[tasks].enabled = true`, a synchronous store and the `async-tools` extra (`pip install -e '.[async-tools]'` from a source checkout). See [the async tools guide](./docs/NCP_ASYNC_TOOLS.md).
+- `write_memory(..., allow_duplicate=True)` skips the near-duplicate check, for records that must exist once per event.
+
 -----
 
 ## Storage tiers
@@ -771,7 +798,7 @@ ncp serve --host 127.0.0.1 --port 4242 --cwd /path/to/project
 ncp status      # store and activity metrics
 ncp doctor      # check config, store, migrations, server, agent auth headers and extras (--json)
 ncp cost        # token and USD rollups
-ncp explain     # human-readable runtime summary
+ncp explain     # human-readable runtime summary (--chunk <id> for one chunk's provenance; unreleased)
 ncp viz         # pipeline visualization
 ncp graph       # export typed chunk relationships as JSON or Graphviz DOT
 ncp trust-drift # trust-drift observability: rising, falling, and feedback summary
@@ -877,6 +904,7 @@ ncp explain --cwd /path/to/project
 | `[budget]`       | Context token budget, per-pressure chunk/whisper caps (default → high → critical) and `estimate_margin` (1.0; 0.9 reserves 10%, opt-in) |
 | `[pipeline]`     | Working-set size and GC (`max_working_chunks`, `gc_threshold`, default TTL); eviction is lowest trust/recency first and never removes `user_verified` chunks |
 | `[whispers]`     | Whisper TTL, max per drain, and `min_confidence` to deliver                                |
+| `[context_policies.<name>]` | Named per-request overrides of retrieval, budget and distillation settings, plus an `access` filter (unreleased) |
 | `[retrieval]`    | Signal weights, `generation_penalty_base`, `edge_expansion`, rerank, trust propagation, `diversity_lambda` (1.0; MMR is opt-in), `reduce_fanin_enabled` and `reduce_fanin_auto_min_writers` (3), `fit_swap_enabled` |
 | `[embedding]`    | Semantic vector retrieval — on by default (local, no API key); provider, model, graceful lexical-only fallback if `fastembed` is absent |
 | `[reputation]`   | Beta-reputation `gain`, `forget`, `confidence_k`                                           |
