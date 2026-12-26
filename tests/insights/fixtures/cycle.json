@@ -1,0 +1,16 @@
+{
+  "schema_version": "v1",
+  "graph": "cycle",
+  "scope_id": "pipe_cycle",
+  "policy_revision": "pol-v1",
+  "as_of": "2026-12-25T12:00:00+00:00",
+  "nodes": [
+    {"id": "cyc_a", "source_event": "evt_cyc_a", "parent_ids": ["cyc_b"]},
+    {"id": "cyc_b", "source_event": "evt_cyc_b", "parent_ids": ["cyc_a"]}
+  ],
+  "expected": {
+    "status": "UNKNOWN",
+    "incomplete": true,
+    "reason": "cycle_detected"
+  }
+}

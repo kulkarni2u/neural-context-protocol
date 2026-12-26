@@ -1,0 +1,741 @@
+"""Read-only snapshot capture, async-to-immutable record loading, and boundary guards.
+
+Follows NCP integration rules:
+- Uses ``AccessFilter`` from ``ncp.context_policy`` and passes both
+  ``access_filter`` and ``visible_pipelines`` to ``ncp.provenance.explain_chunk``.
+- For async stores (``AsyncPgvectorStore``), awaits authorized reads into
+  immutable records and runs synchronous ``explain_chunk`` analysis over those
+  in-memory records without ever invoking a blocking driver in the event loop.
+- Keeps raw text out of exported reports, invalidates cached results when the
+  access boundary changes, and rechecks access before exporting.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+from typing import Any
+
+from ncp.context_policy import AccessFilter
+from ncp.insights.models import (
+    InsightScope,
+    Observation,
+    Outcome,
+    PolicyContextError,
+    Snapshot,
+    SnapshotValidationError,
+    TaskInfo,
+    ensure_utc_datetime,
+)
+from ncp.stores.graph import parse_supersedes_ids
+from ncp.types import ChunkEdge, ChunkSource, SubconsciousChunk
+
+_FORBIDDEN_RAW_TEXT_KEYS: frozenset[str] = frozenset(
+    {"content", "raw_text", "raw_prompt", "prompt_text", "chunk_text"}
+)
+_VALID_CHUNK_SOURCES: frozenset[str] = frozenset(
+    {"user_verified", "tool_result", "agent_inferred", "synthesis", "subcon_retrieved", "skill_ref"}
+)
+
+
+def _safe_src(value: object) -> ChunkSource:
+    if isinstance(value, str) and value in _VALID_CHUNK_SOURCES:
+        return value  # type: ignore[return-value]
+    return "tool_result"
+
+
+def _parse_chunk_metadata(chunk: SubconsciousChunk) -> dict[str, Any]:
+    """Extract structured non-text insight metadata encoded in chunk conditions/refs."""
+    meta: dict[str, Any] = {}
+    for cond in chunk.conditions:
+        if ":" not in cond:
+            continue
+        k, v = cond.split(":", 1)
+        if k in {"source_event", "provider", "key", "claim_id", "revision", "value_digest", "dissent_from"} and v:
+            meta[k] = v
+    if "source_event" not in meta and chunk.conscious_hash:
+        meta["source_event"] = chunk.conscious_hash
+    if "provider" not in meta and chunk.written_by:
+        meta["provider"] = chunk.written_by
+    return meta
+
+
+def chunk_to_observation(
+    chunk: SubconsciousChunk,
+    *,
+    tombstoned: bool = False,
+    aliased_to: str | None = None,
+    contradicted_by: Sequence[str] = (),
+    observed_at: datetime | None = None,
+    derivation_depth: int = 0,
+) -> Observation:
+    """Convert a ``SubconsciousChunk`` into an immutable ``Observation`` without raw text."""
+    meta = _parse_chunk_metadata(chunk)
+    parent_ids: list[str] = []
+    if chunk.caused_by:
+        parent_ids.append(chunk.caused_by)
+    if chunk.evidence_id:
+        parent_ids.append(chunk.evidence_id)
+    if chunk.raw_ref:
+        parent_ids.append(chunk.raw_ref)
+    for sup in parse_supersedes_ids(chunk.supersedes):
+        parent_ids.append(sup)
+    for ref in chunk.source_refs:
+        if ref:
+            parent_ids.append(ref)
+    dedup_parents = tuple(dict.fromkeys(p for p in parent_ids if p and p != chunk.chunk_id))
+
+    obs_ts = observed_at
+    if obs_ts is None:
+        if chunk.valid_from is not None:
+            obs_ts = datetime.fromtimestamp(float(chunk.valid_from), tz=timezone.utc)
+        else:
+            obs_ts = datetime.now(timezone.utc)
+
+    digest = meta.get("value_digest") or hashlib.sha256(chunk.content.encode("utf-8")).hexdigest()[:16]
+    return Observation(
+        id=chunk.chunk_id,
+        revision=str(meta.get("revision") or chunk.generation + 1),
+        source_event=meta.get("source_event"),
+        parent_ids=dedup_parents,
+        observed_at=obs_ts,
+        pipeline_id=chunk.pipeline_id,
+        scope=chunk.scope,
+        scope_id=chunk.pipeline_id or ("global" if chunk.scope == "global" else None),
+        provider=meta.get("provider"),
+        src=chunk.src,
+        base_trust=float(chunk.base_trust),
+        verified=bool(chunk.verified),
+        claim_id=meta.get("claim_id"),
+        key=meta.get("key"),
+        value_digest=digest,
+        valid_from=datetime.fromtimestamp(float(chunk.valid_from), tz=timezone.utc)
+        if chunk.valid_from is not None
+        else None,
+        valid_to=datetime.fromtimestamp(float(chunk.valid_to), tz=timezone.utc)
+        if chunk.valid_to is not None
+        else None,
+        expiry=datetime.fromtimestamp(float(chunk.expiry), tz=timezone.utc)
+        if chunk.expiry is not None
+        else None,
+        superseded_by=chunk.superseded_by,
+        aliased_to=aliased_to,
+        contradicted_by=tuple(sorted(set(contradicted_by))),
+        dissent_from=meta.get("dissent_from"),
+        tombstoned=tombstoned,
+        derivation_depth=derivation_depth,
+        documented_independence=bool(meta.get("source_event")),
+    )
+
+
+def observation_to_chunk(obs: Observation) -> SubconsciousChunk:
+    """Project an ``Observation`` into a minimal ``SubconsciousChunk`` for ``explain_chunk``.
+
+    Never injects raw prose; uses an opaque structural placeholder.
+    """
+    conditions: list[str] = []
+    if obs.source_event:
+        conditions.append(f"source_event:{obs.source_event}")
+    if obs.provider:
+        conditions.append(f"provider:{obs.provider}")
+    if obs.key:
+        conditions.append(f"key:{obs.key}")
+    if obs.claim_id:
+        conditions.append(f"claim_id:{obs.claim_id}")
+    if obs.dissent_from:
+        conditions.append(f"dissent_from:{obs.dissent_from}")
+    conditions.append(f"revision:{obs.revision}")
+
+    caused_by = obs.parent_ids[0] if obs.parent_ids else None
+    source_refs = list(obs.parent_ids[1:]) if len(obs.parent_ids) > 1 else []
+    expiry_epoch = obs.expiry.timestamp() if obs.expiry is not None else None
+    valid_from_epoch = obs.valid_from.timestamp() if obs.valid_from is not None else obs.observed_at.timestamp()
+    valid_to_epoch = obs.valid_to.timestamp() if obs.valid_to is not None else None
+
+    return SubconsciousChunk(
+        chunk_id=obs.id,
+        layer="semantic",
+        content=f"[redacted:{obs.id}:rev={obs.revision}]",
+        src=obs.src,
+        written_by=obs.provider or "unknown",
+        caused_by=caused_by,
+        conscious_hash=obs.source_event,
+        base_trust=obs.base_trust,
+        conditions=conditions,
+        expiry=expiry_epoch,
+        pipeline_id=obs.pipeline_id or (obs.scope_id if obs.scope == "pipeline" else None),
+        scope=obs.scope,
+        zone="working",
+        source_refs=source_refs,
+        valid_from=valid_from_epoch,
+        valid_to=valid_to_epoch,
+        superseded_by=obs.superseded_by,
+        verified=obs.verified,
+    )
+
+
+class ImmutableRecordStore:
+    """In-memory, read-only ``BaseStore`` surface for pure ``explain_chunk`` execution.
+
+    Holds frozen copies of chunk records, alias mappings, and typed edges so
+    both synthetic ``Observation`` snapshots and awaited ``AsyncPgvectorStore``
+    reads execute ``ncp.provenance.explain_chunk`` synchronously without I/O.
+    """
+
+    def __init__(
+        self,
+        *,
+        records: Mapping[str, Mapping[str, Any]],
+        aliases: Mapping[str, str],
+        edges: Sequence[ChunkEdge],
+        observations: Mapping[str, Observation] | None = None,
+    ) -> None:
+        self._records: dict[str, dict[str, Any]] = {
+            cid: {"chunk": rec.get("chunk"), "tombstoned": bool(rec.get("tombstoned", False))}
+            for cid, rec in records.items()
+        }
+        self._aliases: dict[str, str] = dict(aliases)
+        self._edges: tuple[ChunkEdge, ...] = tuple(edges)
+        self._observations: dict[str, Observation] = dict(observations or {})
+
+    @classmethod
+    def from_observations(
+        cls,
+        observations: Sequence[Observation],
+        *,
+        extra_edges: Sequence[ChunkEdge] = (),
+        extra_aliases: Mapping[str, str] = (),  # type: ignore[assignment]
+    ) -> "ImmutableRecordStore":
+        records: dict[str, dict[str, Any]] = {}
+        aliases: dict[str, str] = dict(extra_aliases) if isinstance(extra_aliases, Mapping) else {}
+        edges: list[ChunkEdge] = list(extra_edges)
+        obs_map: dict[str, Observation] = {}
+        seen_edges: set[tuple[str, str, str]] = {
+            (e.src_chunk_id, e.dst_chunk_id, e.edge_type) for e in edges
+        }
+
+        for obs in observations:
+            obs_map[obs.id] = obs
+            if obs.aliased_to:
+                aliases[obs.id] = obs.aliased_to
+                # Merged loser has no live chunk row when aliased away unless explicit
+                if obs.tombstoned:
+                    records[obs.id] = {"chunk": None, "tombstoned": True}
+                    continue
+            chunk = observation_to_chunk(obs)
+            records[obs.id] = {"chunk": None if obs.tombstoned else chunk, "tombstoned": obs.tombstoned}
+            for parent_id in obs.parent_ids:
+                if parent_id != obs.id:
+                    key = (obs.id, parent_id, "derived_from")
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        edges.append(
+                            ChunkEdge(
+                                src_chunk_id=obs.id,
+                                dst_chunk_id=parent_id,
+                                edge_type="derived_from",
+                                created_by=obs.provider or "snapshot",
+                            )
+                        )
+            for contra_id in obs.contradicted_by:
+                if contra_id != obs.id:
+                    key = (contra_id, obs.id, "contradicts")
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        edges.append(
+                            ChunkEdge(
+                                src_chunk_id=contra_id,
+                                dst_chunk_id=obs.id,
+                                edge_type="contradicts",
+                                created_by="snapshot",
+                            )
+                        )
+            if obs.dissent_from and obs.dissent_from != obs.id:
+                key = (obs.id, obs.dissent_from, "contradicts")
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    edges.append(
+                        ChunkEdge(
+                            src_chunk_id=obs.id,
+                            dst_chunk_id=obs.dissent_from,
+                            edge_type="contradicts",
+                            created_by=obs.provider or "snapshot",
+                        )
+                    )
+
+        return cls(records=records, aliases=aliases, edges=edges, observations=obs_map)
+
+    def get_observation(self, chunk_id: str) -> Observation | None:
+        return self._observations.get(chunk_id)
+
+    def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        return {cid: dict(self._records[cid]) for cid in ids if cid in self._records}
+
+    def get_chunks_by_ids(
+        self, ids: Sequence[str], *, as_of: float | None = None
+    ) -> list[SubconsciousChunk]:
+        out: list[SubconsciousChunk] = []
+        for cid in ids:
+            rec = self._records.get(cid)
+            if not rec or rec.get("tombstoned"):
+                continue
+            chunk = rec.get("chunk")
+            if chunk is None:
+                continue
+            if as_of is not None and chunk.valid_to is not None and float(chunk.valid_to) <= as_of:
+                continue
+            out.append(chunk)
+        return out
+
+    def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        frontier = list(ids)
+        seen: set[str] = set()
+        while frontier:
+            nxt: list[str] = []
+            for cid in frontier:
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                target = self._aliases.get(cid)
+                if target and target != cid:
+                    out[cid] = target
+                    if target not in seen:
+                        nxt.append(target)
+            frontier = nxt
+        return out
+
+    def get_chunk_edges(
+        self,
+        chunk_ids: Sequence[str],
+        *,
+        edge_types: Sequence[str] | None = None,
+        direction: str = "out",
+        limit: int | None = 200,
+    ) -> list[ChunkEdge]:
+        id_set = set(chunk_ids)
+        type_set = set(edge_types) if edge_types else None
+        matched: list[ChunkEdge] = []
+        for edge in self._edges:
+            if type_set is not None and edge.edge_type not in type_set:
+                continue
+            if direction == "out" and edge.src_chunk_id in id_set:
+                matched.append(edge)
+            elif direction == "in" and edge.dst_chunk_id in id_set:
+                matched.append(edge)
+            elif direction == "both" and (edge.src_chunk_id in id_set or edge.dst_chunk_id in id_set):
+                matched.append(edge)
+        if limit is not None:
+            return matched[: max(0, int(limit))]
+        return matched
+
+
+async def load_store_records_async(
+    store: Any,
+    seed_ids: Sequence[str],
+    *,
+    max_depth: int = 8,
+) -> ImmutableRecordStore:
+    """Await async store provenance reads into an immutable in-memory store.
+
+    Never invokes any blocking DB driver in the event loop. Works with
+    ``AsyncPgvectorStore`` or any store exposing ``async_get_chunk_records_by_ids``,
+    ``async_get_chunk_aliases_for``, and ``async_get_chunk_edges``.
+    """
+    records: dict[str, dict[str, Any]] = {}
+    aliases: dict[str, str] = {}
+    edges: list[ChunkEdge] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+    visited: set[str] = set()
+    queue: deque[tuple[str, int]] = deque((cid, 0) for cid in dict.fromkeys(seed_ids) if cid)
+    enqueued: set[str] = {cid for cid, _ in queue}
+
+    while queue:
+        level_items: list[tuple[str, int]] = []
+        level_depth = queue[0][1]
+        while queue and queue[0][1] == level_depth:
+            cid, depth = queue.popleft()
+            if cid in visited:
+                continue
+            visited.add(cid)
+            level_items.append((cid, depth))
+        if not level_items:
+            continue
+
+        batch_ids = [cid for cid, _ in level_items]
+        batch_records = await store.async_get_chunk_records_by_ids(batch_ids)
+        batch_aliases = await store.async_get_chunk_aliases_for(batch_ids)
+        records.update(batch_records)
+        aliases.update(batch_aliases)
+
+        edge_limit = max(200, len(batch_ids) * 50)
+        out_edges = await store.async_get_chunk_edges(batch_ids, direction="out", limit=edge_limit)
+        in_contra = await store.async_get_chunk_edges(
+            batch_ids, edge_types=["contradicts"], direction="in", limit=edge_limit
+        )
+        for edge in (*out_edges, *in_contra):
+            key = (edge.src_chunk_id, edge.dst_chunk_id, edge.edge_type)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                edges.append(edge)
+
+        # Hydrate alias targets and contradicts neighbor chunks for AccessFilter checks.
+        alias_targets = sorted({t for t in batch_aliases.values() if t and t not in records})
+        contra_neighbors = sorted(
+            {
+                e.src_chunk_id if e.dst_chunk_id in batch_ids else e.dst_chunk_id
+                for e in (*out_edges, *in_contra)
+                if e.edge_type == "contradicts"
+            }
+            - records.keys()
+        )
+        extra_ids = sorted(set(alias_targets) | set(contra_neighbors))
+        if extra_ids:
+            records.update(await store.async_get_chunk_records_by_ids(extra_ids))
+
+        out_by_src: dict[str, list[ChunkEdge]] = {}
+        for edge in out_edges:
+            out_by_src.setdefault(edge.src_chunk_id, []).append(edge)
+
+        for cid, depth in level_items:
+            aliased_to = batch_aliases.get(cid)
+            rec = batch_records.get(cid)
+            chunk: SubconsciousChunk | None = rec.get("chunk") if rec else None
+            if chunk is None:
+                if aliased_to and aliased_to not in enqueued:
+                    enqueued.add(aliased_to)
+                    queue.appendleft((aliased_to, depth))
+                continue
+
+            next_ids: list[str] = []
+            if aliased_to:
+                next_ids.append(aliased_to)
+            if chunk.caused_by:
+                next_ids.append(chunk.caused_by)
+            if chunk.evidence_id:
+                next_ids.append(chunk.evidence_id)
+            if chunk.raw_ref:
+                next_ids.append(chunk.raw_ref)
+            next_ids.extend(parse_supersedes_ids(chunk.supersedes))
+            next_ids.extend(chunk.source_refs)
+            for edge in out_by_src.get(cid, ()):
+                next_ids.append(edge.dst_chunk_id)
+
+            if depth < max_depth:
+                for dst in next_ids:
+                    if dst and dst != cid and dst not in enqueued:
+                        enqueued.add(dst)
+                        queue.append((dst, depth + 1))
+
+    return ImmutableRecordStore(records=records, aliases=aliases, edges=edges)
+
+
+def _validate_policy_args(
+    *,
+    scope_id: str,
+    policy_revision: str,
+    as_of: object,
+) -> datetime:
+    if not scope_id or not isinstance(scope_id, str) or not scope_id.strip():
+        raise PolicyContextError("Missing policy context: scope_id is required")
+    if not policy_revision or not isinstance(policy_revision, str) or not policy_revision.strip():
+        raise PolicyContextError("Missing policy context: policy_revision is required")
+    return ensure_utc_datetime(as_of, "as_of")
+
+
+def capture_snapshot_sync(
+    store: Any,
+    *,
+    scope_id: str,
+    policy_revision: str,
+    as_of: object,
+    turn_id: str = "snapshot_turn",
+    task_class: str = "analysis",
+    access_filter: AccessFilter | None = None,
+    visible_pipelines: Sequence[str] | None = None,
+    pipeline_id: str | None = None,
+    limit: int = 500,
+) -> Snapshot:
+    """Capture an immutable, policy-scoped ``Snapshot`` v1 from a synchronous NCP store."""
+    as_of_dt = _validate_policy_args(scope_id=scope_id, policy_revision=policy_revision, as_of=as_of)
+    scope = InsightScope(
+        scope_id=scope_id,
+        policy_revision=policy_revision,
+        as_of=as_of_dt,
+        visible_pipelines=tuple(visible_pipelines) if visible_pipelines is not None else None,
+        access_filter=access_filter,
+    )
+
+    observations: list[Observation] = []
+    if hasattr(store, "list_chunks"):
+        page = store.list_chunks(pipeline_id=pipeline_id, limit=limit, offset=0)
+        chunk_dicts = page.get("chunks", []) if isinstance(page, Mapping) else []
+        ids = [str(item["chunk_id"]) for item in chunk_dicts if isinstance(item, Mapping) and item.get("chunk_id")]
+        records = store.get_chunk_records_by_ids(ids) if ids else {}
+        aliases = store.get_chunk_aliases_for(ids) if ids else {}
+        edges = store.get_chunk_edges(ids, edge_types=["contradicts"], direction="in", limit=max(200, len(ids) * 10)) if ids else []
+        contra_map: dict[str, list[str]] = {}
+        for edge in edges:
+            contra_map.setdefault(edge.dst_chunk_id, []).append(edge.src_chunk_id)
+
+        observations: list[Observation] = []
+        for cid in ids:
+            rec = records.get(cid)
+            if not rec or rec.get("chunk") is None:
+                continue
+            chunk: SubconsciousChunk = rec["chunk"]
+            if not scope.allows(
+                pipeline_id=chunk.pipeline_id,
+                scope=chunk.scope,
+                base_trust=chunk.base_trust,
+                verified=chunk.verified,
+                src=chunk.src,
+            ):
+                continue
+            observations.append(
+                chunk_to_observation(
+                    chunk,
+                    tombstoned=bool(rec.get("tombstoned", False)),
+                    aliased_to=aliases.get(cid),
+                    contradicted_by=contra_map.get(cid, ()),
+                    observed_at=as_of_dt,
+                )
+            )
+    else:
+        observations = []
+
+    raw_outcomes = store.list_outcomes(limit=limit) if hasattr(store, "list_outcomes") else []
+    outcomes = tuple(
+        Outcome(
+            outcome_id=str(getattr(o, "outcome_id", "")) or None,
+            task_id=str(getattr(o, "turn_id", None) or getattr(o, "outcome_id", "unknown_task")),
+            quality=1.0 if bool(getattr(o, "success", False)) else 0.0,
+            tokens=0,
+            model_family=str(getattr(o, "model", None) or "default"),
+            seed=0,
+            chunk_ids=tuple(str(c) for c in getattr(o, "chunk_ids", ())),
+            eval_source=str(getattr(o, "eval_source", "self_report")),
+        )
+        for o in raw_outcomes
+    )
+
+    tasks: list[TaskInfo] = []
+    if hasattr(store, "list_tasks"):
+        try:
+            for t in store.list_tasks(pipeline_id=pipeline_id, limit=min(50, limit)):
+                if scope.allows(pipeline_id=t.pipeline_id):
+                    tasks.append(
+                        TaskInfo(
+                            task_id=t.task_id,
+                            pipeline_id=t.pipeline_id,
+                            status=t.status if t.status in {"open", "claimed", "running", "done", "failed", "cancelled"} else "open",
+                            affected_ids=tuple(t.result_chunk_ids),
+                        )
+                    )
+        except Exception:
+            pass
+
+    return Snapshot(
+        scope_id=scope_id,
+        policy_revision=policy_revision,
+        as_of=as_of_dt,
+        turn_id=turn_id,
+        task_class=task_class,
+        visible_pipelines=scope.visible_pipelines,
+        access_filter=access_filter,
+        observations=tuple(observations),
+        outcomes=outcomes,
+        tasks=tuple(tasks),
+    )
+
+
+async def capture_snapshot_async(
+    store: Any,
+    *,
+    scope_id: str,
+    policy_revision: str,
+    as_of: object,
+    turn_id: str = "snapshot_turn",
+    task_class: str = "analysis",
+    access_filter: AccessFilter | None = None,
+    visible_pipelines: Sequence[str] | None = None,
+    pipeline_id: str | None = None,
+    seed_ids: Sequence[str] = (),
+    limit: int = 500,
+) -> Snapshot:
+    """Capture an immutable, policy-scoped ``Snapshot`` v1 from an async store.
+
+    Awaits ``async_graph_data``, ``async_get_chunk_records_by_ids``,
+    ``async_get_chunk_aliases_for``, ``async_get_chunk_edges``,
+    ``async_list_outcomes``, and ``async_list_tasks`` without calling any sync
+    DB driver.
+    """
+    as_of_dt = _validate_policy_args(scope_id=scope_id, policy_revision=policy_revision, as_of=as_of)
+    scope = InsightScope(
+        scope_id=scope_id,
+        policy_revision=policy_revision,
+        as_of=as_of_dt,
+        visible_pipelines=tuple(visible_pipelines) if visible_pipelines is not None else None,
+        access_filter=access_filter,
+    )
+
+    ids: list[str] = list(dict.fromkeys(str(cid) for cid in seed_ids if cid))
+    if not ids and hasattr(store, "async_graph_data"):
+        gdata = await store.async_graph_data(pipeline_id=pipeline_id, limit=limit, as_of=as_of_dt.timestamp())
+        for node in gdata.get("nodes", []):
+            if isinstance(node, Mapping) and node.get("chunk_id"):
+                ids.append(str(node["chunk_id"]))
+        ids = list(dict.fromkeys(ids))
+
+    records = await store.async_get_chunk_records_by_ids(ids) if ids else {}
+    aliases = await store.async_get_chunk_aliases_for(ids) if ids else {}
+    edges = (
+        await store.async_get_chunk_edges(
+            ids, edge_types=["contradicts"], direction="in", limit=max(200, len(ids) * 10)
+        )
+        if ids
+        else []
+    )
+    contra_map: dict[str, list[str]] = {}
+    for edge in edges:
+        contra_map.setdefault(edge.dst_chunk_id, []).append(edge.src_chunk_id)
+
+    observations: list[Observation] = []
+    for cid in ids:
+        rec = records.get(cid)
+        if not rec or rec.get("chunk") is None:
+            continue
+        chunk: SubconsciousChunk = rec["chunk"]
+        if not scope.allows(
+            pipeline_id=chunk.pipeline_id,
+            scope=chunk.scope,
+            base_trust=chunk.base_trust,
+            verified=chunk.verified,
+            src=chunk.src,
+        ):
+            continue
+        observations.append(
+            chunk_to_observation(
+                chunk,
+                tombstoned=bool(rec.get("tombstoned", False)),
+                aliased_to=aliases.get(cid),
+                contradicted_by=contra_map.get(cid, ()),
+                observed_at=as_of_dt,
+            )
+        )
+
+    raw_outcomes = await store.async_list_outcomes(limit=limit) if hasattr(store, "async_list_outcomes") else []
+    outcomes = tuple(
+        Outcome(
+            outcome_id=str(getattr(o, "outcome_id", "")) or None,
+            task_id=str(getattr(o, "turn_id", None) or getattr(o, "outcome_id", "unknown_task")),
+            quality=1.0 if bool(getattr(o, "success", False)) else 0.0,
+            tokens=0,
+            model_family=str(getattr(o, "model", None) or "default"),
+            seed=0,
+            chunk_ids=tuple(str(c) for c in getattr(o, "chunk_ids", ())),
+            eval_source=str(getattr(o, "eval_source", "self_report")),
+        )
+        for o in raw_outcomes
+    )
+
+    tasks: list[TaskInfo] = []
+    if hasattr(store, "async_list_tasks"):
+        try:
+            for t in await store.async_list_tasks(pipeline_id=pipeline_id, limit=min(50, limit)):
+                if scope.allows(pipeline_id=t.pipeline_id):
+                    tasks.append(
+                        TaskInfo(
+                            task_id=t.task_id,
+                            pipeline_id=t.pipeline_id,
+                            status=t.status if t.status in {"open", "claimed", "running", "done", "failed", "cancelled"} else "open",
+                            affected_ids=tuple(t.result_chunk_ids),
+                        )
+                    )
+        except Exception:
+            pass
+
+    return Snapshot(
+        scope_id=scope_id,
+        policy_revision=policy_revision,
+        as_of=as_of_dt,
+        turn_id=turn_id,
+        task_class=task_class,
+        visible_pipelines=scope.visible_pipelines,
+        access_filter=access_filter,
+        observations=tuple(observations),
+        outcomes=outcomes,
+        tasks=tuple(tasks),
+    )
+
+
+def assert_no_raw_text(payload: Any, *, path: str = "report") -> None:
+    """Verify recursively that no raw text fields leak into serialized reports."""
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            key_str = str(k)
+            if key_str in _FORBIDDEN_RAW_TEXT_KEYS and v is not None:
+                raise SnapshotValidationError(f"Raw text key {key_str!r} is not allowed in {path}")
+            assert_no_raw_text(v, path=f"{path}.{key_str}")
+    elif isinstance(payload, (list, tuple)):
+        for idx, item in enumerate(payload):
+            assert_no_raw_text(item, path=f"{path}[{idx}]")
+
+
+@dataclass
+class AccessCheckedCache:
+    """Boundary-aware cache that invalidates entries when access rules change."""
+
+    _entries: dict[str, tuple[str, Any]] = field(default_factory=dict)
+
+    def get(self, key: str, scope: InsightScope) -> Any | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        boundary, value = entry
+        if boundary != scope.boundary_hash:
+            # Access or policy changed: invalidate stale entry immediately.
+            self._entries.pop(key, None)
+            return None
+        return value
+
+    def put(self, key: str, scope: InsightScope, value: Any) -> None:
+        self._entries[key] = (scope.boundary_hash, value)
+
+    def invalidate_for_key(self, key: str) -> None:
+        self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+def recheck_access_before_export(
+    *,
+    scope: InsightScope,
+    current_scope: InsightScope | None = None,
+    exported_ids: Iterable[str] = (),
+    records: Mapping[str, Observation] | None = None,
+    payload: Mapping[str, Any] | None = None,
+) -> None:
+    """Recheck access boundary and raw-text exclusion immediately before exporting."""
+    effective = current_scope or scope
+    if effective.boundary_hash != scope.boundary_hash:
+        raise PolicyContextError(
+            "Access policy or filter changed since analysis; cached result invalidated"
+        )
+    if records is not None:
+        for cid in exported_ids:
+            obs = records.get(cid)
+            if obs is not None and not effective.allows(
+                pipeline_id=obs.pipeline_id,
+                scope=obs.scope,
+                base_trust=obs.base_trust,
+                verified=obs.verified,
+                src=obs.src,
+            ):
+                raise PolicyContextError(f"Export blocked: item {cid!r} is outside current access boundary")
+    if payload is not None:
+        assert_no_raw_text(payload)
