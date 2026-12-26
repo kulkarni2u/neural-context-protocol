@@ -18,7 +18,7 @@ result = guarded.apply(approval.approval_id, request_id="merge-42")
 ## Rules
 
 - A branch pins source revisions that are current when it is forked. Only its
-  owner and reviewers can see it.
+  owner can see it, and reviewers who can read all its sources and evidence.
 - An entry is `agent_inferred` or `synthesis`, within NCP's own trust ceiling.
   It cannot claim to be an observation or a human statement. It needs live
   `tool_result` or `user_verified` evidence before it can be proposed.
@@ -26,6 +26,10 @@ result = guarded.apply(approval.approval_id, request_id="merge-42")
   the conditions it was tested under.
 - The approver is a reviewer other than the proposer, and approves one digest:
   this content on this base. An approval lasts 24 hours.
+- A branch is promoted once. Several proposals may exist, but while one merge
+  is unfinished the others are refused, and after it they are `stale`.
+- Proposer, approver and caller all need access to the sources and evidence
+  when `apply` runs. Promoted chunks carry the proposer as `written_by`.
 
 ## Conflicts
 

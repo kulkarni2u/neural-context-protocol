@@ -112,7 +112,8 @@ Anyone who can open the sidecar file directly can read all of it.
   authors are as reliable as your writers.
 - Filtered search may move NCP's retrieval counters for items the wrapper then
   leaves out.
-- One host, one file. The audit table only grows.
+- One host, one file. The audit table only grows. The number of contracts,
+  impacts, branches and proposals is not capped, so limit who may write.
 - Retiring a contract and registering a new one binds it to current knowledge
   without evidence. Both steps are audited.
 

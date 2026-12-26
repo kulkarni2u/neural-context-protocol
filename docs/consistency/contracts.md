@@ -62,6 +62,9 @@ depends on it.
 - The event is a hint. The store is read again, and holds require the revision
   found there, so late or reordered events cannot bind anything to an outdated
   revision (`out_of_order` says when that happened).
+- An announcement alone holds nobody. If the overlay already handled the
+  current revision, `old_rev` must be an earlier version the store still has.
+  An event that is not followed up leaves the change to polling.
 - The same `change_id` with the same payload returns the recorded result.
   With another payload it is refused (`change_conflict`).
 - The walk follows registered required dependencies and `derived_from` edges
@@ -105,5 +108,5 @@ Not detected:
 
 - A source that changed and changed back between two polls.
 - A source whose parent was rewritten in place *before* the contract was
-  registered. If the parent was superseded, registering warns
+  registered or revalidated. If the parent was superseded, both warn
   `derived_from_superseded_source`.

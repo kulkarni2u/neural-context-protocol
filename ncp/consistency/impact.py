@@ -23,11 +23,13 @@ from ncp.consistency.access import (
     PrincipalDirectory, Scope, authorize, in_pipeline, require_text, require_token,
 )
 from ncp.consistency.clock import Clock
-from ncp.consistency.contracts import link, place_hold
+from ncp.consistency.contracts import link, place_hold, watch
 from ncp.consistency.errors import (
     ChangeConflict, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict,
 )
-from ncp.consistency.sources import SourceState, Sources, require_revision, token_head
+from ncp.consistency.sources import (
+    SourceState, Sources, require_revision, revision_token, token_head,
+)
 from ncp.consistency.state import Sidecar, digest, dumps
 
 FOLLOWED = "derived_from"
@@ -157,10 +159,7 @@ class ImpactEngine:
             now = self.clock.now()
             link(connection, scope, source_id, "item", dependent_id, "requires", required=required,
                  now=now, justification=justification)
-            connection.execute(
-                "INSERT INTO sources VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
-                (*scope.key, source_id, states[source_id].revision, now),
-            )
+            watch(connection, scope, [states[source_id]], now)
             self.state.audit(connection, scope, "dependency_added", "source", source_id,
                              reason=justification, dependent_id=dependent_id, required=required)
 
@@ -189,13 +188,14 @@ class ImpactEngine:
         current = self.sources.resolve(source, self._view(scope), now=self.clock.now())
         lineage = self.sources.lineage(current)
         current_revision = current.revision or f"{source}@{'0' * 16}"
-        walk = Walk(sorted(lineage), [], changed=current_revision != old_rev)
+        changed, in_place = self._assess(scope, lineage, current, current_revision, old_rev)
+        walk = Walk(sorted(lineage), [], changed=changed)
         if not current.available:
             walk.add_pending({"id": source, "reason": "source_unavailable"})
         if walk.changed:
             # Children of the new head were made from the new version, unless the
             # head was rewritten in place and is itself the old version.
-            fresh_head = current.available and token_head(old_rev) != current.chain[-1]
+            fresh_head = current.available and not in_place
             for chunk_id in sorted(lineage):
                 walk.visited[chunk_id] = current_revision
                 if not (fresh_head and chunk_id == current.chain[-1]):
@@ -222,11 +222,14 @@ class ImpactEngine:
                      current_revision, int(current_revision != new_rev),
                      "incomplete" if walk.frontier else "complete", walk.to_json(), now, now),
                 )
-                connection.execute(
-                    "INSERT INTO sources VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET"
-                    " revision=excluded.revision, checked_at=excluded.checked_at",
-                    (*scope.key, source, current.revision, now),
-                )
+                if walk.changed:
+                    # Only a walk may move the watermark: otherwise polling would
+                    # take a change nobody followed up for one already handled.
+                    connection.execute(
+                        "INSERT INTO sources VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET"
+                        " revision=excluded.revision, checked_at=excluded.checked_at",
+                        (*scope.key, source, current.revision, now),
+                    )
                 self.state.audit(connection, scope, "impact_recorded", "impact", change_id,
                                  to_state="incomplete" if walk.frontier else "complete",
                                  source_id=source, current_revision=current_revision,
@@ -234,6 +237,35 @@ class ImpactEngine:
         row = self._row(scope, change_id)
         assert row is not None
         return self._result(row, scope) if raced is None else self._replay(row, payload, scope)
+
+    def _assess(
+        self, scope: Scope, lineage: frozenset[str], current: SourceState, current_revision: str, old_rev: str
+    ) -> tuple[bool, bool]:
+        """Whether there is a change to follow up, and whether the head was rewritten in place.
+
+        An announcement alone does not hold anybody's contract. If every known
+        id of the source was last handled at the current revision, ``old_rev``
+        must be a version the store still has.
+        """
+        if current_revision == old_rev:
+            return False, False
+        with self.state.read() as connection:
+            rows = connection.execute(
+                "SELECT revision FROM sources WHERE principal_scope=? AND pipeline_id=?"
+                " AND source_id IN (SELECT value FROM json_each(?))", (*scope.key, dumps(sorted(lineage))),
+            ).fetchall()
+        handled = [row["revision"] for row in rows]
+        old_head = token_head(old_rev)
+        if handled and all(revision == current.revision for revision in handled):
+            record = self.sources.records([old_head]).get(old_head) if old_head in lineage else None
+            chunk = None if record is None else record.get("chunk")
+            if chunk is None or revision_token(chunk) != old_rev:
+                return False, False
+        head = current.chain[-1] if current.available else None
+        in_place = old_head == head or any(
+            r is not None and r != current.revision and token_head(r) == head for r in handled
+        )
+        return True, in_place
 
     def resume(self, change_id: str, scope: Scope, *, limits: WalkLimits | None = None) -> ImpactResult:
         """Continue a truncated walk from its saved frontier."""
@@ -291,6 +323,7 @@ class ImpactEngine:
 
     def watched(self, scope: Scope, *, after: str, limit: int) -> tuple[list[sqlite3.Row], str | None]:
         """One page of watched sources, and the cursor for the next page."""
+        authorize(self.directory, scope)
         with self.state.read() as connection:
             rows = connection.execute(
                 "SELECT source_id, revision, checked_at FROM sources WHERE principal_scope=? AND pipeline_id=?"
@@ -463,16 +496,21 @@ class ImpactEngine:
         if not grant.is_reviewer:
             mine = self._own_contracts(mine, scope)
             contracts &= mine
+        pending = [
+            p for p in walk.pending
+            if (p["id"] in seen if p["reason"] == "review_candidate"
+                else p["id"] in mine if p["reason"] == "optional_assumption" else True)
+        ]
+        if head not in seen:
+            # Hidden and missing sources give the same answer.
+            pending = [p for p in pending if p["id"] != row["source_id"]]
+            pending.append({"id": row["source_id"], "reason": "source_unavailable"})
         return ImpactResult(
             change_id=row["change_id"], impact_ref=row["impact_ref"], source_id=row["source_id"],
             current_revision=row["current_revision"] if head in seen else None,
             impacted_contracts=tuple(sorted(contracts)),
             affected_ids=tuple(sorted(affected)), affected_revisions=affected,
-            pending_checks=tuple(
-                p for p in walk.pending
-                if (p["id"] in seen if p["reason"] == "review_candidate"
-                    else p["id"] in mine if p["reason"] == "optional_assumption" else True)
-            ),
+            pending_checks=tuple(pending),
             incomplete=row["status"] == "incomplete", out_of_order=bool(row["out_of_order"]),
             replayed=replayed,
         )
@@ -489,6 +527,7 @@ class ImpactEngine:
         return {row["contract_id"] for row in rows}
 
     def incomplete(self, scope: Scope, *, limit: int = 100) -> Sequence[str]:
+        authorize(self.directory, scope)
         with self.state.read() as connection:
             rows = connection.execute(
                 "SELECT change_id FROM impacts WHERE principal_scope=? AND pipeline_id=?"

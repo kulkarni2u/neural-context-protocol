@@ -23,12 +23,12 @@ from ncp.consistency.access import (
     Grant, PrincipalDirectory, Scope, authorize, require_token,
 )
 from ncp.consistency.clock import Clock
-from ncp.consistency.contracts import link
+from ncp.consistency.contracts import link, watch
 from ncp.consistency.errors import (
     AccessDenied, EvidenceUnavailable, InvalidInput, NotFound, TransportDisabled,
 )
 from ncp.consistency.impact import Committed
-from ncp.consistency.sources import Sources, token_head
+from ncp.consistency.sources import Sources, SourceState, token_head
 from ncp.consistency.state import Sidecar, digest, dumps
 from ncp.types import AlertPayload, Whisper
 
@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 SENDER = "ncp_consistency"
 ALERT_CODE = "ncp_consistency_stale"
 MAX_SUBSCRIPTIONS = 500
+MAX_OWN_SUBSCRIPTIONS = 100
 # Warnings expired by one ``deliver_due`` call.
 MAX_EXPIRED = 200
 
@@ -189,11 +190,11 @@ class Notifier:
         if (source_id is None) == (entity_id is None):
             raise InvalidInput("subscribe to exactly one of source_id or entity_id")
         kind: Literal["source", "ontology"] = "ontology"
+        watched: list[SourceState] = []
         if source_id is not None:
             kind = "source"
             require_token(source_id, "source_id")
-            if not self._readable(source_id, scope, grant):
-                raise EvidenceUnavailable("source is not readable")
+            watched.append(self._read(source_id, scope, grant))
         else:
             _require_uuid(entity_id)
             if not relation_types or not 1 <= max_hops <= 5:
@@ -205,12 +206,14 @@ class Notifier:
             tuple(relation_types), max_hops,
         )
         with self.state.transaction() as connection:
-            active = connection.execute(
-                "SELECT count(*) FROM subscriptions WHERE principal_scope=? AND pipeline_id=? AND status='active'",
-                scope.key,
-            ).fetchone()[0]
-            if active >= MAX_SUBSCRIPTIONS:
-                raise InvalidInput(f"a pipeline holds at most {MAX_SUBSCRIPTIONS} active subscriptions")
+            active, own = connection.execute(
+                "SELECT count(*), coalesce(sum(principal=?), 0) FROM subscriptions WHERE principal_scope=?"
+                " AND pipeline_id=? AND status='active' AND expires_at>?", (scope.principal, *scope.key, now),
+            ).fetchone()
+            if own >= MAX_OWN_SUBSCRIPTIONS or active >= MAX_SUBSCRIPTIONS:
+                raise InvalidInput(f"at most {MAX_OWN_SUBSCRIPTIONS} active subscriptions per principal"
+                                   f" and {MAX_SUBSCRIPTIONS} per pipeline")
+            watch(connection, scope, watched, now)
             connection.execute(
                 "INSERT INTO subscriptions VALUES (?,?,?,?,?,?,?,'active',?,?)",
                 (*scope.key, subscription.subscription_id, scope.principal, kind,
@@ -239,9 +242,9 @@ class Notifier:
         """Say which ontology entity a source describes, so ontology subscriptions can match it."""
         grant = authorize(self.directory, scope)
         _require_uuid(entity_id)
-        if not self._readable(source_id, scope, grant):
-            raise EvidenceUnavailable("source is not readable")
+        described = self._read(source_id, scope, grant)
         with self.state.transaction() as connection:
+            watch(connection, scope, [described], self.clock.now())
             link(connection, scope, source_id, "entity", entity_id, "describes", required=False,
                  now=self.clock.now())
             self.state.audit(connection, scope, "source_described", "source", source_id, entity=entity_id)
@@ -539,6 +542,7 @@ class Notifier:
         return [dict(row) for row in rows]
 
     def backlog(self, scope: Scope) -> int:
+        authorize(self.directory, scope)
         with self.state.read() as connection:
             return int(connection.execute(
                 "SELECT count(*) FROM outbox WHERE principal_scope=? AND pipeline_id=?"
@@ -553,10 +557,13 @@ class Notifier:
         except AccessDenied:
             return None
 
-    def _readable(self, source_id: str, scope: Scope, grant: Grant) -> bool:
-        return self.sources.resolve(
+    def _read(self, source_id: str, scope: Scope, grant: Grant) -> SourceState:
+        current = self.sources.resolve(
             source_id, lambda c: grant.can_see(c, scope.pipeline_id), now=self.clock.now()
-        ).available
+        )
+        if not current.available:
+            raise EvidenceUnavailable("source is not readable")
+        return current
 
     def _may_hear(self, row: sqlite3.Row, scope: Scope, grant: Grant) -> bool:
         """False once the recipient's filter hides the source or its new version.

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from ncp.consistency import Assumption, ContractStatus, WalkLimits
-from ncp.consistency.errors import ChangeConflict, ImpactIncomplete
+from ncp.consistency.errors import AccessDenied, ChangeConflict, ImpactIncomplete
 from ncp.context_policy import AccessFilter
 
 WEEK = 7 * 86400.0
@@ -456,3 +456,86 @@ def test_hidden_chunks_are_left_out_of_affected_ids(world: Any) -> None:
     # The stored impact is complete; only the view is filtered.
     mine = world.as_("alice").ingest("c1", "s", old, new)
     assert sorted(mine.affected_ids) == ["open", "s", "secret"]
+
+
+# -- announcements that do not match the store -------------------------------
+
+
+def test_an_announcement_that_is_not_followed_up_leaves_the_change_to_polling(world: Any) -> None:
+    """Early, swapped or reordered: old_rev is already the current revision."""
+    world.write("p", "one")
+    world.write("c", "derived")
+    world.edge("c", "p")
+    contract = _contract(world, "c")
+    before = world.revision("p")
+    world.replace("p", "p2", "two")
+    now = world.revision("p")
+    result = world.as_("bob").ingest("swapped", "p", now, before)
+    assert result.impacted_contracts == ()
+    assert ("announced_revision_not_observed" in {p["reason"] for p in result.pending_checks})
+    world.as_("bob").poll()
+    assert _status(world, contract) is ContractStatus.STALE
+
+
+def test_a_made_up_old_revision_holds_nobody(world: Any) -> None:
+    world.write("p", "one")
+    world.write("c", "derived")
+    world.edge("c", "p")
+    contract = _contract(world, "c")
+    world.as_("alice").subscribe(role="r", expires_at=world.clock.now() + WEEK, source_id="p")
+    for number, forged in enumerate(("p@" + "0" * 16, "gone@" + "1" * 16)):
+        world.as_("bob").ingest(f"forged{number}", "p", forged, world.revision("p"))
+    assert _status(world, contract) is ContractStatus.VALID
+    assert world.rows("holds") == [] and world.rows("outbox") == []
+
+
+def test_a_wrong_old_revision_does_not_hide_an_in_place_rewrite(world: Any) -> None:
+    """The head was rewritten in place, but the event names the version before it."""
+    world.write("p", "one")
+    first = world.revision("p")
+    world.replace("p", "p2", "two")
+    world.write("c", "derived from two")
+    world.edge("c", "p2")
+    contract = _contract(world, "c")
+    world.write("p2", "three", supersedes="p")
+    world.as_("rita").ingest("late", "p2", first, world.revision("p2"))
+    world.as_("rita").poll()
+    assert _status(world, contract) is ContractStatus.STALE
+
+
+def test_a_late_event_about_a_real_earlier_version_still_counts(world: Any) -> None:
+    world.write("p", "one")
+    first = world.revision("p")
+    world.write("c", "derived from one")
+    world.edge("c", "p")
+    world.replace("p", "p2", "two")
+    contract = _contract(world, "c")  # registers with a warning: its parent was replaced
+    world.as_("rita").ingest("late", "p", first, world.revision("p"))
+    assert _held(world) == {contract}
+
+
+def test_a_subscribed_source_is_polled_without_any_contract(world: Any) -> None:
+    world.write("p", "one")
+    world.as_("alice").subscribe(role="owner", expires_at=world.clock.now() + WEEK, source_id="p")
+    world.replace("p", "p2", "two")
+    world.as_("rita").poll()
+    assert [o["recipient"] for o in world.rows("outbox")] == ["alice"]
+
+
+def test_missing_and_hidden_sources_give_the_same_answer(world: Any) -> None:
+    world.write("secret", "restricted", base_trust=0.3)
+    world.grant("bob", access_filter=AccessFilter(min_trust=0.5))
+    answers = []
+    for source in ("secret", "missing"):
+        result = world.as_("bob").ingest(f"c-{source}", source, f"{source}@" + "0" * 15 + "1", f"{source}@" + "f" * 16)
+        shown = result.to_dict()
+        answers.append([shown["current_revision"], shown["affected_ids"], shown["out_of_order"],
+                        [p["reason"] for p in shown["pending_checks"]]])
+    assert answers[0] == answers[1]
+
+
+def test_listing_unfinished_walks_needs_access(world: Any) -> None:
+    api = world.as_("bob")
+    world.directory.revoke("team", "bob")
+    with pytest.raises(AccessDenied):
+        api.impacts.incomplete(api.scope)

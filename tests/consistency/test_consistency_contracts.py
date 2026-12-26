@@ -548,3 +548,19 @@ def test_one_change_seen_by_poll_and_validate_opens_one_hold(world: Any) -> None
     alice.poll()
     assert alice.validate(contract.contract_id, 2).contract_revision == 2
     assert len(alice.open_holds(contract.contract_id)) == 1
+
+
+def test_revalidation_watches_what_the_new_version_was_derived_from(world: Any) -> None:
+    world.write("src", "one")
+    alice = world.as_("alice")
+    contract = alice.register("task", [Assumption("a", "src")], world.clock.now() + 3600)
+    world.write("q", "a new upstream")
+    world.replace("src", "src2", "two")
+    world.edge("src2", "q")
+    alice.poll()
+    world.evidence("ev", world.revision("src"))
+    good = alice.revalidate(contract.contract_id, 2, ["ev"])
+    assert good.valid
+    world.write("q", "the upstream, rewritten")
+    alice.poll()
+    assert alice.validate(contract.contract_id, good.contract_revision).status is ContractStatus.STALE

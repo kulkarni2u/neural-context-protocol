@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
@@ -208,15 +208,9 @@ class ContractRegistry:
             grant = authorize(self.directory, scope)
             seq = self._impact_seq(scope)
             captured, warnings, states = self._capture(items, scope, grant)
-            upstream, truncated = self.sources.upstream(
-                {s.chain[-1] for s in states.values() if s.available}, limit=MAX_UPSTREAM
-            )
-            if truncated:
-                warnings.append("upstream_watch_truncated")
-            parents = self.sources.resolve_many(upstream, self._pipeline_view(scope), now=self.clock.now())
-            if any(p.available and p.chain[-1] != p.source_id for p in parents.values()):
-                warnings.append("derived_from_superseded_source")
-            touched = {i.source_id for i in items} | upstream
+            parents, notes = self._upstream(states, scope)
+            warnings.extend(notes)
+            touched = {i.source_id for i in items} | set(parents)
             touched |= {link for s in states.values() for link in s.chain}
             contract = Contract(f"ctr_{uuid4().hex}", 1, task, float(expiry), captured, tuple(warnings))
             with self.state.transaction() as connection:
@@ -259,6 +253,19 @@ class ContractRegistry:
             captured.append(replace(item, expected_revision=item.expected_revision or current.revision))
         return tuple(captured), warnings, states
 
+    def _upstream(
+        self, states: Mapping[str, SourceState], scope: Scope
+    ) -> tuple[dict[str, SourceState], list[str]]:
+        """What the current versions were derived from, to be watched as well, and warnings."""
+        ids, truncated = self.sources.upstream(
+            {s.chain[-1] for s in states.values() if s.available}, limit=MAX_UPSTREAM
+        )
+        parents = self.sources.resolve_many(ids, self._pipeline_view(scope), now=self.clock.now())
+        notes = ["upstream_watch_truncated"] if truncated else []
+        if any(p.available and p.chain[-1] != p.source_id for p in parents.values()):
+            notes.append("derived_from_superseded_source")
+        return parents, notes
+
     def _insert(
         self, connection: sqlite3.Connection, scope: Scope, contract: Contract,
         states: Mapping[str, SourceState], parents: Mapping[str, SourceState],
@@ -279,11 +286,7 @@ class ContractRegistry:
             for source_id in {item.source_id, *states[item.source_id].chain}:
                 link(connection, scope, source_id, "contract", contract.contract_id, "assumes",
                      required=item.required, now=now)
-        for watched in (*states.values(), *parents.values()):
-            connection.execute(
-                "INSERT INTO sources VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
-                (*scope.key, watched.source_id, watched.revision, now),
-            )
+        watch(connection, scope, (*states.values(), *parents.values()), now)
         self.state.audit(connection, scope, "contract_registered", "contract", contract.contract_id,
                          to_state="active", assumptions=len(contract.assumptions))
 
@@ -495,7 +498,10 @@ class ContractRegistry:
             assert current.revision is not None
             needed.add(current.revision)
         cited = self.evidence(evidence_ids, needed, scope, grant)
-        touched = {a.source_id for a in contract.assumptions}
+        # The new versions may have been derived from sources nobody watches yet.
+        parents, notes = self._upstream(check.states, scope)
+        check.warnings_list.extend(Reason(note) for note in notes)
+        touched = {a.source_id for a in contract.assumptions} | set(parents)
         touched |= {link for s in (*check.states.values(), *held_sources.values()) for link in s.chain}
         with self.state.transaction() as connection:
             latest = self._load(connection, scope, contract_id)
@@ -521,6 +527,7 @@ class ContractRegistry:
                     for source_id in check.states[item.source_id].chain:
                         link(connection, scope, source_id, "contract", contract_id, "assumes",
                              required=item.required, now=now)
+            watch(connection, scope, parents.values(), now)
             new_revision = bump(connection, scope, contract_id, now)
             self.state.audit(connection, scope, "contract_revalidated", "contract", contract_id,
                              from_state="held" if holds else "active", to_state="active",
@@ -713,6 +720,14 @@ def link(
         "INSERT INTO dependencies VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET"
         " required=max(required, excluded.required)",
         (*scope.key, source_id, kind, dependent_id, relation, int(required), justification, now),
+    )
+
+
+def watch(connection: sqlite3.Connection, scope: Scope, states: Iterable[SourceState], now: float) -> None:
+    """Let polling follow these sources. An existing watermark stays: it marks what was handled."""
+    connection.executemany(
+        "INSERT INTO sources VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+        [(*scope.key, state.source_id, state.revision, now) for state in states],
     )
 
 

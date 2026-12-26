@@ -175,10 +175,23 @@ class Branches:
         return dict(base)
 
     def get(self, branch_id: str, scope: Scope) -> Branch:
-        """The overlay, for its owner or a reviewer. To anyone else it does not exist."""
+        """The overlay, for its owner or a reviewer who can read what it builds on.
+        To anyone else it does not exist."""
         grant = authorize(self.directory, scope)
         with self.state.read() as connection:
-            return self._load(connection, branch_id, scope, grant)
+            branch = self._load(connection, branch_id, scope, grant)
+        if branch.owner != scope.principal and not self._sees_all(branch.base_revisions, branch.entries, scope, grant):
+            raise NotFound("branch not found")
+        return branch
+
+    def _sees_all(
+        self, pins: Mapping[str, str], entries: Sequence[BranchEntry], scope: Scope, grant: Grant
+    ) -> bool:
+        """Whether nothing the branch builds on is hidden from this principal. Missing is not hidden."""
+        ids = {*pins, *(token_head(pin) for pin in pins.values()), *(e for x in entries for e in x.evidence_ids)}
+        states = self.sources.resolve_many(pins, self._view(scope), now=self.clock.now())
+        chunks = [s.chunk for s in states.values()] + [r.get("chunk") for r in self.sources.records(ids).values()]
+        return all(chunk is None or grant.can_see(chunk, scope.pipeline_id) for chunk in chunks)
 
     def _load(self, connection: sqlite3.Connection, branch_id: str, scope: Scope, grant: Grant) -> Branch:
         row = connection.execute(
@@ -197,7 +210,7 @@ class Branches:
         )
 
     def _edit(self, connection: sqlite3.Connection, branch_id: str, expected_revision: int, scope: Scope,
-              grant: Grant) -> Branch:
+              grant: Grant, *, blocked_by: tuple[str, ...] = ("applying", "partial")) -> Branch:
         branch = self._load(connection, branch_id, scope, grant)
         if branch.owner != scope.principal:
             raise AccessDenied("only the branch owner edits it")
@@ -205,11 +218,23 @@ class Branches:
             raise TransitionRefused(f"branch is {branch.status}")
         if branch.revision != expected_revision:
             raise RevisionConflict(f"branch is at revision {branch.revision}")
+        if self._merging(connection, scope, branch_id, blocked_by):
+            raise TransitionRefused("a merge of this branch is unfinished; retry it with its request id")
         connection.execute(
             "UPDATE branches SET revision=revision+1, updated_at=? WHERE principal_scope=? AND pipeline_id=?"
             " AND branch_id=?", (self.clock.now(), *scope.key, branch_id),
         )
         return branch
+
+    @staticmethod
+    def _merging(
+        connection: sqlite3.Connection, scope: Scope, branch_id: str, statuses: Sequence[str], but: str = ""
+    ) -> bool:
+        """Whether a proposal of this branch, other than ``but``, is in one of ``statuses``."""
+        return connection.execute(
+            "SELECT 1 FROM proposals WHERE principal_scope=? AND pipeline_id=? AND branch_id=? AND proposal_id<>?"
+            " AND status IN (SELECT value FROM json_each(?))", (*scope.key, branch_id, but, dumps(list(statuses))),
+        ).fetchone() is not None
 
     def put(self, branch_id: str, expected_revision: int, entry: BranchEntry, scope: Scope) -> int:
         """Add or replace an entry in the overlay. Returns the new branch revision."""
@@ -224,7 +249,7 @@ class Branches:
             raise InvalidInput(f"a branch entry must be one of {sorted(BRANCH_SRC_TRUST)}")
         if not 0.0 <= entry.base_trust <= BRANCH_SRC_TRUST[entry.src]:
             raise InvalidInput(f"base_trust for {entry.src} is at most {BRANCH_SRC_TRUST[entry.src]}")
-        _chunk(entry, "sub_check", scope, "check")  # same field rules as a real chunk
+        _chunk(entry, "sub_check", scope, "check", grant.agent_id)  # same field rules as a real chunk
         with self.state.transaction() as connection:
             branch = self._edit(connection, branch_id, expected_revision, scope, grant)
             if entry.base_source_id is not None and entry.base_source_id not in branch.base_revisions:
@@ -293,11 +318,15 @@ class Branches:
         return expected_revision + 1
 
     def abandon(self, branch_id: str, expected_revision: int, reason: str, scope: Scope) -> None:
-        """Close a branch without merging. Its entries are kept."""
+        """Close a branch. Its entries are kept, and so is what a partial merge already published."""
         grant = authorize(self.directory, scope)
         require_text(reason, "reason", limit=300)
         with self.state.transaction() as connection:
-            self._edit(connection, branch_id, expected_revision, scope, grant)
+            self._edit(connection, branch_id, expected_revision, scope, grant, blocked_by=("applying",))
+            connection.execute(
+                "UPDATE proposals SET status='stale', updated_at=? WHERE principal_scope=? AND pipeline_id=?"
+                " AND branch_id=? AND status='partial'", (self.clock.now(), *scope.key, branch_id),
+            )
             connection.execute(
                 "UPDATE branches SET status='abandoned' WHERE principal_scope=? AND pipeline_id=? AND branch_id=?",
                 (*scope.key, branch_id),
@@ -428,9 +457,13 @@ class Branches:
 
     def approve(self, proposal_id: str, expected_digest: str, reason: str, scope: Scope) -> Approval:
         """A reviewer other than the proposer accepts exactly this content on this base."""
-        authorize(self.directory, scope, reviewer=True)
+        grant = authorize(self.directory, scope, reviewer=True)
         require_text(reason, "reason", limit=300)
         now = self.clock.now()
+        with self.state.read() as connection:
+            row = self._proposal(connection, scope, "proposal_id", proposal_id)
+        if not self._sees_all(json.loads(row["base_json"]), _entries(row), scope, grant):
+            raise NotFound("proposal not found")
         with self.state.transaction() as connection:
             row = self._proposal(connection, scope, "proposal_id", proposal_id)
             if row["proposer"] == scope.principal:
@@ -482,14 +515,16 @@ class Branches:
             if row["status"] in ("applied", "stale"):
                 return MergeResult(row["status"], row["proposal_id"], request_id, results, replayed=True)
             branch = connection.execute(
-                "SELECT revision FROM branches WHERE principal_scope=? AND pipeline_id=? AND branch_id=?",
+                "SELECT revision, status FROM branches WHERE principal_scope=? AND pipeline_id=? AND branch_id=?",
                 (*scope.key, row["branch_id"]),
             ).fetchone()
+            if self._merging(connection, scope, row["branch_id"], ("applying", "partial"), row["proposal_id"]):
+                raise TransitionRefused("another merge of this branch is unfinished; finish that one first")
             connection.execute(
                 "UPDATE proposals SET request_id=?, status='applying', updated_at=? WHERE principal_scope=?"
                 " AND pipeline_id=? AND proposal_id=?", (request_id, now, *scope.key, row["proposal_id"]),
             )
-        entries = [_from_payload(p) for p in json.loads(row["items_json"])]
+        entries = _entries(row)
         pins: dict[str, str] = json.loads(row["base_json"])
         ids = {e.item_key: self._chunk_id(scope, row["proposal_id"], request_id, e.item_key) for e in entries}
 
@@ -505,10 +540,22 @@ class Branches:
             key for key, chunk_id in ids.items() if (records.get(chunk_id) or {}).get("chunk") is not None
         }
         nothing_out: Literal["partial", "pending"] = "partial" if landed else "pending"
-        approver = self.directory.lookup(scope.principal_scope, row["approver"])
-        if approver is None or not approver.is_reviewer or not approver.principal.pipeline_allowed(scope.pipeline_id):
-            return finish(nothing_out, "approver_not_authorized")
+        # Everyone involved needs access now, not only when they acted.
+        for role, name, reviewer in (("approver", row["approver"], True), ("proposer", row["proposer"], False),
+                                     ("caller", scope.principal, False)):
+            try:
+                involved = authorize(self.directory, replace(scope, principal=name), reviewer=reviewer)
+            except AccessDenied:
+                return finish(nothing_out, f"{role}_not_authorized")
+            if not self._sees_all(pins, entries, scope, involved):
+                return finish(nothing_out, f"{role}_not_authorized")
+            if role == "approver":
+                approver = involved
+            elif role == "proposer":
+                author = involved.agent_id
         if not landed:
+            if branch["status"] != "open":
+                return finish("stale", f"branch_{branch['status']}")
             if now >= row["approval_expires_at"]:
                 return finish("stale", "approval_expired")
             if branch["revision"] != row["branch_revision"]:
@@ -527,7 +574,8 @@ class Branches:
                 results[entry.item_key] = {"state": "withdrawn", "chunk_id": chunk_id}
                 continue
             try:
-                state = self._publish(entry, chunk_id, pins, scope, approver, request_id, records.get(chunk_id))
+                state = self._publish(
+                    entry, chunk_id, pins, scope, approver, author, request_id, records.get(chunk_id))
             except ConsistencyError as exc:
                 state = exc.code
             except Exception as exc:  # the store failed: report it and stop, a retry reconciles
@@ -546,7 +594,7 @@ class Branches:
 
     def _publish(
         self, entry: BranchEntry, chunk_id: str, pins: Mapping[str, str], scope: Scope, approver: Grant,
-        request_id: str, record: dict[str, Any] | None,
+        author: str, request_id: str, record: dict[str, Any] | None,
     ) -> str:
         """Write one entry and retire what it replaces. Returns its state."""
         base = entry.base_source_id
@@ -561,7 +609,7 @@ class Branches:
                     return "base_changed"
                 if target.chunk is not None and is_held(target.chunk, self.sources.held(self.state, scope)):
                     return "base_held"
-            chunk = _chunk(entry, chunk_id, scope, request_id, supersedes=None if base is None
+            chunk = _chunk(entry, chunk_id, scope, request_id, author, supersedes=None if base is None
                            else token_head(pins[base]))
             # No higher than its weakest evidence (the store itself caps at the strongest).
             lowest = min(evidence, key=lambda c: c.base_trust)
@@ -658,12 +706,13 @@ class Branches:
 
 
 def _chunk(
-    entry: BranchEntry, chunk_id: str, scope: Scope, request_id: str, *, supersedes: str | None = None
+    entry: BranchEntry, chunk_id: str, scope: Scope, request_id: str, author: str, *,
+    supersedes: str | None = None,
 ) -> SubconsciousChunk:
     # caused_by makes the store itself apply its derivation limits on this write.
     return SubconsciousChunk(
         chunk_id=chunk_id, layer=entry.layer, content=entry.content, src=entry.src,
-        chunk_type="json" if _is_json(entry.content) else "prose", written_by="ncp_consistency",
+        chunk_type="json" if _is_json(entry.content) else "prose", written_by=author,
         caused_by=entry.evidence_ids[0] if entry.evidence_ids else None, base_trust=entry.base_trust,
         conditions=list(entry.conditions), pipeline_id=scope.pipeline_id, supersedes=supersedes,
         source_refs=[request_id, *entry.evidence_ids],
@@ -700,6 +749,10 @@ def _payload(entry: BranchEntry) -> dict[str, Any]:
 def _from_payload(raw: dict[str, Any]) -> BranchEntry:
     return BranchEntry(**{**raw, "evidence_ids": tuple(raw["evidence_ids"]),
                           "conditions": tuple(raw["conditions"])})
+
+
+def _entries(proposal: sqlite3.Row) -> list[BranchEntry]:
+    return [_from_payload(p) for p in json.loads(proposal["items_json"])]
 
 
 def _entry(row: sqlite3.Row) -> BranchEntry:

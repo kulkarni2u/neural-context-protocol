@@ -177,7 +177,7 @@ class Maintenance:
                 row["revision"] != states[row["source_id"]].revision for row in rows
             )
         return MaintenanceReport(
-            "planned", True, job["checkpoint"] if job else 0, actions, self.backlog(scope), cursor["stage"]
+            "planned", True, job["checkpoint"] if job else 0, actions, self._backlog(scope), cursor["stage"]
         )
 
     def warnings_left(self, scope: Scope) -> bool:
@@ -185,7 +185,7 @@ class Maintenance:
         with self.state.read() as connection:
             return connection.execute(f"{_DUE} LIMIT 1", (*scope.key, now, now, now)).fetchone() is not None
 
-    def backlog(self, scope: Scope) -> dict[str, int]:
+    def _backlog(self, scope: Scope) -> dict[str, int]:
         with self.state.read() as connection:
             def count(sql: str, *params: Any) -> int:
                 return int(connection.execute(
@@ -263,7 +263,7 @@ class Maintenance:
                 break
         with self.state.read() as connection:
             job = _job(connection, scope)
-        return WorkerReport(job["checkpoint"] if job else 0, tuple(reports), self.backlog(scope), passes, ended)
+        return WorkerReport(job["checkpoint"] if job else 0, tuple(reports), self._backlog(scope), passes, ended)
 
     # -- operator controls -----------------------------------------------
 
@@ -297,7 +297,7 @@ class Maintenance:
             "leased_to": job["holder"] if job is not None and leased else None,
             "lease_expires_in": round(job["lease_expires_at"] - now, 3) if job is not None and leased else None,
             "checkpoint": job["checkpoint"] if job is not None else 0,
-            "next_stage": _cursor(job)["stage"], "backlog": self.backlog(scope),
+            "next_stage": _cursor(job)["stage"], "backlog": self._backlog(scope),
         }
 
     def recommendations(self, scope: Scope, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -420,7 +420,7 @@ class _Pass:
             self.errors.append(exc.code if isinstance(exc, ConsistencyError) else type(exc).__name__)
         finally:
             self._release()
-        return MaintenanceReport(status, False, self.checkpoint, self.actions, self.owner.backlog(self.scope),
+        return MaintenanceReport(status, False, self.checkpoint, self.actions, self.owner._backlog(self.scope),
                                  self.cursor["stage"], tuple(self.errors))
 
     # -- lease and budgets -----------------------------------------------

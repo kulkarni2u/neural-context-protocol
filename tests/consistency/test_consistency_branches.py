@@ -13,7 +13,7 @@ import pytest
 
 from ncp.consistency import Assumption, BranchEntry, ContractStatus
 from ncp.consistency.errors import (
-    AccessDenied, ChangeConflict, ConsistencyError, InvalidInput, NotFound, RevisionConflict,
+    AccessDenied, ChangeConflict, ConsistencyError, EvidenceRejected, InvalidInput, NotFound, RevisionConflict,
     TransitionRefused,
 )
 from ncp.context_policy import AccessFilter
@@ -581,3 +581,84 @@ def test_compare_does_not_name_a_version_the_caller_may_not_read(world: Any) -> 
     world.grant("alice", access_filter=AccessFilter(min_trust=0.7))
     (difference,) = world.as_("alice").compare(branch.branch_id)
     assert (difference.status, difference.current_revision) == ("main_changed", None)
+
+
+# -- two proposals, access and authorship -------------------------------------
+
+
+def _two_approved(world: Any) -> list[Any]:
+    base = _setup(world)
+    branch_id = _branch(world, base, _entry())
+    approvals = []
+    for _ in range(2):
+        proposal = world.as_("alice").propose_merge(branch_id, base)
+        approvals.append(world.as_("rita").approve(proposal.proposal_id, proposal.digest, "checked"))
+    return approvals
+
+
+def test_two_proposals_of_one_branch_promote_once(world: Any, tmp_path: Path) -> None:
+    first, second = _two_approved(world)
+    assert world.as_("alice").apply(first.approval_id, "r1").status == "applied"
+    late = world.as_("alice").apply(second.approval_id, "r2")
+    assert (late.status, late.reason) == ("stale", "branch_merged")
+    assert len(_copies(tmp_path, SKEW)) == 1
+
+
+def test_an_unfinished_merge_blocks_the_other_proposal_and_edits(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = _two_approved(world)
+    _fail_after(monkeypatch, world.store, "write", Crash())
+    with pytest.raises(Crash):
+        world.as_("alice").apply(first.approval_id, "r1")
+    monkeypatch.undo()
+    alice = world.as_("alice")
+    branch_id = world.rows("branches")[0]["branch_id"]
+    with pytest.raises(TransitionRefused):
+        alice.apply(second.approval_id, "r2")
+    with pytest.raises(TransitionRefused):
+        alice.put_entry(branch_id, 2, _entry("other"))
+    with pytest.raises(TransitionRefused):
+        alice.abandon(branch_id, 2, "give up")
+    assert alice.apply(first.approval_id, "r1").status == "applied"
+    assert len(_copies(tmp_path, SKEW)) == 1
+
+
+@pytest.mark.parametrize("hidden", ["s", "ev"])
+def test_a_reviewer_cannot_review_what_builds_on_hidden_sources(world: Any, hidden: str) -> None:
+    base = _setup(world)
+    if hidden == "ev":
+        world.write("ev", "profiler shows hot partitions", base_trust=0.3)
+    else:
+        world.write("s", "consumer lag has an unknown cause", base_trust=0.3)
+    branch_id = _branch(world, base, _entry(base_source_id="s"))
+    proposal = world.as_("alice").propose_merge(branch_id, base)
+    world.grant("rita", reviewer=True, access_filter=AccessFilter(min_trust=0.5))
+    with pytest.raises(NotFound):
+        world.as_("rita").branch(branch_id)
+    with pytest.raises(NotFound):
+        world.as_("rita").approve(proposal.proposal_id, proposal.digest, "looks fine")
+
+
+@pytest.mark.parametrize(("who", "reviewer"), [("rita", True), ("alice", False)])
+def test_access_lost_after_approval_stops_the_promotion(
+    world: Any, tmp_path: Path, who: str, reviewer: bool
+) -> None:
+    _, approval = _replacing(world)
+    world.grant("sam", reviewer=True)
+    world.grant(who, reviewer=reviewer, access_filter=AccessFilter(min_trust=0.99))
+    result = world.as_("sam").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason) == (
+        "pending", "approver_not_authorized" if reviewer else "proposer_not_authorized")
+    assert _copies(tmp_path, SKEW) == []
+
+
+def test_a_proposer_cannot_supply_the_evidence_that_releases_their_promotion(world: Any) -> None:
+    _, approval = _replacing(world)
+    chunk_id = world.as_("alice").apply(approval.approval_id, "r1").items["cause"]["chunk_id"]
+    assert world.store.get_chunk_records_by_ids([chunk_id])[chunk_id]["chunk"].written_by == "alice"
+    rita = world.as_("rita")
+    rita.transition(chunk_id, 0, "doubtful", to="quarantined")
+    world.evidence("own", world.revision(chunk_id), written_by="alice")
+    with pytest.raises(EvidenceRejected):
+        rita.transition(chunk_id, 1, "fine", "own", to="restored")

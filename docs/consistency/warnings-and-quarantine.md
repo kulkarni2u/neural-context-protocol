@@ -71,6 +71,7 @@ under a stable whisper id.
   `receive(whisper)` is `True` the first time and `False` after that: act on `True`.
 - **No delivery state changes a hold.** Whatever happened to the warning, the
   contract stays `STALE`, and `warnings()` lists it.
+- At most 100 active subscriptions per principal and 500 per pipeline.
 - Limits: `DeliveryPolicy` sets TTL (1 h), budget (20 per recipient per hour),
   attempts and backoff.
 - `transport=DisabledTransport()` switches sending off. Warnings stay queued.
@@ -81,7 +82,7 @@ under a stable whisper id.
 
 `assess(item)` weighs objections and recommends `observe`, `contest` or
 `review_for_quarantine`. It counts distinct identities, so one principal
-objecting fifty times counts once. **It never changes anything**; a person or
+objecting many times counts once (and may record at most 20 signals per item). **It never changes anything**; a person or
 service with the `verify` or `admin` capability decides.
 
 Signals come from `record_signal` (the origin is the authenticated principal),
@@ -104,7 +105,10 @@ moved the item first, for example with a newer hold, it is refused with
 
 Fresh evidence is a live, unheld `tool_result` or `user_verified` chunk that
 names the item's current revision token in `source_refs`, was written after
-the quarantine, and was not written by the item's author.
+the quarantine, and was not written by the item's author. For an item promoted
+from a branch, the author is the proposer.
+
+`item_history` and signals name an evidence chunk only to those who can read it.
 
 While an item is quarantined or retired, the wrapper leaves it out of
 `search`, `read` and `lookup_memo`, including through older ids, merged ids

@@ -15,7 +15,7 @@ import pytest
 
 from ncp.consistency import Assumption, ContractStatus
 from ncp.consistency.errors import (
-    AccessDenied, EvidenceRejected, EvidenceUnavailable, NotFound, RevisionConflict,
+    AccessDenied, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict,
     TransitionRefused,
 )
 from ncp.context_policy import AccessFilter
@@ -63,14 +63,16 @@ def _stored(world: Any, item_id: str) -> dict[str, Any]:
 def test_one_identity_never_gets_past_contest(world: Any) -> None:
     _item(world)
     api = world.as_("alice")
+    for number in range(6):
+        world.write(f"e{number}", f"supposed evidence {number}")
     for kind in ("contradiction", "rejected_derivation", "trust_jump"):
-        for number in range(10):
+        for number in range(6):
             api.record_signal("h", kind, evidence_id=f"e{number}")
     for number in range(5):
         world.write(f"rival{number}", f"contrary claim {number}", written_by="alice")
         world.edge(f"rival{number}", "h", "contradicts")
     advice = api.assess("h")
-    assert advice.signals_received >= 30
+    assert advice.signals_received == 3 + 5  # repeats of a recorded kind are one signal
     assert (advice.action, advice.distinct_origins, advice.applied) == ("contest", 1, False)
 
     world.as_("bob").record_signal("h", "contradiction")
@@ -574,3 +576,38 @@ def test_state_of_a_hidden_item_looks_missing(world: Any) -> None:
     ):
         with pytest.raises(NotFound):
             call()
+
+
+def test_a_flood_of_signals_cannot_hide_other_objectors(world: Any) -> None:
+    _item(world)
+    flooder = world.as_("alice")
+    for number in range(20):
+        world.write(f"e{number}", f"supposed evidence {number}")
+        flooder.record_signal("h", "contradiction", evidence_id=f"e{number}")
+    world.write("one-more", "supposed evidence")
+    with pytest.raises(InvalidInput):
+        flooder.record_signal("h", "contradiction", evidence_id="one-more")
+    world.as_("bob").record_signal("h", "contradiction")
+    advice = world.as_("rita").assess("h")
+    assert (advice.action, advice.distinct_origins) == ("review_for_quarantine", 2)
+
+
+def test_a_signal_cannot_cite_evidence_its_author_cannot_read(world: Any) -> None:
+    _item(world)
+    world.write("restricted", "secret", base_trust=0.3)
+    world.grant("alice", access_filter=AccessFilter(min_trust=0.5))
+    for evidence in ("restricted", "made-up"):
+        with pytest.raises(EvidenceUnavailable):
+            world.as_("alice").record_signal("h", "contradiction", evidence_id=evidence)
+
+
+def test_history_and_signals_name_evidence_only_to_those_who_can_read_it(world: Any) -> None:
+    _item(world)
+    world.write("restricted", "secret", base_trust=0.3)
+    world.as_("rita").record_signal("h", "contradiction", evidence_id="restricted")
+    world.grant("alice", access_filter=AccessFilter(min_trust=0.5))
+    assert "restricted" not in repr(world.as_("alice").item_history("h"))
+    assert world.as_("alice").item_history("h")[0]["had_evidence"] is True
+    alice = world.as_("alice")
+    assert [s.evidence_id for s in alice.quarantine.signals("h", alice.scope)] == [""]
+    assert world.as_("rita").item_history("h")[0]["evidence_id"] == "restricted"

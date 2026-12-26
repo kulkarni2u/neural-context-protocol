@@ -22,7 +22,7 @@ from ncp.consistency.access import (
 from ncp.consistency.clock import Clock
 from ncp.consistency.contracts import ContractRegistry
 from ncp.consistency.errors import (
-    AccessDenied, EvidenceRejected, InvalidInput, NotFound, RevisionConflict, TransitionRefused,
+    AccessDenied, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict, TransitionRefused,
 )
 from ncp.consistency.sources import Sources, is_held, revision_token
 from ncp.consistency.state import Sidecar, dumps
@@ -33,6 +33,7 @@ from ncp.types import SubconsciousChunk
 SignalKind = Literal["contradiction", "rejected_derivation", "trust_jump"]
 SIGNAL_KINDS = ("contradiction", "rejected_derivation", "trust_jump")
 State = Literal["observed", "contested", "quarantined", "restored", "retired"]
+MAX_SIGNALS_PER_ORIGIN = 20
 HELD_STATES = frozenset({"quarantined", "retired"})
 
 # (from, to) -> needs a reviewer. Anything not listed is refused; retired is final.
@@ -150,7 +151,15 @@ class Quarantine:
         if evidence_id:
             require_token(evidence_id, "evidence_id")
         self._item(item_id, scope, grant)
+        if evidence_id and not self._visible([evidence_id], scope, grant):
+            raise EvidenceUnavailable("evidence is not readable")
         with self.state.transaction() as connection:
+            given = connection.execute(
+                "SELECT count(*) FROM signals WHERE principal_scope=? AND pipeline_id=? AND item_id=? AND origin=?",
+                (*scope.key, item_id, grant.agent_id),
+            ).fetchone()[0]
+            if given >= MAX_SIGNALS_PER_ORIGIN:
+                raise InvalidInput(f"at most {MAX_SIGNALS_PER_ORIGIN} signals per item from one principal")
             connection.execute(
                 "INSERT INTO signals VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (*scope.key, item_id, kind, grant.agent_id, evidence_id, self.clock.now()),
@@ -158,17 +167,22 @@ class Quarantine:
             self.state.audit(connection, scope, "signal_recorded", "item", item_id, reason=kind,
                              evidence_id=evidence_id or None)
 
-    def signals(self, item_id: str, scope: Scope, *, limit: int = 200) -> list[Signal]:
-        """Recorded signals plus those the store shows: open contradictions and trust jumps."""
+    def signals(self, item_id: str, scope: Scope, *, limit: int = 1000) -> list[Signal]:
+        """Recorded signals plus those the store shows: open contradictions and trust jumps.
+
+        Repeats of one kind by one identity are one signal, so ``limit`` counts identities.
+        """
         grant = authorize(self.directory, scope)
         item = self._item(item_id, scope, grant)
         with self.state.read() as connection:
             rows = connection.execute(
-                "SELECT kind, origin, evidence_id FROM signals WHERE principal_scope=? AND pipeline_id=?"
-                " AND item_id=? ORDER BY kind, origin, evidence_id LIMIT ?",
+                "SELECT kind, origin, max(evidence_id) AS evidence_id FROM signals WHERE principal_scope=?"
+                " AND pipeline_id=? AND item_id=? GROUP BY kind, origin ORDER BY min(observed_at) LIMIT ?",
                 (*scope.key, item_id, limit),
             ).fetchall()
-        found = [Signal(row["kind"], row["origin"], row["evidence_id"]) for row in rows]
+        readable = self._visible([row["evidence_id"] for row in rows], scope, grant)
+        found = [Signal(row["kind"], row["origin"], row["evidence_id"] if row["evidence_id"] in readable else "")
+                 for row in rows]
         edges = self.sources.store.get_chunk_edges(
             [item_id], edge_types=["contradicts"], direction="both", limit=limit
         )
@@ -265,8 +279,17 @@ class Quarantine:
 
     def history(self, item_id: str, scope: Scope) -> list[dict[str, Any]]:
         """Every signal and state change recorded for an item, oldest first."""
-        self._item(item_id, scope, authorize(self.directory, scope))
-        return self.state.timeline(scope, "item", item_id)
+        grant = authorize(self.directory, scope)
+        self._item(item_id, scope, grant)
+        rows = self.state.timeline(scope, "item", item_id)
+        readable = self._visible([row["evidence_id"] or "" for row in rows], scope, grant)
+        # Say that there was evidence, but name it only to those who can read it.
+        return [{**row, "evidence_id": row["evidence_id"] if row["evidence_id"] in readable else None,
+                 "had_evidence": row["evidence_id"] is not None} for row in rows]
+
+    def _visible(self, chunk_ids: Iterable[str], scope: Scope, grant: Grant) -> set[str]:
+        return {chunk_id for chunk_id, record in self.sources.records(chunk_ids).items()
+                if record.get("chunk") is not None and grant.can_see(record["chunk"], scope.pipeline_id)}
 
     def _item(self, item_id: str, scope: Scope, grant: Grant) -> SubconsciousChunk:
         require_token(item_id, "item_id")
