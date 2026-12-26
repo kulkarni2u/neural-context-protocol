@@ -10,12 +10,15 @@ on every read, dispatch and promotion, so a revocation takes effect at once.
 from __future__ import annotations
 
 import threading
+import tomllib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
+from ncp.config import load_config
 from ncp.consistency.errors import AccessDenied, InvalidInput
-from ncp.context_policy import AccessFilter
-from ncp.principals import CAP_ADMIN, CAP_VERIFY, Principal, PrincipalRegistry
+from ncp.context_policy import AccessFilter, AccessPolicy, compile_access_filter
+from ncp.principals import CAP_ADMIN, CAP_VERIFY, Principal, PrincipalRegistry, load_principals
 from ncp.types import SubconsciousChunk
 
 
@@ -117,6 +120,71 @@ class StaticDirectory:
     def lookup(self, principal_scope: str, principal: str) -> Grant | None:
         with self._lock:
             return self._grants.get((principal_scope, principal))
+
+
+class ConfigDirectory:
+    """Principals from a project's ``.ncp/config.toml``, with their access filters.
+
+    ``[principals]`` has no place for access filters, so they come from a second
+    TOML file: one table per principal, with the fields of NCP's ``AccessPolicy``
+    (``min_trust``, ``require_verified``, ``allowed_src``, ``pipelines``). An
+    empty table means "no filter". Every configured principal needs a table.
+
+    Both files are read again when they change. While either is missing, invalid
+    or incomplete, every lookup is refused, so a running worker stops and queued
+    warnings stay queued.
+    """
+
+    def __init__(self, project: str | Path, principal_scope: str, access_policy: str | Path | None = None) -> None:
+        self._project = Path(project)
+        self._scope = principal_scope
+        self._config = load_config(cwd=self._project).project_root / ".ncp" / "config.toml"
+        self._policy = None if access_policy is None else Path(access_policy)
+        self._seen: list[tuple[int, int, int]] | None = None
+        self._known = StaticDirectory()
+        self._lock = threading.Lock()
+
+    def check(self) -> None:
+        """Raise :class:`InvalidInput` with the reason if the files cannot be used."""
+        self._load()
+
+    def lookup(self, principal_scope: str, principal: str) -> Grant | None:
+        try:
+            return self._load().lookup(principal_scope, principal)
+        except InvalidInput as exc:
+            # Not None: that would mean "revoked" and drop the principal's warnings.
+            raise AccessDenied(str(exc)) from exc
+
+    def _load(self) -> StaticDirectory:
+        with self._lock:
+            try:
+                files = [self._config, *([] if self._policy is None else [self._policy])]
+                found = [(i.st_ino, i.st_mtime_ns, i.st_size) for i in (path.stat() for path in files)]
+                if found != self._seen:
+                    self._known = self._read()
+                    self._seen = found
+            except (OSError, ValueError, TypeError) as exc:
+                self._seen = None
+                raise InvalidInput(f"cannot load principals and access filters: {exc}") from exc
+            return self._known
+
+    def _read(self) -> StaticDirectory:
+        registry = load_principals(load_config(cwd=self._project).principals_config)
+        if registry is None:
+            raise ValueError(f"no [principals] in {self._config}")
+        policies: dict[str, AccessFilter | None] = {}
+        if self._policy is not None:
+            tables = tomllib.loads(self._policy.read_text(encoding="utf-8"))
+            names = {principal.name for principal in registry.principals}
+            if tables.keys() != names:
+                raise ValueError(f"{self._policy} must have one table per principal; missing:"
+                                 f" {sorted(names - tables.keys())}, unknown: {sorted(tables.keys() - names)}")
+            policies = {name: compile_access_filter(AccessPolicy.model_validate(table))
+                        for name, table in tables.items()}
+        directory = StaticDirectory()
+        for principal in registry.principals:
+            directory.grant(self._scope, principal, access_filter=policies.get(principal.name))
+        return directory
 
 
 def authorize(directory: PrincipalDirectory, scope: Scope, *, reviewer: bool = False) -> Grant:

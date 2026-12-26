@@ -330,6 +330,41 @@ async def _parallel_applies(b: Backend) -> dict[str, Any]:
             "visible": sum(g.chunk.content == "promoted text" for g in found)}
 
 
+async def _partial_merge(b: Backend) -> list[Any]:
+    """Expiry, renewal and moved pins of a merge whose first entry landed."""
+    for chunk_id in ("cause", "dep", "ev", "ev2"):
+        await b.write(chunk_id, f"text of {chunk_id}")
+    base = {source: await b.revision(source) for source in ("cause", "dep")}
+    branch = await b.do("alice", "fork", base, name="n")
+    await b.do("alice", "put_entry", branch.branch_id, 1, BranchEntry("a", "first finding", "cause", ("ev",)))
+    await b.do("alice", "put_entry", branch.branch_id, 2, BranchEntry("b", "second finding", None, ("ev2",)))
+    proposal = await b.do("alice", "propose_merge", branch.branch_id, base)
+    approval = await b.do("rita", "approve", proposal.proposal_id, proposal.digest, "ok")
+    await b.do("rita", "transition", "ev2", 0, "doubtful", to="quarantined")
+    out: list[Any] = []
+
+    async def apply() -> None:
+        result = await b.do("alice", "apply", approval.approval_id, "r1")
+        out.append((result.status, result.reason, {k: v["state"] for k, v in sorted(result.items.items())}))
+
+    await apply()
+    b.clock.advance(approval.expires_at - b.clock.now())
+    await apply()
+    await b.do("rita", "approve", proposal.proposal_id, proposal.digest, "still ok")
+    await apply()  # its own replacement of "cause" does not count as a moved pin
+    await b.replace("dep", "dep-new", "moved")
+    await apply()
+    return out
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_partial_merge_expiry_renewal_and_moved_pins(kind: str, tmp_path: Path) -> None:
+    first, expired, renewed, moved = _same_everywhere(_partial_merge, kind, tmp_path)
+    assert first == renewed
+    assert (first[0], first[1], first[2]["a"]) == ("partial", "some_entries_not_published", "published")
+    assert (expired[:2], moved[:2]) == (("partial", "approval_expired"), ("partial", "base_changed"))
+
+
 async def _ontology_and_trust(b: Backend) -> dict[str, Any]:
     """Recipients over the baseline ontology itself, not a stand-in."""
     from ncp.ontology.facade import OntologyFacade, auth_context_for

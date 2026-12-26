@@ -125,6 +125,8 @@ class MergeResult:
 
 _DONE = frozenset({"published", "reconciled"})
 _WAS_PUBLISHED = _DONE | {"withdrawn", "not_linked"}
+# Overlapping attempts keep the higher outcome of an entry; anything else counts 0.
+_RANK = {"not_linked": 1, "published": 2, "reconciled": 2, "withdrawn": 3}
 
 
 class Branches:
@@ -456,7 +458,11 @@ class Branches:
         return chunks
 
     def approve(self, proposal_id: str, expected_digest: str, reason: str, scope: Scope) -> Approval:
-        """A reviewer other than the proposer accepts exactly this content on this base."""
+        """A reviewer other than the proposer accepts exactly this content on this base.
+
+        Approving a partial merge again renews its approval, for the entries that
+        are still outstanding. The approval and request ids stay the same.
+        """
         grant = authorize(self.directory, scope, reviewer=True)
         require_text(reason, "reason", limit=300)
         now = self.clock.now()
@@ -470,18 +476,19 @@ class Branches:
                 raise AccessDenied("a proposal needs a reviewer other than its author")
             if row["digest"] != expected_digest:
                 raise RevisionConflict("the proposal is not the one that was reviewed")
-            if row["status"] != "pending":
+            if row["status"] not in ("pending", "partial"):
                 raise TransitionRefused(f"proposal is {row['status']}")
+            status = "partial" if row["status"] == "partial" else "approved"
             approval = Approval(
-                f"apr_{uuid4().hex}", proposal_id, row["digest"], scope.principal, now + self.approval_seconds
+                row["approval_id"] or f"apr_{uuid4().hex}", proposal_id, row["digest"], scope.principal, now + self.approval_seconds
             )
             connection.execute(
-                "UPDATE proposals SET status='approved', approver=?, approval_id=?, approval_expires_at=?,"
+                "UPDATE proposals SET status=?, approver=?, approval_id=?, approval_expires_at=?,"
                 " updated_at=? WHERE principal_scope=? AND pipeline_id=? AND proposal_id=?",
-                (scope.principal, approval.approval_id, approval.expires_at, now, *scope.key, proposal_id),
+                (status, scope.principal, approval.approval_id, approval.expires_at, now, *scope.key, proposal_id),
             )
             self.state.audit(connection, scope, "merge_approved", "proposal", proposal_id,
-                             from_state="pending", to_state="approved", reason=reason)
+                             from_state=row["status"], to_state=status, reason=reason)
         return approval
 
     @staticmethod
@@ -528,69 +535,109 @@ class Branches:
         pins: dict[str, str] = json.loads(row["base_json"])
         ids = {e.item_key: self._chunk_id(scope, row["proposal_id"], request_id, e.item_key) for e in entries}
 
-        def finish(status: Any, reason: str | None = None) -> MergeResult:
-            for key, chunk_id in ids.items():
-                results.setdefault(key, {"state": "not_attempted", "chunk_id": chunk_id})
-            return self._finish(row, request_id, status, results, reason, scope)
+        def finish(status: Literal["partial", "pending", "stale"], reason: str) -> MergeResult:
+            return self._finish(row, request_id, status, reason, ids, scope)
 
         # Reconcile first: what an earlier, interrupted attempt already published.
         records = self.sources.records(ids.values())
         earlier = {key for key, result in results.items() if result["state"] in _WAS_PUBLISHED}
-        landed = earlier | {
-            key for key, chunk_id in ids.items() if (records.get(chunk_id) or {}).get("chunk") is not None
-        }
+        landed = earlier | {key for key, chunk_id in ids.items() if _is_live(records.get(chunk_id))}
         nothing_out: Literal["partial", "pending"] = "partial" if landed else "pending"
-        # Everyone involved needs access now, not only when they acted.
+        reason, approver, author = self._participants(row, pins, entries, scope)
+        if reason:
+            return finish(nothing_out, reason)
+        if not landed:
+            if branch["status"] != "open":
+                return finish("stale", f"branch_{branch['status']}")
+            if branch["revision"] != row["branch_revision"]:
+                return finish("stale", "branch_changed")
+            if reason := self._outdated(row, pins, entries, ids, request_id, scope):
+                return finish("stale", reason)
+        if not self.publishing:
+            return finish(nothing_out, "publication_unavailable")
+        # What already landed comes first: completing it needs no valid approval, a new write does.
+        for entry in sorted(entries, key=lambda e: e.item_key not in landed):
+            key, chunk_id = entry.item_key, ids[entry.item_key]
+            record = records.get(chunk_id)
+            if key in earlier and record is None:
+                # Published before and removed from the store since; do not bring it back.
+                self._save_result(row, key, {"state": "withdrawn", "chunk_id": chunk_id}, scope)
+                continue
+            if results.get(key, {}).get("state") in _DONE and _is_live(record):
+                continue
+            if record is None:
+                # Before every new write, not once per call: any of this may change in between.
+                reason, approver, author = self._participants(row, pins, entries, scope)
+                reason = (reason or self._outdated(row, pins, entries, ids, request_id, scope)
+                          or self._claim(row, scope))
+                if reason:
+                    break
+                record = self.sources.records([chunk_id]).get(chunk_id)
+            assert approver is not None
+            try:
+                state = self._publish(entry, chunk_id, pins, scope, approver, author, request_id, record)
+            except ConsistencyError as exc:
+                state = exc.code
+            except Exception as exc:  # the store failed: report it and stop, a retry reconciles
+                logger.warning("promotion of %s failed", key, exc_info=True)
+                state, reason = "uncertain", f"store_error:{type(exc).__name__}"
+            self._save_result(row, key, {"state": state, "chunk_id": chunk_id}, scope)
+            if state == "uncertain":
+                break
+        return finish("pending", reason or "some_entries_not_published")
+
+    def _participants(
+        self, row: sqlite3.Row, pins: Mapping[str, str], entries: Sequence[BranchEntry], scope: Scope
+    ) -> tuple[str | None, Grant | None, str]:
+        """Everyone involved needs access now, not only when they acted.
+
+        Returns why publishing must wait, if so, the approver's grant and the author's id."""
+        approver, author = None, ""
         for role, name, reviewer in (("approver", row["approver"], True), ("proposer", row["proposer"], False),
                                      ("caller", scope.principal, False)):
             try:
                 involved = authorize(self.directory, replace(scope, principal=name), reviewer=reviewer)
             except AccessDenied:
-                return finish(nothing_out, f"{role}_not_authorized")
+                return f"{role}_not_authorized", None, ""
             if not self._sees_all(pins, entries, scope, involved):
-                return finish(nothing_out, f"{role}_not_authorized")
+                return f"{role}_not_authorized", None, ""
             if role == "approver":
                 approver = involved
             elif role == "proposer":
                 author = involved.agent_id
-        if not landed:
-            if branch["status"] != "open":
-                return finish("stale", f"branch_{branch['status']}")
-            if now >= row["approval_expires_at"]:
-                return finish("stale", "approval_expired")
-            if branch["revision"] != row["branch_revision"]:
-                return finish("stale", "branch_changed")
+        return None, approver, author
+
+    def _outdated(
+        self, row: sqlite3.Row, pins: Mapping[str, str], entries: Sequence[BranchEntry], ids: Mapping[str, str],
+        request_id: str, scope: Scope,
+    ) -> str | None:
+        """Why the approval no longer covers a new write: it expired, or a pinned source moved."""
+        now = self.clock.now()
+        if now >= row["approval_expires_at"]:
+            return "approval_expired"
         states = self.sources.resolve_many(pins, self._view(scope), now=now)
-        moved = [s for s, pin in pins.items() if not self._still_at(states[s], pin, set(ids.values()))]
-        if moved and not landed:
-            return finish("stale", "base_changed")
-        if not self.publishing:
-            return finish(nothing_out, "publication_unavailable")
-        reason = None
-        for entry in entries:
-            chunk_id = ids[entry.item_key]
-            if entry.item_key in earlier and records.get(chunk_id) is None:
-                # Published before and removed from the store since; do not bring it back.
-                results[entry.item_key] = {"state": "withdrawn", "chunk_id": chunk_id}
-                continue
-            try:
-                state = self._publish(
-                    entry, chunk_id, pins, scope, approver, author, request_id, records.get(chunk_id))
-            except ConsistencyError as exc:
-                state = exc.code
-            except Exception as exc:  # the store failed: report it and stop, a retry reconciles
-                logger.warning("promotion of %s failed", entry.item_key, exc_info=True)
-                state, reason = "uncertain", f"store_error:{type(exc).__name__}"
-            results[entry.item_key] = {"state": state, "chunk_id": chunk_id}
-            self._save_results(row, results, scope)
-            if state == "uncertain":
-                break
-        done = [r for r in results.values() if r["state"] in _DONE]
-        if len(done) == len(entries):
-            return finish("applied")
-        # An "uncertain" write may have landed; it is never reported as "nothing visible".
-        any_visible = any(r["state"] in _WAS_PUBLISHED | {"uncertain"} for r in results.values())
-        return finish("partial" if any_visible else "pending", reason or "some_entries_not_published")
+        for source_id, pinned in pins.items():
+            # This merge's own replacements of the source, under whichever id it was pinned.
+            ours = [e for e in entries if e.base_source_id is not None and pins[e.base_source_id] == pinned]
+            if states[source_id].revision != pinned and not any(
+                _is_ours(states[source_id].chunk, entry, ids[entry.item_key], request_id) for entry in ours
+            ):
+                return "base_changed"
+        return None
+
+    def _claim(self, row: sqlite3.Row, scope: Scope) -> str | None:
+        """Mark the merge as running again, unless another caller ended it meanwhile."""
+        with self.state.transaction() as connection:
+            current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
+            if current["status"] in ("applied", "stale"):
+                return f"merge_{current['status']}"
+            if self._merging(connection, scope, row["branch_id"], ("applying", "partial"), row["proposal_id"]):
+                return "another_merge_unfinished"
+            connection.execute(
+                "UPDATE proposals SET status='applying' WHERE principal_scope=? AND pipeline_id=?"
+                " AND proposal_id=?", (*scope.key, row["proposal_id"]),
+            )
+        return None
 
     def _publish(
         self, entry: BranchEntry, chunk_id: str, pins: Mapping[str, str], scope: Scope, approver: Grant,
@@ -637,21 +684,55 @@ class Branches:
                                     new_revision, scope)
         return "published" if existing is None else "reconciled"
 
-    def _save_results(self, row: sqlite3.Row, results: dict[str, dict[str, str]], scope: Scope) -> None:
+    def _save_result(self, row: sqlite3.Row, key: str, result: dict[str, str], scope: Scope) -> None:
+        """Record one entry's outcome. Callers may overlap: a lesser one never replaces a better one."""
         with self.state.transaction() as connection:
+            current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
+            results: dict[str, dict[str, str]] = json.loads(current["results_json"])
+            known = _RANK.get(results.get(key, {}).get("state", ""), 0)
+            if current["status"] == "applied" or known > _RANK.get(result["state"], 0):
+                return
             connection.execute(
                 "UPDATE proposals SET results_json=?, updated_at=? WHERE principal_scope=? AND pipeline_id=?"
-                " AND proposal_id=?", (dumps(results), self.clock.now(), *scope.key, row["proposal_id"]),
+                " AND proposal_id=?",
+                (dumps({**results, key: result}), self.clock.now(), *scope.key, row["proposal_id"]),
             )
 
     def _finish(
-        self, row: sqlite3.Row, request_id: str, status: Literal["applied", "partial", "pending", "stale"],
-        results: dict[str, dict[str, str]], reason: str | None, scope: Scope,
+        self, row: sqlite3.Row, request_id: str, wanted: Literal["partial", "pending", "stale"], reason: str,
+        ids: Mapping[str, str], scope: Scope,
     ) -> MergeResult:
-        # "pending" keeps the approval usable: the proposal goes back to approved.
-        stored = "approved" if status == "pending" else status
+        """End this attempt. The outcome follows from what all attempts recorded, not from this one alone."""
+        try:
+            visible = any(map(_is_live, self.sources.records(ids.values()).values()))
+        except Exception:  # the store is down: do not claim that nothing is visible
+            logger.warning("could not check what the merge published", exc_info=True)
+            visible = True
         now = self.clock.now()
         with self.state.transaction() as connection:
+            current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
+            results: dict[str, dict[str, str]] = json.loads(current["results_json"])
+            if current["status"] == "applied":
+                return MergeResult("applied", row["proposal_id"], request_id, results, replayed=True)
+            for key, chunk_id in ids.items():
+                results.setdefault(key, {"state": "not_attempted", "chunk_id": chunk_id})
+            states = {result["state"] for result in results.values()}
+            abandoned = current["status"] == "stale" and connection.execute(
+                "SELECT 1 FROM branches WHERE principal_scope=? AND pipeline_id=? AND branch_id=?"
+                " AND status='open'", (*scope.key, row["branch_id"]),
+            ).fetchone() is None
+            status: Literal["applied", "partial", "pending", "stale"]
+            if states <= _DONE:
+                status = "applied"
+            elif abandoned:
+                status = "stale"
+            elif visible or states & (_WAS_PUBLISHED | {"uncertain"}):
+                # An "uncertain" write may have landed; it is never reported as "nothing visible".
+                status = "partial"
+            else:
+                status = "stale" if current["status"] == "stale" else wanted
+            # "pending" keeps the approval usable: the proposal goes back to approved.
+            stored = "approved" if status == "pending" else status
             connection.execute(
                 "UPDATE proposals SET status=?, results_json=?, updated_at=? WHERE principal_scope=?"
                 " AND pipeline_id=? AND proposal_id=?",
@@ -667,10 +748,11 @@ class Branches:
                     " AND pipeline_id=? AND branch_id=? AND item_key=?",
                     [(now, *scope.key, row["branch_id"], key) for key in results],
                 )
+            why = None if status == "applied" else reason
             self.state.audit(connection, scope, "merge_applied", "proposal", row["proposal_id"],
-                             from_state="applying", to_state=stored, reason=reason, request=request_id,
+                             from_state=current["status"], to_state=stored, reason=why, request=request_id,
                              items={key: value["state"] for key, value in results.items()})
-        return MergeResult(status, row["proposal_id"], request_id, results, reason)
+        return MergeResult(status, row["proposal_id"], request_id, results, why)
 
     def unfinished(self, scope: Scope, *, limit: int = 100) -> list[dict[str, str]]:
         """Merges that stopped part way: the caller's own, or all of them for a reviewer.
@@ -717,6 +799,16 @@ def _chunk(
         conditions=list(entry.conditions), pipeline_id=scope.pipeline_id, supersedes=supersedes,
         source_refs=[request_id, *entry.evidence_ids],
     )
+
+
+def _is_live(record: Mapping[str, Any] | None) -> bool:
+    return record is not None and record.get("chunk") is not None
+
+
+def _is_ours(chunk: SubconsciousChunk | None, entry: BranchEntry, chunk_id: str, request_id: str) -> bool:
+    """The chunk this merge wrote for ``entry``, as it wrote it."""
+    return (chunk is not None and chunk.chunk_id == chunk_id and chunk.content == entry.content
+            and request_id in chunk.source_refs)
 
 
 def _is_json(text: str) -> bool:

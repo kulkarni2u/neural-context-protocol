@@ -4,7 +4,7 @@ Importing this package opens no file and starts no thread, timer or worker.
 Bare NCP callers (``ncp.api``, the CLI, the MCP server) bypass the overlay.
 """
 
-from ncp.consistency.access import Grant, PrincipalDirectory, Scope, StaticDirectory
+from ncp.consistency.access import ConfigDirectory, Grant, PrincipalDirectory, Scope, StaticDirectory
 from ncp.consistency.aio import AsyncConsistency
 from ncp.consistency.branches import Approval, Branch, BranchEntry, MergeResult, Proposal
 from ncp.consistency.clock import Clock, ManualClock, SystemClock
@@ -23,7 +23,7 @@ from ncp.consistency.wrapper import Consistency
 
 __all__ = [
     "Approval", "Assumption", "AsyncConsistency", "Branch", "BranchEntry", "Clock", "Comparison",
-    "Consistency", "ConsistencyError", "Contract", "ContractStatus", "DeliveryPolicy", "DeliveryReport",
+    "ConfigDirectory", "Consistency", "ConsistencyError", "Contract", "ContractStatus", "DeliveryPolicy", "DeliveryReport",
     "DisabledTransport", "FacadeOntologyPaths", "Grant", "GuardedChunk", "ImpactResult", "ItemStatus",
     "Lease", "MaintenanceLimits", "MaintenanceReport", "ManualClock", "MergeResult", "PrincipalDirectory",
     "Proposal", "QuarantinePolicy", "RecipientDecision", "Recommendation", "Scope", "Sidecar", "Signal",

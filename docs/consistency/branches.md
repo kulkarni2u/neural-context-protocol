@@ -59,18 +59,35 @@ A proposal is `blocked` and lists its `conflicts`: `base_changed`,
 
 The sidecar and the NCP store cannot commit together, so promotion is made
 repeatable. The chunk id is derived from the proposal, the request id and the
-entry. `apply` first looks for chunks an earlier attempt already wrote.
+entry. `apply` first completes what an earlier attempt already wrote.
+
+Before **every new write**, also within one call, it checks that the approval
+has not expired, that proposer, approver and caller still have access, and that
+every pinned source is where the approval assumed it. Only this merge's own
+replacements may have moved a pin. If a check fails, nothing more is written.
 
 | Result | Meaning | What to do |
 |---|---|---|
 | `applied` | Everything is visible in main | Nothing. Repeating returns the same result |
 | `partial` | Some entries are, or may be, visible; `items` says which | Fix the cause and call `apply` again with the **same `request_id`** |
 | `pending` | Nothing is visible, e.g. publishing is off | Call again later, same `request_id` |
-| `stale` | Base, branch or approval is out of date; nothing written | Rebase and propose again |
+| `stale` | Base, branch or approval is out of date; nothing written (unless a partial merge was abandoned) | Rebase and propose again |
 
 If a call ends without a result (timeout, crash), its outcome is unknown until
 you repeat it with the same `request_id`. `unfinished_merges()` and the
 maintenance backlog list merges that stopped part way.
+
+Finishing a `partial` merge depends on its `reason`:
+
+- `approval_expired`, `approver_not_authorized`: a reviewer calls `approve`
+  again with the same proposal and digest. That renews the approval for the
+  outstanding entries; its id does not change, so repeat the same `apply`.
+- `base_changed`: these entries were approved for a base that is gone. Call
+  `abandon`, and fork again from current main for what is still wanted.
+  Published entries stay.
+
+Callers may overlap on the same `request_id`. An `applied` merge stays applied,
+and a late or failing caller never replaces a better outcome of an entry.
 
 An entry that was published and has since been removed from NCP is reported as
 `withdrawn` and never written again, so that merge stays `partial`.

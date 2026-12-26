@@ -16,8 +16,10 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from ncp.consistency import Assumption
+from ncp.consistency import Assumption, ConfigDirectory
 from ncp.consistency.__main__ import main
+from ncp.consistency.errors import AccessDenied
+from ncp.context_policy import AccessFilter
 from ncp.principals import hash_token
 from ncp.stores.sqlite import SQLiteStore
 
@@ -115,7 +117,7 @@ def project(tmp_path: Path, make_world: Callable[..., Any]) -> tuple[Path, Any]:
 
 def _apply_args(root: Path, state: Path) -> list[str]:
     return ["maintain", "--apply", "--state", str(state), "--scope", "team", "--pipeline", "pipe",
-            "--project", str(root), "--principal", "ops"]
+            "--project", str(root), "--principal", "ops", "--no-access-filters"]
 
 
 @pytest.mark.parametrize("missing", ["--project", "--principal", "--scope", "--pipeline", "principals"])
@@ -142,6 +144,123 @@ def test_one_pass_with_configured_principals(project: tuple[Path, Any], tmp_path
     assert report["actions"]["sources_changed"] == 1
     assert report["actions"]["warnings_sent"] == 1
     assert [h["status"] for h in world.rows("holds")] == ["open"]
+
+
+# -- access filters ----------------------------------------------------------
+
+FILTERS = {"ops": None, "alice": None, "bob": AccessFilter(min_trust=0.5),
+           "carol": AccessFilter(allowed_src=frozenset({"user_verified", "tool_result"}))}
+POLICY = """[ops]
+[alice]
+[bob]
+min_trust = 0.5
+[carol]
+allowed_src = ["tool_result", "user_verified"]
+"""
+
+
+def _restricted(root: Path, make_world: Callable[..., Any], filters: dict[str, AccessFilter | None]) -> Any:
+    """Three owners of one assumption whose new version is weaker and inferred."""
+    (root / ".ncp").mkdir(parents=True)
+    _config(root, *FILTERS)
+    world = make_world(store=SQLiteStore(root / ".ncp" / "store.db"), name=f"{root.name}.db")
+    for name, access_filter in filters.items():
+        world.grant(name, reviewer=name == "ops", access_filter=access_filter)
+    world.write("t1", "content")
+    for name in ("alice", "bob", "carol"):
+        world.as_(name).register("task", [Assumption("k", "t1")], world.clock.now() + WEEK)
+    world.write("t2", "a guess", src="agent_inferred", base_trust=0.3)
+    assert world.store.supersede("t1", "t2")
+    return world
+
+
+def _eligibility(world: Any) -> dict[str, tuple[str, str]]:
+    return {row["recipient"]: (row["status"], row["reason"]) for row in world.rows("outbox")}
+
+
+def _policy_args(root: Path, world: Any, policy: Path) -> list[str]:
+    return [*_apply_args(root, world.state.path)[:-1], "--access-policy", str(policy)]
+
+
+def test_restricted_recipients_are_treated_alike_by_cli_and_python(
+    tmp_path: Path, make_world: Callable[..., Any]
+) -> None:
+    by_python = _restricted(tmp_path / "python", make_world, FILTERS)
+    assert by_python.as_("ops").run_once(dry_run=False).status == "completed"
+
+    by_cli = _restricted(tmp_path / "cli", make_world, FILTERS)
+    policy = tmp_path / "access.toml"
+    policy.write_text(POLICY)
+    done = _run(tmp_path, *_policy_args(tmp_path / "cli", by_cli, policy))
+    assert done.returncode == 0, done.stderr + done.stdout
+
+    unfiltered = _restricted(tmp_path / "open", make_world, dict.fromkeys(FILTERS))
+    unfiltered.as_("ops").run_once(dry_run=False)
+
+    assert _eligibility(by_cli) == _eligibility(by_python)
+    logs = [{(d["recipient"], d["notify"], d["reason"]) for i in w.rows("impacts")
+             for d in w.as_("ops").decision_log(i["change_id"])} for w in (by_cli, by_python)]
+    assert logs[0] == logs[1]
+    told = [{name for name, (status, _) in _eligibility(w).items() if status == "sent"}
+            for w in (by_cli, unfiltered)]
+    assert told == [{"alice"}, {"alice", "bob", "carol"}]
+
+
+def test_no_access_filters_is_refused_when_filters_were_used(
+    tmp_path: Path, make_world: Callable[..., Any]
+) -> None:
+    world = _restricted(tmp_path / "project", make_world, FILTERS)
+    content = world.state.path.read_bytes()
+    code, out = _invoke(*_apply_args(tmp_path / "project", world.state.path))
+    assert (code, out["error"]) == (2, "invalid_input")
+    assert "['bob', 'carol']" in out["message"]
+    assert world.state.path.read_bytes() == content
+
+
+def test_apply_needs_exactly_one_statement_about_filters(project: tuple[Path, Any], tmp_path: Path) -> None:
+    root, world = project
+    policy = tmp_path / "access.toml"
+    policy.write_text("[alice]\n[ops]\n")
+    args = _apply_args(root, world.state.path)
+    content = world.state.path.read_bytes()
+    assert _invoke(*args[:-1])[0] == 2
+    assert _invoke(*args, "--access-policy", policy)[0] == 2
+    assert world.state.path.read_bytes() == content
+    assert _invoke(*_policy_args(root, world, policy))[0] == 0
+
+
+@pytest.mark.parametrize("text", [
+    "[alice]\n", "[alice]\n[ops]\n[mallory]\n", "[alice]\nmin_trust = 2.0\n[ops]\n",
+    "[alice]\nmin_turst = 0.5\n[ops]\n", "alice = 1\n[ops]\n", "[alice", ""],
+    ids=["missing", "unknown", "range", "typo", "not_a_table", "syntax", "empty"])
+def test_an_unusable_policy_is_refused(project: tuple[Path, Any], tmp_path: Path, text: str) -> None:
+    root, world = project
+    policy = tmp_path / "access.toml"
+    policy.write_text(text)
+    content = world.state.path.read_bytes()
+    code, out = _invoke(*_policy_args(root, world, policy))
+    assert (code, out["error"]) == (2, "invalid_input")
+    assert world.state.path.read_bytes() == content
+
+
+def test_a_policy_that_breaks_during_a_pass_drops_no_warning(
+    tmp_path: Path, make_world: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    world = _restricted(root, make_world, FILTERS)
+    policy = tmp_path / "access.toml"
+    policy.write_text(POLICY)
+    world.directory = ConfigDirectory(root, "team", policy)
+    ops = world.as_("ops")
+    ops.poll()
+    policy.write_text("[alice")
+    with pytest.raises(AccessDenied):
+        ops.run_once(dry_run=False)
+    assert {status for status, _ in _eligibility(world).values()} <= {"pending", "inflight"}
+    policy.write_text(POLICY + "\n")
+    world.clock.advance(60)
+    assert ops.run_once(dry_run=False).status == "completed"
+    assert {n for n, (status, _) in _eligibility(world).items() if status == "sent"} == {"alice"}
 
 
 @pytest.fixture

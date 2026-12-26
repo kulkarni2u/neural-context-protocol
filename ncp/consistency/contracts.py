@@ -216,7 +216,7 @@ class ContractRegistry:
             with self.state.transaction() as connection:
                 if self._changed_since(connection, scope, seq, touched):
                     continue
-                self._insert(connection, scope, contract, states, parents)
+                self._insert(connection, scope, contract, states, parents, grant.access_filter is not None)
                 return contract
         raise RevisionConflict("sources kept changing during registration; try again")
 
@@ -268,7 +268,7 @@ class ContractRegistry:
 
     def _insert(
         self, connection: sqlite3.Connection, scope: Scope, contract: Contract,
-        states: Mapping[str, SourceState], parents: Mapping[str, SourceState],
+        states: Mapping[str, SourceState], parents: Mapping[str, SourceState], access_filtered: bool,
     ) -> None:
         now = self.clock.now()
         connection.execute(
@@ -288,7 +288,8 @@ class ContractRegistry:
                      required=item.required, now=now)
         watch(connection, scope, (*states.values(), *parents.values()), now)
         self.state.audit(connection, scope, "contract_registered", "contract", contract.contract_id,
-                         to_state="active", assumptions=len(contract.assumptions))
+                         to_state="active", assumptions=len(contract.assumptions),
+                         access_filtered=access_filtered)
 
     # -- read ------------------------------------------------------------
 

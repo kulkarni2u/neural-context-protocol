@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import random
 import sqlite3
 import threading
 import time
@@ -662,3 +664,291 @@ def test_a_proposer_cannot_supply_the_evidence_that_releases_their_promotion(wor
     world.evidence("own", world.revision(chunk_id), written_by="alice")
     with pytest.raises(EvidenceRejected):
         rita.transition(chunk_id, 1, "fine", "own", to="restored")
+
+
+# -- every new write needs a valid approval and unmoved pins -------------------
+
+
+def _interrupted(
+    world: Any, monkeypatch: pytest.MonkeyPatch, first: BranchEntry, second: BranchEntry
+) -> tuple[Any, Any]:
+    """An approved two-entry merge on ``s`` and ``dep``, killed right after its first write."""
+    base = _setup(world)
+    world.write("dep", "the topic has 100 partitions")
+    base["dep"] = world.revision("dep")
+    proposal, approval = _approved(world, base, first, second)
+    _fail_after(monkeypatch, world.store, "write", Crash())
+    with pytest.raises(Crash):
+        world.as_("alice").apply(approval.approval_id, "r1")
+    monkeypatch.undo()
+    return proposal, approval
+
+
+ADDED = _entry("a", DATABASE)
+REPLACING = _entry("a", DATABASE, base_source_id="s")
+SECOND = _entry("b", SKEW, evidence_ids=("ev2",))
+
+
+@pytest.mark.parametrize("first", [ADDED, REPLACING], ids=["added", "replacing"])
+def test_retry_after_expiry_writes_nothing_new_until_reapproved(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: BranchEntry
+) -> None:
+    proposal, approval = _interrupted(world, monkeypatch, first, SECOND)
+    world.clock.advance(approval.expires_at - world.clock.now())
+    alice = world.as_("alice")
+    for _ in range(2):
+        result = alice.apply(approval.approval_id, "r1")
+        assert (result.status, result.reason) == ("partial", "approval_expired")
+        assert {k: v["state"] for k, v in result.items.items()} == {"a": "reconciled", "b": "not_attempted"}
+    assert (len(_copies(tmp_path, DATABASE)), _copies(tmp_path, SKEW)) == (1, [])
+
+    with pytest.raises(AccessDenied):
+        alice.approve(proposal.proposal_id, proposal.digest, "still fine")
+    renewed = world.as_("rita").approve(proposal.proposal_id, proposal.digest, "still right")
+    assert (renewed.approval_id, renewed.expires_at > world.clock.now()) == (approval.approval_id, True)
+    with pytest.raises(ChangeConflict):
+        alice.apply(renewed.approval_id, "r2")
+    assert alice.apply(renewed.approval_id, "r1").status == "applied"
+    assert (len(_copies(tmp_path, DATABASE)), len(_copies(tmp_path, SKEW))) == (1, 1)
+
+
+def _after_first_write(monkeypatch: pytest.MonkeyPatch, store: Any, action: Any) -> None:
+    real, done = store.write, []
+
+    def write(chunk: Any, **kwargs: Any) -> bool:
+        written = real(chunk, **kwargs)
+        if chunk.content == DATABASE and not done:
+            done.append(True)
+            action()
+        return written
+
+    monkeypatch.setattr(store, "write", write)
+
+
+@pytest.mark.parametrize(("what", "reason"), [
+    ("expiry", "approval_expired"), ("revoked", "approver_not_authorized"), ("moved", "base_changed")])
+def test_conditions_are_checked_again_before_each_write_of_one_call(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str, reason: str
+) -> None:
+    base = _setup(world)
+    world.write("dep", "the topic has 100 partitions")
+    base["dep"] = world.revision("dep")
+    _, approval = _approved(world, base, ADDED, SECOND)
+    _after_first_write(monkeypatch, world.store, {
+        "expiry": lambda: world.clock.advance(approval.expires_at - world.clock.now()),
+        "revoked": lambda: world.directory.revoke(TEAM, "rita"),
+        "moved": lambda: world.write("dep", "the topic has 250 partitions"),
+    }[what])
+    result = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason, result.items["a"]["state"]) == ("partial", reason, "published")
+    assert _copies(tmp_path, SKEW) == []
+
+
+@pytest.mark.parametrize("how", ["rewritten", "superseded"])
+def test_retry_stops_when_another_pinned_source_moved(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    _, approval = _interrupted(world, monkeypatch, REPLACING, SECOND)
+    if how == "rewritten":
+        world.write("dep", "the topic has 250 partitions")
+    else:
+        world.replace("dep", "dep2", "the topic has 250 partitions")
+    result = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason) == ("partial", "base_changed")
+    assert result.items["a"]["state"] == "reconciled"
+    assert _copies(tmp_path, SKEW) == []
+
+
+@pytest.mark.parametrize("how", ["rewritten", "superseded", "other_pin_joins_ours"])
+def test_only_this_merges_own_change_is_exempt(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The entry that replaced ``s`` landed; then someone else changed what it left behind."""
+    _, approval = _interrupted(world, monkeypatch, REPLACING, SECOND)
+    world.clock.advance(approval.expires_at - world.clock.now())
+    ours = world.as_("alice").apply(approval.approval_id, "r1").items["a"]["chunk_id"]
+    proposal = world.rows("proposals")[0]
+    world.as_("rita").approve(proposal["proposal_id"], proposal["digest"], "still right")
+    if how == "rewritten":
+        world.write(ours, "somebody else's text", src="agent_inferred", base_trust=0.6,
+                    written_by="alice")
+    elif how == "superseded":
+        world.replace(ours, "theirs", "somebody else's text")
+    else:
+        assert world.store.supersede("dep", ours)
+    result = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason) == ("partial", "base_changed")
+    assert _copies(tmp_path, SKEW) == []
+
+
+# -- a delayed caller cannot undo what another one completed ---------------------
+
+
+def _delayed(
+    monkeypatch: pytest.MonkeyPatch, store: Any, content: str, meanwhile: Any, error: BaseException | None
+) -> None:
+    """The first caller to write ``content`` waits until ``meanwhile`` has run, then fails or goes on."""
+    real, held = store.write, []
+
+    def write(chunk: Any, **kwargs: Any) -> bool:
+        if chunk.content == content and not held:
+            held.append(True)
+            meanwhile()
+            if error is not None:
+                raise error
+        return real(chunk, **kwargs)
+
+    monkeypatch.setattr(store, "write", write)
+
+
+@pytest.mark.parametrize("content", [DATABASE, SKEW], ids=["first_entry", "second_entry"])
+@pytest.mark.parametrize("error", [OSError("timed out"), InvalidInput("refused"), None], ids=["store", "refused", "ok"])
+def test_a_delayed_caller_keeps_another_callers_success(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, error: BaseException | None
+) -> None:
+    _, approval = _two(world)
+    others: list[Any] = []
+    _delayed(monkeypatch, world.store, content,
+             lambda: others.append(world.as_("alice").apply(approval.approval_id, "r1")), error)
+    late = world.as_("alice").apply(approval.approval_id, "r1")
+    assert others[0].status == late.status == "applied"
+    row = world.rows("proposals")[0]
+    assert row["status"] == "applied"
+    assert {k: v["state"] in ("published", "reconciled") for k, v in json.loads(row["results_json"]).items()} == {
+        "a": True, "b": True}
+    assert (len(_copies(tmp_path, DATABASE)), len(_copies(tmp_path, SKEW))) == (1, 1)
+
+
+@pytest.mark.parametrize("ending", ["store", "revoked", "expired"])
+def test_a_delayed_caller_keeps_another_callers_partial_progress(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """The other caller published ``a`` and stopped; the late one has nothing better to report."""
+    _, approval = _two(world)
+
+    def meanwhile() -> None:
+        with monkeypatch.context() as patch:
+            _refuse_second(patch, world.store)
+            assert world.as_("alice").apply(approval.approval_id, "r1").status == "partial"
+        if ending == "revoked":
+            world.directory.revoke(TEAM, "rita")
+        elif ending == "expired":
+            world.clock.advance(approval.expires_at - world.clock.now())
+
+    _delayed(monkeypatch, world.store, DATABASE, meanwhile, OSError("timed out"))
+    late = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (late.status, late.items["a"]["state"]) == ("partial", "published")
+    row = world.rows("proposals")[0]
+    assert (row["status"], json.loads(row["results_json"])["a"]["state"]) == ("partial", "published")
+    assert _copies(tmp_path, SKEW) == []
+
+
+def test_a_late_refusal_does_not_report_nothing_visible(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One caller decides 'stale' while another one's write is landing."""
+    _, approval = _two(world)
+    alice = world.as_("alice")
+    real, others = alice.branches._publish, []
+
+    def publish(*args: Any, **kwargs: Any) -> str:
+        if not others:
+            world.clock.advance(approval.expires_at - world.clock.now())
+            others.append(world.as_("alice").apply(approval.approval_id, "r1"))
+        return str(real(*args, **kwargs))
+
+    monkeypatch.setattr(alice.branches, "_publish", publish)
+    late = alice.apply(approval.approval_id, "r1")
+    assert others[0].status == "stale"
+    assert (late.status, late.reason, late.items["a"]["state"]) == ("partial", "approval_expired", "published")
+    assert _proposal_status(world) == "partial"
+    assert _copies(tmp_path, SKEW) == []
+
+
+def test_an_abandoned_merge_is_not_continued_or_reopened(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proposal, approval = _two(world)
+    alice = world.as_("alice")
+
+    def abandon() -> None:
+        with monkeypatch.context() as patch:
+            _refuse_second(patch, world.store)
+            assert world.as_("alice").apply(approval.approval_id, "r1").status == "partial"
+        branch = world.rows("branches")[0]
+        alice.abandon(branch["branch_id"], branch["revision"], "wrong idea")
+
+    _delayed(monkeypatch, world.store, DATABASE, abandon, None)
+    assert alice.apply(approval.approval_id, "r1").status == "stale"
+    assert (_proposal_status(world), world.rows("branches")[0]["status"]) == ("stale", "abandoned")
+    assert _copies(tmp_path, SKEW) == []
+    with pytest.raises(TransitionRefused):
+        world.as_("rita").approve(proposal.proposal_id, proposal.digest, "again")
+
+
+def test_another_reviewer_can_renew_a_partial_merge(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proposal, approval = _interrupted(world, monkeypatch, ADDED, SECOND)
+    world.directory.revoke(TEAM, "rita")
+    result = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason) == ("partial", "approver_not_authorized")
+    world.grant("rob", reviewer=True)
+    world.as_("rob").approve(proposal.proposal_id, proposal.digest, "taking over")
+    assert world.as_("alice").apply(approval.approval_id, "r1").status == "applied"
+    assert (len(_copies(tmp_path, DATABASE)), len(_copies(tmp_path, SKEW))) == (1, 1)
+
+
+def test_a_store_that_goes_down_during_apply_leaves_a_partial_merge(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, approval = _two(world)
+    with monkeypatch.context() as patch:
+
+        def down(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("store is down")
+
+        def write(*args: Any, **kwargs: Any) -> Any:
+            patch.setattr(world.store, "get_chunk_records_by_ids", down)
+            raise OSError("store is down")
+
+        patch.setattr(world.store, "write", write)
+        result = world.as_("alice").apply(approval.approval_id, "r1")
+    assert (result.status, result.reason) == ("partial", "store_error:OSError")
+    assert world.as_("alice").apply(approval.approval_id, "r1").status == "applied"
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_concurrent_callers_with_failures_never_lose_progress(
+    world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    _, approval = _two(world)
+    real, luck, lock = world.store.write, random.Random(seed), threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def write(chunk: Any, **kwargs: Any) -> bool:
+        with lock:
+            before, after, pause = luck.random() < 0.4, luck.random() < 0.3, luck.random() * 0.02
+        time.sleep(pause)
+        if before:
+            raise OSError("not sent")
+        written = real(chunk, **kwargs)
+        if after:
+            raise OSError("reply lost")
+        return written
+
+    def run(_: int) -> list[str]:
+        barrier.wait(timeout=30)
+        return [world.as_("alice").apply(approval.approval_id, "r1").status for _ in range(3)]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "write", write)
+        with ThreadPoolExecutor(8) as pool:
+            for statuses in pool.map(run, range(8)):
+                # Once a caller has seen "applied", it stays that way.
+                assert statuses == sorted(statuses, key=lambda s: s == "applied"), statuses
+    assert world.as_("alice").apply(approval.approval_id, "r1").status == "applied"
+    assert (len(_copies(tmp_path, DATABASE)), len(_copies(tmp_path, SKEW))) == (1, 1)
+    applied = [r["seq"] for r in world.rows("audit", "action='merge_applied' AND to_state='applied'")]
+    assert len(applied) == 1
+    assert world.rows("audit", "action='merge_applied' AND seq>?", applied[0]) == []

@@ -58,14 +58,31 @@ A real pass takes the store and the `[principals]` from an NCP project:
 
 ```bash
 python -m ncp.consistency maintain --apply --state team.db --project . \
-    --scope team --pipeline orders --principal ops --every 30
+    --scope team --pipeline orders --principal ops \
+    --access-policy access.toml --every 30
 ```
 
 - Every recipient must be a configured principal, or their warnings are
   suppressed. The config is read again when it changes, so removing a
   principal takes effect at the next unit.
-- `[principals]` has no access filters. If you use filters, run the worker from
-  Python with your own directory.
+- `[principals]` has no access filters, so `--apply` asks for them: either
+  `--access-policy FILE` or, if nobody has a filter, `--no-access-filters`. The
+  latter is refused if someone registered or subscribed under a filter.
+- The policy file has one table for **every** principal, with the fields of
+  NCP's `AccessPolicy`; an empty table means no filter. If it is missing,
+  incomplete or invalid, nothing runs, and a running worker stops with its
+  queue intact.
+
+  ```toml
+  [ops]
+
+  [bob]
+  min_trust = 0.5
+  allowed_src = ["tool_result", "user_verified"]
+  ```
+
+- Use the same file from Python, so both decide alike:
+  `directory=ConfigDirectory(".", "team", "access.toml")`.
 - Use the project whose store the contracts were registered against. In any
   other store the sources look missing, and everything gets held.
 
@@ -76,7 +93,7 @@ only its owner can open.
 
 | To | Do |
 |---|---|
-| Start, or restart after an upgrade or crash | `docs/consistency/restart_worker.sh team.db . team orders ops 30` |
+| Start, or restart after an upgrade or crash | `docs/consistency/restart_worker.sh team.db . team orders ops access.toml 30` (`none` instead of a file: no filters) |
 | Stop one worker | `docs/consistency/restart_worker.sh --stop team.db`, or send SIGTERM. It finishes its unit and releases the lease |
 | Stop all workers of a pipeline, on any process | `python -m ncp.consistency pause --state team.db --scope team --pipeline orders --reason "..."` |
 | Let them go on from the saved position | `python -m ncp.consistency resume --state team.db --scope team --pipeline orders --reason "..."` |

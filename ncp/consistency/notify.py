@@ -222,7 +222,7 @@ class Notifier:
                  role, float(expires_at), now),
             )
             self.state.audit(connection, scope, "subscribed", "subscription", subscription.subscription_id,
-                             to_state="active", kind=kind)
+                             to_state="active", kind=kind, access_filtered=grant.access_filter is not None)
         return subscription
 
     def cancel(self, subscription_id: str, scope: Scope) -> None:

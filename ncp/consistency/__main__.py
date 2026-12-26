@@ -15,40 +15,17 @@ from typing import Any
 import click
 
 from ncp.config import load_config
-from ncp.consistency.access import Grant, PrincipalDirectory, Scope, StaticDirectory
+from ncp.consistency.access import ConfigDirectory, PrincipalDirectory, Scope, StaticDirectory
 from ncp.consistency.demo import run_demo
-from ncp.consistency.errors import ConsistencyError, NotFound, StateError
+from ncp.consistency.errors import ConsistencyError, InvalidInput, NotFound, StateError
 from ncp.consistency.maintenance import Lease, MaintenanceLimits, MaintenanceReport
 from ncp.consistency.state import Sidecar
 from ncp.consistency.wrapper import Consistency
-from ncp.principals import CAP_ADMIN, Principal, load_principals
+from ncp.principals import CAP_ADMIN, Principal
 from ncp.stores.factory import create_store
 
 _MAX_SCOPES = 100
 _MAX_EXPORT = 10_000
-
-
-class _ConfigDirectory:
-    """Principals from ``.ncp/config.toml``, read again when the file changes."""
-
-    def __init__(self, project: Path, principal_scope: str) -> None:
-        self._project = project
-        self._scope = principal_scope
-        self._path = load_config(cwd=project).project_root / ".ncp" / "config.toml"
-        self._seen: tuple[int, int] | None = None
-        self._known = StaticDirectory()
-
-    def lookup(self, principal_scope: str, principal: str) -> Grant | None:
-        try:
-            info = self._path.stat()
-            if (info.st_mtime_ns, info.st_size) != self._seen:
-                registry = load_principals(load_config(cwd=self._project).principals_config)
-                self._known = (StaticDirectory() if registry is None
-                               else StaticDirectory.from_registry(self._scope, registry))
-                self._seen = (info.st_mtime_ns, info.st_size)
-        except (OSError, ValueError):
-            return None  # an unreadable file grants nothing
-        return self._known.lookup(principal_scope, principal)
 
 
 def _operator(principal_scope: str) -> StaticDirectory:
@@ -76,6 +53,15 @@ def _scopes(state: Sidecar, principal_scope: str | None, pipeline: str | None) -
         ).fetchall()
     return [(row[0], row[1]) for row in rows
             if principal_scope in (None, row[0]) and pipeline in (None, row[1])]
+
+
+def _filtered(state: Sidecar, principal_scope: str, pipeline: str) -> list[str]:
+    """Principals who registered or subscribed under an access filter."""
+    with state.read() as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT DISTINCT actor FROM audit WHERE principal_scope=? AND pipeline_id=? AND action IN"
+            " ('contract_registered', 'subscribed') AND json_extract(detail_json, '$.access_filtered')"
+            " ORDER BY actor", (principal_scope, pipeline))]
 
 
 class _Group(click.Group):
@@ -122,6 +108,10 @@ def demo(temporary_store: bool, output: str, state_path: Path) -> None:
 @click.option("--project", type=click.Path(path_type=Path, exists=True, file_okay=False),
               help="NCP project with the store and [principals] to use; needed with --apply.")
 @click.option("--principal", help="Principal to act as; needed with --apply.")
+@click.option("--access-policy", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="TOML file with every principal's access filter. This or --no-access-filters with --apply.")
+@click.option("--no-access-filters", is_flag=True,
+              help="Confirm that no principal of this sidecar is used with an access filter.")
 @click.option("--every", type=click.FloatRange(min=0.1), help="Keep running with this many seconds in between.")
 @click.option("--lease-seconds", type=click.FloatRange(min=1), default=60.0, show_default=True)
 @click.option("--max-rows", type=click.IntRange(min=1), default=500, show_default=True)
@@ -129,8 +119,8 @@ def demo(temporary_store: bool, output: str, state_path: Path) -> None:
 @click.option("--max-seconds", type=click.FloatRange(min=0.1), default=30.0, show_default=True)
 def maintain(
     state_path: Path, dry_run: bool, principal_scope: str | None, pipeline: str | None, project: Path | None,
-    principal: str | None, every: float | None, lease_seconds: float, max_rows: int, max_notifications: int,
-    max_seconds: float,
+    principal: str | None, access_policy: Path | None, no_access_filters: bool, every: float | None,
+    lease_seconds: float, max_rows: int, max_notifications: int, max_seconds: float,
 ) -> None:
     """Report due maintenance, or carry it out with --apply.
 
@@ -151,14 +141,19 @@ def maintain(
         return
     if not (principal_scope and pipeline and project and principal):
         raise click.UsageError("--apply needs --scope, --pipeline, --project and --principal")
-    config = load_config(cwd=project)
-    if load_principals(config.principals_config) is None:
-        # Without them every recipient would look revoked and lose their warnings.
-        raise click.UsageError(f"no [principals] in the NCP config of {project}")
+    if (access_policy is None) is not no_access_filters:
+        # [principals] cannot hold access filters. Guessing "none" would warn people
+        # about sources they may not read.
+        raise click.UsageError("--apply needs either --access-policy FILE or --no-access-filters")
     if not state_path.exists():
         raise StateError(f"no sidecar at {state_path}")
-    guarded = _open(Sidecar(state_path), Scope(principal_scope, pipeline, principal),
-                    _ConfigDirectory(project, principal_scope), create_store(config))
+    directory = ConfigDirectory(project, principal_scope, access_policy)
+    directory.check()
+    state = Sidecar(state_path)
+    if no_access_filters and (filtered := _filtered(state, principal_scope, pipeline)):
+        raise InvalidInput(f"these principals used an access filter, so --access-policy is needed: {filtered}")
+    guarded = _open(state, Scope(principal_scope, pipeline, principal),
+                    directory, create_store(load_config(cwd=project)))
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
