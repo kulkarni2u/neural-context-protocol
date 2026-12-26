@@ -21,5 +21,5 @@ one shared by all contracts, one owner per contract):
   that never reached a receiver, `duplicates_with_effect` repeats that
   `receive` accepted. Either one makes the exit status 1.
 
-Timings depend on the machine and are not gated. Results of the last run are
+Timings depend on the machine and are not gated. Results of the last run (both backends) are
 in [results.json](results.json).
