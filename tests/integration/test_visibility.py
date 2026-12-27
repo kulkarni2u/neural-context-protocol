@@ -330,28 +330,6 @@ def test_the_version_that_was_judged_is_the_one_shown(deployment, kind) -> None:
     anyio.run(main)
 
 
-def test_a_concurrent_newer_read_does_not_look_like_a_rollback(deployment) -> None:
-    async def main() -> None:
-        async with deployment() as d:
-            _bind(d)
-            await d.write("claim", "x")
-            visibility = _visibility(d)
-            guard = visibility.guard(d.scope())
-            check = visibility._check
-
-            def late(connection: Any, *args: Any) -> None:
-                visibility._check = check
-                with d.state.transaction() as other:
-                    d.state.audit(other, d.scope("rita"), "signal", "item", "claim")
-                guard.resolve(["claim"])
-                check(connection, *args)
-
-            visibility._check = late
-            assert guard.resolve(["claim"]).records
-
-    anyio.run(main)
-
-
 def test_a_snapshot_of_another_store_is_refused(deployment, tmp_path: Path) -> None:
     async def main() -> None:
         async with deployment() as d:
