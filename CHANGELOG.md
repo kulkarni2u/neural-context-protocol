@@ -29,8 +29,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   works in regret replay, cached reports and the debt report, which now also
   ranks open holds and unresolved impacts.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
-  `async_get_pipeline_goal_versions`; every store gained `link_turn_sources`
-  and `get_turn_sources`.
+  `async_get_pipeline_goal_versions`; every store records what a turn rests on:
+  `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as
+  `async_link_turn_sources` and `async_get_turn_sources`.
 - A quarantine now covers every stored copy of the text: all originals along
   `raw_ref` and all copies of them, not only the direct original.
 - `Sidecar(path, create=False)` opens an existing sidecar and never creates or
