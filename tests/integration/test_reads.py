@@ -706,6 +706,22 @@ def test_a_stream_notices_a_change_that_only_its_policy_or_a_whisper_makes_relev
     anyio.run(main)
 
 
+def test_a_context_that_is_cut_down_afterwards_keeps_its_sources(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+
+            def cut(*, guard: Any) -> tuple[Any, Any]:
+                assembler = Assembler(guard=guard, config=_config(d))
+                whole = assembler.assemble(conscious=_agent(), budget=BudgetContext(), query_text=QUERY)
+                return whole, assembler.refit(whole, budget=BudgetContext(), max_tokens=60, query_text=QUERY)
+
+            whole, less = await _read(d, cut)
+            assert len(less.chunks) < len(whole.chunks) and less.sources == whole.sources and whole.sources
+
+    anyio.run(main)
+
+
 def test_a_context_as_of_an_earlier_time_is_judged_at_that_time(deployment, kind) -> None:
     async def main() -> None:
         async with deployment(kind) as d:

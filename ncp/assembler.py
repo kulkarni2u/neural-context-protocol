@@ -925,7 +925,7 @@ class Assembler:
             conscious_tokens=result.conscious_tokens,
             conscious_truncated=result.conscious_truncated,
             delivered_hashes=delivered_hashes_for(chunks),
-            sources=result.sources,
+            basis=result.basis,
         )
 
     def apply_post_middleware(self, text: str) -> str:
