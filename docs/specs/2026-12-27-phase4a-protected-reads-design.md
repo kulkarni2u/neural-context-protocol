@@ -1,0 +1,108 @@
+# Phase 4A — Cheaper checks for protected streams
+
+Status: for review (2026-12-27)
+Source: "NCP / Sarathi Phase 4 implementation plan", pages 1–3 and 6
+Baseline: `7a729d3` (main). Recovery is a separate follow-up; its design is in
+[2026-12-27-phase4a-recovery-design.md](2026-12-27-phase4a-recovery-design.md).
+
+## Goal
+
+A guarded `stream` checks everything the answer rests on before each piece and
+once more at the end. Keep that boundary. Reduce the work done inside one check.
+
+## Where the time goes
+
+`benchmarks/integration/streams.py` splits a check into its parts. On the
+baseline, SQLite, 10,000 dependencies, 1,000 holds, with a task:
+
+| Part | ms per check | Calls |
+|---|---|---|
+| Hold lookup | 13.6 | 3 |
+| Task validation, without holds | 2.5 | 1 |
+| Basis reads, without holds | 1.4 | 1 |
+| Policy evaluation | 0.07 | 5 |
+
+One check loads the same holds, and the ids they were merged into, three times:
+for the earlier turns, for the shown chunks and for the task's sources. It opens
+the sidecar seven times. The cost is repetition, not one slow scan.
+
+## Approaches considered
+
+| | Approach | Verdict |
+|---|---|---|
+| A | Read each fact once per check, and hand the same facts to the existing rules | **Chosen.** No schema change, no state between checks, one set of rules |
+| B | Index hold membership in the sidecar (`aliases`, `raw_ref`, `covered_json`) | Deferred. Needs sidecar schema v2, and an older package refuses to open a newer file, which breaks "go back to the earlier version". A is enough for the target |
+| C | Keep a verdict until a revision counter moves | Rejected. No counter covers all writers of a store, and an expiry is written by nobody |
+
+## Design
+
+`ncp/integration/checks.py` makes one check in three steps:
+
+1. **Sidecar, one read transaction.** Binding, age, holds, and with `task_id` the
+   task's active contracts, their open holds and unfinished impact walks. It is
+   closed before the store is asked, because an open read blocks writers.
+2. **Store.** All ids known in advance (basis, sources of the task) in one batch:
+   records first, then aliases of these ids and of the held ones. A merge that is
+   committed before the aliases are read is therefore noticed. Whatever a rule
+   asks for beyond that is loaded when it asks.
+3. **Sidecar again, with `task_id`.** The contracts must still be active in the
+   same revision, with no unfinished walk: something may have been committed
+   while the store was being read.
+
+The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
+`ContractRegistry._check` run unchanged; only where they read from differs.
+
+- What was read lives for one check. Nothing is carried to the next one.
+- The clock is read after the store, so an expiry needs no write to be noticed.
+- If the task is not plainly valid, the original `validate` runs, so that drift is
+  recorded as a hold as before. The answer stops whatever that returns.
+- Any error stops the answer. There is no fallback to fewer checks.
+
+### Rollback
+
+`Visibility(..., strict=True)`, or `[knowledge] strict_checks = true`, uses the
+original path, which stays in the code unchanged. Nothing is stored differently,
+so there is nothing to migrate back.
+
+### Interface changes
+
+Two additions, both optional: the `strict` argument and the `strict_checks` key.
+`[knowledge]` refuses unknown keys, so remove `strict_checks` before going back to
+an older package.
+
+## Success criteria
+
+| | Target |
+|---|---|
+| p95 between pieces: 10,000 dependencies, 1,000 holds, task, both backends | at least 50% lower than main; median of 5 or more paired runs |
+| Statements per piece on that workload | at least 50% fewer than 14 + 39 |
+| p95 without holds | at most 10% higher |
+| Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector |
+| Interrupted answers | never finished, never memoized |
+
+## Risks
+
+| Risk | What covers it |
+|---|---|
+| A change is seen later than before | Every fact is read after the check starts; tests change something before and during a check |
+| A dependency outside the visible context is missed | Task sources are loaded from the contract, not from the context; parity test |
+| The two paths drift apart later | Shared rules; the parity test replays the same events through both |
+| Longer read transactions block writers | The transaction ends before the store is asked |
+
+## Out of scope
+
+Hold index (B), recovery migration, anything in Sarathi, publishing a package,
+enabling protected execution.
+
+## Plan
+
+| | Step | Depends on | Proof |
+|---|---|---|---|
+| 1 | Paired benchmark and profile | – | reproduces 14 + 39 statements on main |
+| 2 | Failing test: statements per check | 1 | red on main: 53 statements, 3 hold reads |
+| 3 | `checks.py`, `strict`, `strict_checks` | 2 | step 2 green, existing tests unchanged |
+| 4 | Parity tests on all backends, with an unguarded control | 3 | same outcome for every event |
+| 5 | Paired runs on both backends | 3 | raw results next to the benchmark |
+| 6 | Full suite, lint, build, gates; review; docs and changelog | 4, 5 | logs in the hand-off |
+
+Undo: `strict_checks = true` at run time, or revert the commits. No data changes.

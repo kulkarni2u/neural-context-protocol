@@ -22,6 +22,7 @@ from ncp.consistency.state import digest
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
+from ncp.integration.checks import still_supported
 from ncp.integration.visibility import Resolution, VisibleRecord, intersect_filters
 from ncp.stores.consolidation import is_near_duplicate
 from ncp.stores.graph import parse_supersedes_ids
@@ -540,8 +541,9 @@ class Emission:
 
     ``check`` runs before each piece and once more before the answer is kept.
     It reads everything the answer rests on again: grant, holds, every source,
-    and the task's contract. Nothing cheaper would do. No counter covers all
-    writers of a store, and an expiry is written by nobody.
+    and the task's contract. Nothing less would do. No counter covers all
+    writers of a store, and an expiry is written by nobody. Each fact is read
+    once per check (``ncp.integration.checks``), unless the guard is ``strict``.
     """
 
     def __init__(self, store: ProtectedStore, shown: Shown, basis: Basis | None = None, *,
@@ -554,6 +556,13 @@ class Emission:
         self.check()
 
     def check(self) -> None:
+        if self._store.guard.visibility.strict:
+            self._check_strictly()
+        elif self._basis is None or not still_supported(
+                self._store, self._shown, self._basis, as_of=self._as_of, task_id=self._task_id):
+            raise ReadInterrupted()
+
+    def _check_strictly(self) -> None:
         if self._basis is None or not self._basis.supported_by(self._store.basis_of(self._shown, self._as_of)):
             raise ReadInterrupted()
         if self._task_id is not None and self._store.guard.validate(self._task_id).requires_revalidation:

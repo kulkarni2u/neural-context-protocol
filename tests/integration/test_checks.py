@@ -1,0 +1,523 @@
+"""Phase 4A: one check reads each fact once, and decides what the strict path decides.
+
+``Outcome`` is everything a caller or an operator could tell the two paths
+apart by. Each event is replayed on a fresh project for either path.
+"""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from collections import Counter
+from contextlib import suppress
+from dataclasses import dataclass
+from functools import partial
+from typing import Any
+
+import anyio
+import pytest
+
+import ncp.api as api
+from ncp.consistency import Assumption, Sidecar
+from ncp.consistency.errors import AccessDenied, ConsistencyError
+from ncp.context_policy import AccessFilter
+from ncp.integration import ReadInterrupted, VisibilityUnavailable
+from ncp.integration.reads import Emission, ShownParts
+
+from test_reads import PIPE, QUERY, Provider, _agent, _config, _drain, _read, _turn, _whisper
+from test_visibility import _bind, _merge, _visibility
+
+TASK = "size"
+UNFINISHED = (
+    "INSERT INTO impacts (principal_scope, pipeline_id, change_id, impact_ref, payload_sha256, actor, source_id,"
+    " old_revision, new_revision, current_revision, out_of_order, status, walk_revision, cursor_json, created_at,"
+    " updated_at) VALUES ('team','pipe','c','i','p','rita','x','a','b','b',0,'incomplete',1,'{}',0,0)")
+MARKER = "STALE250"
+
+
+class Marked(Provider):
+    """Repeats the marker in each later piece if its context has it. ``last`` runs after the last piece."""
+
+    def __init__(self, during: Any = None, last: Any = None) -> None:
+        super().__init__(during)
+        self.last = last
+
+    def stream(self, ncp_context: str, user_turn: str) -> Any:
+        self.contexts.append(ncp_context)
+        known = MARKER if MARKER in ncp_context else "nothing"
+        yield "first "
+        self._meanwhile()
+        yield f"second {known} "
+        yield f"third {known}"
+        if self.last is not None:
+            anyio.from_thread.run(self.last)
+
+
+async def _seed(d: Any, *, lifetime: float = 3600) -> str:
+    """A chunk the context shows, one only an earlier turn rests on, one only the task depends on."""
+    _bind(d)
+    await d.write("topic", f"kafka partitions are {MARKER}", expiry=d.clock.now() + 600)
+    await d.write("old_basis", "consumer lag was 7")
+    await d.write("elsewhere", "unrelated payroll note")
+    await d.write("bystander", "unrelated travel note")
+    await d.quarantine("bystander")
+    await d.do("alice", "register", TASK, [Assumption("lag", "elsewhere")], d.clock.now() + lifetime)
+    return await _turn(d, "t_old", "old_basis")
+
+
+async def _rewrite(d: Any) -> None:
+    await d.write("topic", "kafka partitions are 500", expiry=d.clock.now() + 600)
+
+
+async def _supersede(d: Any) -> None:
+    await d.write("newer", "kafka partitions are 500")
+    await d.raw("supersede", "topic", "newer")
+
+
+async def _revoke(d: Any) -> None:
+    d.directory.revoke("team", "alice")
+
+
+async def _narrow(d: Any) -> None:
+    d.grant("alice", access_filter=AccessFilter(min_trust=0.99))
+
+
+async def _expire(d: Any) -> None:
+    d.clock.advance(601)
+
+
+async def _hold(d: Any) -> None:
+    await d.quarantine("topic")
+
+
+async def _merge_into_held(d: Any) -> None:
+    """The hold names an id that is merged into the shown chunk only afterwards."""
+    await d.write("twin", "another text")
+    await d.quarantine("twin")
+    await _merge(d, "twin", "topic")
+
+
+async def _merge_twice(d: Any) -> None:
+    """As before, but through a third id that nothing holds."""
+    for name in ("twin", "between"):
+        await d.write(name, f"text of {name}")
+    await d.quarantine("twin")
+    await _merge(d, "twin", "between")
+    await _merge(d, "between", "topic")
+
+
+async def _changed_back(d: Any) -> None:
+    """Every revision is as the contract expects. Only the recorded hold says that it was not."""
+    old = await d.do("alice", "source", "elsewhere")
+    await d.write("elsewhere", "unrelated payroll note, corrected")
+    new = await d.do("alice", "source", "elsewhere")
+    await d.do("alice", "ingest", "change", "elsewhere", old.revision, new.revision)
+    await d.write("elsewhere", "unrelated payroll note")
+
+
+async def _unfinished_walk(d: Any) -> None:
+    with d.state.transaction() as connection:
+        connection.execute(UNFINISHED)
+
+
+async def _earlier_turn(d: Any) -> None:
+    await d.write("old_basis", "consumer lag was 9")
+
+
+async def _task_only(d: Any) -> None:
+    await d.write("elsewhere", "unrelated payroll note, corrected")
+
+
+async def _task_held(d: Any) -> None:
+    await d.quarantine("elsewhere")
+
+
+async def _task_expired(d: Any) -> None:
+    d.clock.advance(61)  # the shown chunk is valid for longer
+
+
+async def _task_retired(d: Any) -> None:
+    with d.state.read() as connection:
+        row = connection.execute("SELECT contract_id, revision FROM contracts").fetchone()
+    await d.do("alice", "retire", row["contract_id"], row["revision"], "over")
+
+
+async def _task_registered_twice(d: Any) -> None:
+    await d.do("alice", "register", TASK, [Assumption("b", "bystander2")], d.clock.now() + 3600)
+
+
+async def _unrelated(d: Any) -> None:
+    await d.write("stranger", "nobody asked for this")
+    await d.write("stranger", "nobody asked for this, corrected")
+    await d.quarantine("stranger")
+
+
+STOPS = {
+    "same_id": _rewrite, "supersession": _supersede, "revocation": _revoke, "narrower_filter": _narrow,
+    "clock_only": _expire, "hold": _hold, "merge_into_held": _merge_into_held, "merge_twice": _merge_twice,
+    "changed_back": _changed_back, "unfinished_walk": _unfinished_walk, "earlier_turn": _earlier_turn,
+    "task_only": _task_only, "task_held": _task_held, "task_expired": _task_expired, "task_retired": _task_retired,
+}
+GOES_ON = {"unrelated": _unrelated, "second_contract": _task_registered_twice}
+
+
+@dataclass
+class Outcome:
+    error: str | None
+    pieces: list[str]
+    context: str
+    sources: dict[str, str]
+    readable: dict[str, str]
+    memos: int
+    turns: list[str]
+    contracts: list[tuple[Any, ...]]
+    audit: list[tuple[Any, ...]]
+
+
+async def _replay(d: Any, event: Any, *, strict: bool, at: str) -> Outcome:
+    earlier = await _seed(d, lifetime=60 if event is _task_expired else 3600)
+    await d.write("bystander2", "unrelated weather note")
+    memos: list[Any] = []
+    name = "async_record_memo" if d.is_async else "record_memo"
+    record = getattr(d.store, name)
+    setattr(d.store, name, lambda **memo: (memos.append(1), record(**memo))[1])
+    guard = _visibility(d, strict=strict).guard(d.scope())
+    happens = partial(event, d)
+    provider = Marked(happens) if at == "next_piece" else Marked(last=happens)
+    pieces: list[str] = []
+    error = None
+    seen: list[dict[str, str]] = []
+
+    def drain(**kwargs: Any) -> None:
+        begin = api._begin_turn
+
+        def noted(**arguments: Any) -> Any:
+            started = begin(**arguments)
+            seen.append(dict(started.assembly.sources or {}))
+            return started
+
+        api._begin_turn = noted
+        try:
+            _drain(**kwargs)
+        finally:
+            api._begin_turn = begin
+
+    try:
+        await _read(d, drain, guard=guard, out=pieces, adapter=provider, agent=_agent(recent=[earlier]), turn=QUERY,
+                    config=_config(d), k=2, task_id=TASK)
+    except Exception as exc:  # noqa: BLE001  which one it is, is compared
+        error = type(exc).__name__
+    readable: dict[str, str] = {}
+    if error != "AccessDenied":
+        found = guard.resolve(["topic", "newer", "old_basis", "elsewhere", "bystander", "stranger"])
+        found = await found if d.is_async else found
+        readable = {i: r.revision for i, r in found.records.items()}
+    with d.state.read() as connection:
+        contracts = [tuple(row) for row in connection.execute(
+            "SELECT c.task, c.revision, c.status, (SELECT COUNT(*) FROM holds h WHERE h.contract_id=c.contract_id"
+            " AND h.status='open') FROM contracts c ORDER BY c.rowid")]
+        audit = [tuple(row) for row in connection.execute("SELECT action, actor, entity_kind FROM audit ORDER BY seq")]
+    turns = sorted(t.result or "" for t in await d.raw("recent_turns", pipeline_id=PIPE, limit=9))
+    return Outcome(error, pieces, provider.contexts[0], seen[0], readable, len(memos), turns, contracts, audit)
+
+
+@pytest.mark.parametrize("at", ["next_piece", "completion"])
+@pytest.mark.parametrize("name", [*STOPS, *GOES_ON])
+def test_both_paths_stop_at_the_same_boundary(deployment, kind, name, at) -> None:
+    async def main() -> None:
+        found = []
+        for strict in (True, False):
+            async with deployment(kind, f"strict_{strict}") as d:
+                found.append(await _replay(d, {**STOPS, **GOES_ON}[name], strict=strict, at=at))
+        strict_outcome, outcome = found
+        assert outcome == strict_outcome
+        assert MARKER in outcome.context and "summary of t_old" in outcome.context
+        assert "payroll" not in outcome.context, "only the task depends on it"
+        assert set(outcome.sources) == {"topic", "old_basis"}
+        every = ["first ", f"second {MARKER} ", f"third {MARKER}"]
+        if name in GOES_ON:
+            assert (outcome.error, outcome.pieces, outcome.memos) == (None, every, 1)
+            return
+        assert outcome.error == ("AccessDenied" if name == "revocation" else "ReadInterrupted")
+        assert outcome.pieces == (["first "] if at == "next_piece" else every)
+        assert outcome.memos == 0 and outcome.turns == ["summary of t_old"], "it is never finished"
+
+    anyio.run(main)
+
+
+def test_without_a_guard_the_stale_marker_does_come_out(deployment, kind) -> None:
+    """The control: the same events really do put stale text into later pieces."""
+    if kind == "pgvector-async":
+        pytest.skip("the async store has no context assembly of its own, so nothing unguarded to compare with")
+
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            pieces: list[str] = []
+            await anyio.to_thread.run_sync(partial(
+                _drain, out=pieces, adapter=Marked(partial(_rewrite, d)), agent=_agent(), turn=QUERY, store=d.store,
+                config=_config(d), k=2))
+            assert "500" in await d.content("topic")
+            assert pieces == ["first ", f"second {MARKER} ", f"third {MARKER}"]
+
+    anyio.run(main)
+
+
+# -- cost ------------------------------------------------------------------
+
+
+class Counting:
+    """A store that notes each call and the ids it is asked for."""
+
+    def __init__(self, store: Any) -> None:
+        self.path, self.config, self._store = store.path, store.config, store
+        self.calls: list[str] = []
+        self.ids: Counter[tuple[str, str]] = Counter()
+
+    def __getattr__(self, name: str) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self.calls.append(name)
+            if args and isinstance(args[0], (list, tuple)):
+                self.ids.update((name, i) for i in args[0])
+            return getattr(self._store, name)(*args, **kwargs)
+
+        return call
+
+
+def _emission(d: Any, store: Any = None, **options: Any) -> Emission:
+    """The check of a context that shows ``topic`` and the earlier turn, for the task."""
+    guard = _visibility(d, store=store or d.store, **options).guard(d.scope())
+    protected = guard.store()
+    chunks = protected.get_chunks_by_ids(["topic"])
+    whispers = protected.peek_whispers(agent_id="alice")
+    return Emission(protected, ShownParts(chunks, whispers, {"topic": "retrieval"}), task_id=TASK)
+
+
+def test_a_check_reads_each_fact_once(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await _whisper(d, "w", ref="old_basis")
+            with d.state.transaction() as connection:
+                connection.executemany(  # more than two batches of held ids
+                    "INSERT INTO quarantines VALUES ('team','pipe',?,'quarantined',1,?,'r','r','rita',NULL,0)",
+                    [(f"h{i}", f'["h{i}"]') for i in range(900)])
+            store = Counting(d.store)
+            emission = _emission(d, store)
+            transactions: list[int] = []
+            real, holds, loaded = Sidecar.read, Sidecar.held_ids, []
+            monkeypatch.setattr(Sidecar, "read", lambda self: (transactions.append(1), real(self))[1])
+            monkeypatch.setattr(Sidecar, "held_ids", lambda *a, **k: (loaded.append(1), holds(*a, **k))[1])
+            store.calls.clear()
+            store.ids.clear()
+            emission.check()
+            assert len(loaded) == 1, "the holds are loaded once"
+            assert len(transactions) == 2, "one read of the sidecar before the store, one after"
+            assert max(store.ids.values()) == 1, "no id is asked for twice"
+            assert Counter(store.calls) == {"get_chunk_records_by_ids": 1, "get_chunk_aliases_for": 3}
+
+    anyio.run(main)
+
+
+def test_a_check_sends_at_most_half_the_statements(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            checks = {strict: _emission(d, strict=strict) for strict in (True, False)}
+            sent: list[str] = []
+            connect = sqlite3.connect
+
+            def traced(*args: Any, **kwargs: Any) -> Any:
+                connection = connect(*args, **kwargs)
+                connection.set_trace_callback(lambda s: None if s.startswith("PRAGMA") else sent.append(s))
+                return connection
+
+            monkeypatch.setattr(sqlite3, "connect", traced)
+            counts = {}
+            for strict, emission in checks.items():
+                sent.clear()
+                emission.check()
+                counts[strict] = len(sent)
+            assert counts[False] * 2 <= counts[True], counts
+
+    anyio.run(main)
+
+
+# -- nothing is kept between checks, and what happens during one -----------
+
+
+def test_nothing_is_kept_for_the_next_check(deployment, kind) -> None:
+    """Every write goes around the guard, as another process would make it, and nothing announces it."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+
+            def twice(*, guard: Any) -> None:
+                protected = guard.store()
+                chunks = protected.get_chunks_by_ids(["topic"])
+                emission = Emission(protected, ShownParts(chunks, [], {"topic": "retrieval"}), task_id=TASK)
+                emission.check()
+                anyio.from_thread.run(partial(d.write, "topic", "kafka partitions are 500"))
+                with pytest.raises(ReadInterrupted):
+                    emission.check()
+                anyio.from_thread.run(partial(
+                    d.write, "topic", f"kafka partitions are {MARKER}", expiry=d.clock.now() + 600))
+                emission.check()
+
+            await _read(d, twice)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("event", ["hold", "unfinished_walk", "expiry", "renewal"])
+def test_what_is_committed_while_the_store_is_read_counts(deployment, event, strict) -> None:
+    """It happens after the first look at the sidecar and before the check is over."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            armed: list[int] = []
+
+            def during() -> None:
+                if not armed:
+                    return
+                armed.clear()
+                if event == "expiry":
+                    d.clock.advance(601)
+                    return
+                with d.state.transaction() as connection:
+                    if event == "unfinished_walk":
+                        connection.execute(UNFINISHED)
+                        return
+                    connection.execute("UPDATE contracts SET revision=revision+1")
+                    if event == "hold":
+                        connection.execute(
+                            "INSERT INTO holds SELECT principal_scope, pipeline_id, 'hld', contract_id, 'elsewhere',"
+                            " 'elsewhere', 'elsewhere@0123456789abcdef', 'c', 'open', 0, NULL, NULL FROM contracts")
+
+            class Slow(Counting):
+                def __getattr__(self, name: str) -> Any:
+                    during()
+                    return super().__getattr__(name)
+
+            emission = _emission(d, Slow(d.store), strict=strict)
+            armed.append(1)
+            if event == "renewal":
+                emission.check()  # another revision of a contract that is valid is no reason to stop
+            else:
+                with pytest.raises(ReadInterrupted):
+                    emission.check()
+            assert not armed
+
+    anyio.run(main)
+
+
+def test_a_check_that_cannot_be_made_stops_the_answer(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            aside = d.state.path.with_suffix(".aside")
+
+            async def lose() -> None:
+                d.state.path.rename(aside)
+
+            pieces: list[str] = []
+            with pytest.raises(VisibilityUnavailable):
+                await _read(d, _drain, out=pieces, adapter=Marked(lose), agent=_agent(), turn=QUERY, config=_config(d),
+                            task_id=TASK)
+            assert pieces == ["first "] and not d.state.path.exists(), "no empty sidecar takes its place"
+            aside.rename(d.state.path)
+            emission = _emission(d)
+            d.state.path.rename(aside)
+            d.directory.revoke("team", "alice")
+            with pytest.raises(AccessDenied):  # who asks is settled before anything is opened
+                emission.check()
+            d.grant("alice")
+            aside.rename(d.state.path)
+
+            class Failing(Counting):
+                broken = False
+
+                def __getattr__(self, name: str) -> Any:
+                    if self.broken:
+                        raise RuntimeError("store is gone")
+                    return super().__getattr__(name)
+
+            store = Failing(d.store)
+            emission = _emission(d, store)
+            Failing.broken = True
+            with pytest.raises(RuntimeError, match="store is gone"):
+                emission.check()
+
+    anyio.run(main)
+
+
+# -- the same rules over any graph -----------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_any_mix_of_merges_copies_and_holds_is_judged_the_same(deployment, seed) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            rng = random.Random(seed)
+            names = [f"n{i}" for i in range(24)]
+            for i, name in enumerate(names):
+                original = rng.choice(names[:i]) if i and rng.random() < 0.4 else None
+                await d.write(name, f"fact {name}", raw_ref=original, base_trust=rng.choice([0.3, 0.9]),
+                              expiry=d.clock.now() + 50 if rng.random() < 0.1 else None)
+            for name in rng.sample(names, 3):
+                await d.quarantine(name)
+            merged = rng.sample(names[:12], 4)
+            for loser, keeper in zip(merged, rng.sample(names[12:], 4)):
+                await _merge(d, loser, keeper)
+            await d.write("task_source", "a note for the task")
+            await d.do("alice", "register", TASK, [Assumption("s", "task_source")], d.clock.now() + 3600)
+
+            made = {}
+            for strict in (True, False):
+                guard = _visibility(d, strict=strict).guard(d.scope(), access_filter=AccessFilter(min_trust=0.5))
+                protected = guard.store()
+                readable = protected.readable_ids(names)
+                emissions = {}
+                for name in sorted(readable):
+                    chunks = protected.get_chunks_by_ids([name])
+                    if chunks:
+                        emissions[name] = Emission(
+                            protected, ShownParts(chunks, [], {name: "retrieval"}), task_id=TASK)
+                made[strict] = (readable, emissions)
+            assert made[True][0] == made[False][0] and made[True][1].keys() == made[False][1].keys()
+            assert made[False][1], "a mix that hides everything would prove nothing"
+
+            def verdicts(strict: bool) -> dict[str, bool]:
+                out = {}
+                for name, emission in made[strict][1].items():
+                    try:
+                        emission.check()
+                        out[name] = True
+                    except ReadInterrupted:
+                        out[name] = False
+                return out
+
+            assert verdicts(True) == verdicts(False) == dict.fromkeys(made[True][1], True)
+            for number in range(9):
+                name = rng.choice(names)
+                step = rng.choice(["hold", "merge_a_held_one", "rewrite", "clock"])
+                if number == 8:  # one that certainly matters, whatever the others did
+                    name, step = rng.choice(sorted(made[False][1])), "rewrite"
+                if step == "hold":
+                    with suppress(ConsistencyError):  # merged away or held already
+                        await d.quarantine(name)
+                elif step == "merge_a_held_one":
+                    await d.write(f"extra{number}", f"extra {number}")
+                    await d.quarantine(f"extra{number}")
+                    await _merge(d, f"extra{number}", name)
+                elif step == "rewrite" and name not in merged:  # the store refuses to bring one back
+                    await d.write(name, f"fact {name}, corrected {number}")
+                elif step == "clock":
+                    d.clock.advance(10)
+                now = verdicts(False)
+                assert now == verdicts(True), step
+            assert not now[name]
+
+    anyio.run(main)

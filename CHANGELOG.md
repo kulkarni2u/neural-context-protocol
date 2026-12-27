@@ -38,6 +38,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `ncp_record_memo` needs a `turn_id`, and `ncp_verify_memo` the `version` of the
   answer that was checked. Off by default, with no change to any
   tool list or response. `benchmarks/integration/` measures cost and leaks.
+- `Visibility(..., strict=True)` and `[knowledge] strict_checks = true` go back to
+  the slower checks of a guarded stream (see below). An older package refuses the
+  new key.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
   `async_get_pipeline_goal_versions`; every store records what a turn rests on:
   `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as

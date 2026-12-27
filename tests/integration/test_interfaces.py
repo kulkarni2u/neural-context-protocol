@@ -32,9 +32,11 @@ from ncp.principals import AuthorizationError, hash_token
 from ncp.stores.factory import create_store
 from ncp.types import TaskRecord
 
-from conftest import DSN, PIPE, REDIS_URL
 from test_reads import _store
-from test_visibility import _bind, _merge
+from test_visibility import PIPE, _bind, _merge
+
+# Not imported from conftest: tests/consistency has one of that name too.
+DSN, REDIS_URL = os.getenv("NCP_PGVECTOR_DSN"), os.getenv("NCP_REDIS_URL")
 
 ASK = {"agent_id": "alice", "role": "engineer", "task": "partitions", "slot": "s1", "intent": "size_topic",
        "pipeline_id": PIPE}
@@ -1197,3 +1199,12 @@ def test_nothing_runs_on_import() -> None:
             "assert threading.active_count() == 1\n")
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
+
+def test_the_strict_checks_can_be_configured(deployment) -> None:
+    async def main_() -> None:
+        async with deployment() as d:
+            for line, strict in (("", False), ("strict_checks = true", True)):
+                config = _configure(d, knowledge=f'access_policy = "none"\n{line}')
+                assert KnowledgeService(config, d.store).guard(PIPE, "alice").visibility.strict is strict
+
+    anyio.run(main_)

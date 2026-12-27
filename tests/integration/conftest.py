@@ -159,4 +159,4 @@ async def open_deployment(kind: str, folder: Path) -> AsyncIterator[Deployment]:
 
 @pytest.fixture
 def deployment(tmp_path: Path) -> Callable[[str], Any]:
-    return lambda kind="sqlite": open_deployment(kind, tmp_path / kind)
+    return lambda kind="sqlite", folder="": open_deployment(kind, tmp_path / (folder or kind))

@@ -1,0 +1,134 @@
+"""One check of a running answer, with each fact read once.
+
+:class:`~ncp.integration.reads.Emission` asks before every piece whether the
+answer may go on. The rules for that are in ``ProtectedStore.basis_of``,
+``decide`` and ``ContractRegistry``; asked one after the other, each of them
+loads the same holds again. Here the facts are read together and handed to the
+same rules:
+
+1. the sidecar, in one transaction, which ends before the store is asked
+   because an open read keeps others from writing;
+2. the store: records first, then what was merged into what, so a merge that is
+   committed before that second read is noticed;
+3. for a task, its contract in the sidecar once more, because something may have
+   been committed while the store was being read.
+
+Nothing outlives a check. No verdict is reused, and no counter is trusted to
+tell that nothing changed. ``Visibility(..., strict=True)`` goes back to asking
+one after the other.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+from ncp.consistency.access import Scope, authorize
+from ncp.consistency.contracts import Contract, ContractRegistry, _incomplete, active_contracts
+from ncp.consistency.sources import Sources
+from ncp.consistency.state import Sidecar
+from ncp.integration.visibility import Visibility, _unavailable
+
+if TYPE_CHECKING:
+    from ncp.integration.reads import Basis, ProtectedStore, Shown
+
+
+class FactsOnce(Sources):
+    """:class:`Sources` that asks the store for each id at most once. Made for one check, then dropped."""
+
+    def __init__(self, sources: Sources, recorded_holds: frozenset[str]) -> None:
+        super().__init__(sources.store, config=sources.config)
+        self._recorded_holds = recorded_holds
+        self._held: set[str] | None = None
+        self._records: dict[str, dict[str, Any]] = {}
+        self._keepers: dict[str, str] = {}
+        self._asked: dict[str, set[str]] = {"records": set(), "aliases": set()}
+
+    def _new(self, kind: str, ids: Iterable[str]) -> list[str]:
+        new = [i for i in dict.fromkeys(ids) if i and i not in self._asked[kind]]
+        self._asked[kind].update(new)
+        return new
+
+    def records(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        wanted = list(ids)
+        self._records.update(super().records(self._new("records", wanted)))
+        return {i: self._records[i] for i in wanted if i in self._records}
+
+    def aliases(self, ids: Iterable[str]) -> dict[str, str]:
+        wanted = list(ids)
+        self._keepers.update(super().aliases(self._new("aliases", wanted)))
+        out: dict[str, str] = {}
+        for merged in wanted:  # the whole chain of each, as the store returns it
+            while merged in self._keepers and merged not in out:
+                out[merged] = self._keepers[merged]
+                merged = out[merged]
+        return out
+
+    def load(self, ids: Sequence[str]) -> None:
+        """What is known to be needed, in as few queries as possible. The rules may still ask for more."""
+        self.records(ids)
+        self.aliases([*ids, *self._recorded_holds])
+
+    def held_now(self) -> set[str]:
+        """The recorded holds and what they were merged into. Built once; do not change it."""
+        if self._held is None:
+            self._held = {*self._recorded_holds, *self.aliases(self._recorded_holds).values()}
+        return self._held
+
+    def held(self, state: Sidecar, scope: Scope) -> set[str]:
+        return self.held_now()
+
+
+class _Loaded(Visibility):
+    """A :class:`Visibility` over facts that are loaded already. It does not open the sidecar."""
+
+    def __init__(self, visibility: Visibility, facts: FactsOnce) -> None:
+        vars(self).update(vars(visibility))
+        self.sources: FactsOnce = facts
+
+    def held_ids(self, scope: Scope) -> set[str]:
+        return self.sources.held_now()
+
+
+def still_supported(
+    store: ProtectedStore, shown: Shown, basis: Basis, *, as_of: float | None = None, task_id: str | None = None,
+) -> bool:
+    """Whether everything an answer rests on, and the contract of its task, is as it was."""
+    guard, visibility, scope = store.guard, store.guard.visibility, store.guard.scope
+    authorize(visibility.directory, scope)
+    contracts: list[tuple[Contract, bool]] = []
+    with visibility.reading(scope) as connection:
+        state = visibility._open()
+        recorded = frozenset(state.held_ids(scope, connection))
+        facts = FactsOnce(visibility.sources, recorded)
+        registry = ContractRegistry(state, facts, visibility.directory, visibility.clock)
+        if task_id is not None:
+            for contract_id, _ in active_contracts(connection, scope, task_id):
+                loaded = registry._load(connection, scope, contract_id)
+                assert loaded is not None  # the same transaction
+                contracts.append((loaded[0], bool(loaded[1])))
+    facts.load([*basis.revisions, *(a.source_id for contract, _ in contracts for a in contract.assumptions)])
+
+    reader = copy.copy(store)
+    reader.guard = replace(guard, visibility=_Loaded(visibility, facts))
+    if not basis.supported_by(reader.basis_of(shown, as_of)):
+        return False
+    if task_id is None:
+        return True
+    with _unavailable():
+        now = visibility.clock.now()
+        grant = authorize(visibility.directory, scope)
+        valid = bool(contracts) and not any(
+            held or contract.expires_at <= now or registry._check(contract, scope, grant).reasons
+            for contract, held in contracts)
+    if not valid:
+        guard.validate(task_id)  # records what changed as a hold; the answer stops whatever it says
+        return False
+    with visibility.reading(scope) as connection:
+        current = active_contracts(connection, scope, task_id)
+        if not _incomplete(connection, scope) and all((c.contract_id, c.revision) in current for c, _ in contracts):
+            return True
+    # Something was committed in between, a renewal perhaps. The original guard decides.
+    return not guard.validate(task_id).requires_revalidation
