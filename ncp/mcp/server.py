@@ -26,7 +26,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Sequence, cast, get_args
 
 from ncp.adaptive_budget import AdaptiveBudgetResult, compute_adaptive_budget
-from ncp.assembler import Assembler, DeltaContext, chunk_content_hash, credited_chunks, stored_evidence_ids
+from ncp.assembler import (
+    Assembler, AssemblyResult, DeltaContext, chunk_content_hash, credited_chunks, stored_evidence_ids,
+)
 from ncp.mcp.response_budget import compact_telemetry, context_sha256, fit_response
 from ncp.budget import BudgetSnapshot, evaluate_budget
 from ncp.chunker import filter_content
@@ -907,6 +909,85 @@ TASK_TOOL_NAMES = frozenset({"ncp_task"})
 SKILL_TOOL_NAMES = frozenset({"ncp_skill"})
 ONTOLOGY_TOOL_NAMES = frozenset(str(tool["name"]) for tool in ONTOLOGY_MCP_TOOLS)
 
+# Opt-in ([knowledge].enabled) and kept out of MCP_TOOLS, like the ontology tools.
+_KNOWLEDGE_PIPELINE_ARG: dict[str, object] = {"type": "string", "description": "Pipeline to report on."}
+_KNOWLEDGE_ANSWER = (
+    " Counts only what you may read. complete=false means the answer may miss something. Returns {available:false, "
+    "error} when protected knowledge cannot be checked; then do not assume that anything is clear."
+)
+KNOWLEDGE_MCP_TOOLS: list[dict[str, object]] = [
+    {
+        "name": "ncp_knowledge_status",
+        "description": (
+            "Unresolved dependency changes in a pipeline and, with task_id, whether what that task assumed still "
+            "holds. requires_revalidation=true: check the task's sources again before you go on." + _KNOWLEDGE_ANSWER
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pipeline_id": _KNOWLEDGE_PIPELINE_ARG,
+                "task_id": {"type": "string", "description": "Task whose registered assumptions are checked."},
+            },
+            "required": ["pipeline_id"],
+        },
+    },
+    {
+        "name": "ncp_knowledge_coverage",
+        "description": (
+            "Which requirements have enough current, independent evidence, and which are contested, stale, "
+            "unverified or missing." + _KNOWLEDGE_ANSWER
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pipeline_id": _KNOWLEDGE_PIPELINE_ARG,
+                "requirements": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "description": "What the evidence is about (its key: condition)."},
+                            "scope_id": {"type": "string", "description": "Default: the pipeline."},
+                            "freshness_seconds": {"type": "number", "minimum": 0},
+                            "min_roots": {"type": "integer", "minimum": 1, "description": "Independent sources needed."},
+                            "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                            "require_verified": {"type": "boolean"},
+                            "description": {"type": "string"},
+                        },
+                        "required": ["key"],
+                    },
+                },
+                "checklist_id": {"type": "string"},
+                "checklist_version": {"type": "string"},
+            },
+            "required": ["pipeline_id", "requirements"],
+        },
+    },
+    {
+        "name": "ncp_knowledge_debt",
+        "description": (
+            "Ranked weak spots of a pipeline's knowledge: conflicts, stale or weak sources and unresolved "
+            "dependency changes, each with the tasks it affects and a suggested check." + _KNOWLEDGE_ANSWER
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pipeline_id": _KNOWLEDGE_PIPELINE_ARG,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "required": ["pipeline_id"],
+        },
+    },
+]
+KNOWLEDGE_TOOL_NAMES = frozenset(str(tool["name"]) for tool in KNOWLEDGE_MCP_TOOLS)
+# All that is left of the other tools while [knowledge] is enabled: these read through the guard or only write.
+PROTECTED_TOOL_NAMES = frozenset({
+    "ncp_get_context", "ncp_post_turn", "ncp_write_memory", "ncp_emit_whisper", "ncp_wait_whispers", "ncp_fetch",
+    "ncp_record_outcome", "ncp_remember", "ncp_recall",
+}) | MEMO_TOOL_NAMES
+
 
 def tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:
     """Return the MCP tools enabled by a normalized server configuration."""
@@ -932,6 +1013,9 @@ def tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:
     tools = [tool for tool in MCP_TOOLS if str(tool["name"]) in enabled_names]
     # Ontology tools: standard/full profile and [ontology] enabled only. Disabled (the
     # default) leaves the list exactly as above.
+    if config.knowledge.enabled:
+        tools = [tool for tool in tools if str(tool["name"]) in PROTECTED_TOOL_NAMES]
+        return tools if config.tool_profile in ("minimal", "core") else [*tools, *KNOWLEDGE_MCP_TOOLS]
     if config.tool_profile not in ("minimal", "core") and config.ontology.enabled:
         tools += ONTOLOGY_MCP_TOOLS
     if config.ontology.enabled and config.ontology.provider != "disabled":
@@ -973,7 +1057,7 @@ def narrow_tools(
     elif wanted == "core":
         names = CORE_TOOL_NAMES
     elif wanted == "standard":
-        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES
+        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES | KNOWLEDGE_TOOL_NAMES
     else:
         raise ValueError(
             f"unknown tool profile {profile!r}; expected one of {', '.join(TOOL_PROFILES)}"
@@ -1287,12 +1371,22 @@ def make_handlers(
     notify_max_wait = config.notify_max_wait_seconds if config is not None else 60.0
     notify_poll = effective_poll_interval(config)
     tasks_enabled = config.tasks_enabled if config is not None else False
-    skill_cache_on = config.skill_cache_enabled if config is not None else False
+    skill_cache_on = config.skill_cache_enabled and not config.knowledge.enabled if config is not None else False
     task_stale_open = config.tasks_stale_open_seconds if config is not None else 1800.0
     task_service = TaskService(store, notifier, TaskSettings.from_config(config), log=_err)
 
     def ontology_facade() -> OntologyFacade:
         return cached_facade(config, store)
+
+    # Protected mode ([knowledge].enabled): every read below goes through the caller's guard.
+    protected: ProtectedReads | None = None
+    if config is not None and config.knowledge.enabled:
+        from ncp.integration import KnowledgeService
+        from ncp.mcp.knowledge import (
+            ProtectedReads, memo_signature, memo_sources_id, refusing, without_other_chunks,
+        )
+
+        protected = ProtectedReads(KnowledgeService(config, store), current_principal)
 
     sessions: dict[str, FetchSession] = {}
     sessions_lock = threading.Lock()
@@ -1692,7 +1786,10 @@ def make_handlers(
             for reset_id in reset_ids:
                 if reset_id in sessions:
                     sessions[reset_id].skill_hashes.clear()
+        guard = None if protected is None else protected.guard(args.get("pipeline_id"))
         conscious = _build_conscious_from_args(store, args)
+        if guard is not None:
+            conscious = guard.store().check_agent(conscious)
         # CAP-T5: compute drift from observable turn history and override the
         # self-reported drift_score *before* budget/tiering/assembly consume
         # it. No-op (drift_block stays None) when the feature is disabled.
@@ -1744,20 +1841,22 @@ def make_handlers(
         # is disabled or the request resolves to mode off: the assembler then
         # runs the unchanged legacy path and the response gains no keys.
         enricher = None
-        if config is not None and config.ontology.enabled:
+        if config is not None and config.ontology.enabled and guard is None:
             enricher = build_enricher(
                 config, store, principal=current_principal(), request=args.get("ontology"),
                 facade_provider=ontology_facade,
             )
         assembler = Assembler(
-            store=store,
+            store=store if guard is None else None,
             config=request_config or config,
             ontology=enricher,
             access_filter=access_filter,
+            guard=guard,
         )
         if pin_trust and session_id != DEFAULT_FETCH_SESSION_ID:
             assembler.encoder.trust_pins = prior_pins
-        stream = bool(args.get("stream", False))
+        # Pieces would go out after the last check, so a guarded context is not streamed.
+        stream = bool(args.get("stream", False)) and guard is None
         search_text = conscious.task + " " + conscious.slot
         try:
             caller_k: int | None = max(1, int(args["k"])) if "k" in args else None  # type: ignore[arg-type]
@@ -1798,11 +1897,17 @@ def make_handlers(
             as_of=as_of,
             delta=DeltaContext(prior_delivered, skip_recent_agent=conscious.agent_id) if delta_applied else None,
         )
+
+        def evidence_ids(shown: AssemblyResult) -> list[str]:
+            if guard is not None and protected is not None:
+                protected.show(guard, shown.sources or {}, context=True)
+            return _retrieved_chunk_ids(shown)
+
         response: dict[str, Any] = {
             "context": result.context,
             "session_id": session_id,
             "pending_whisper_ids": result.pending_whisper_ids,
-            "retrieved_chunk_ids": _retrieved_chunk_ids(result),
+            "retrieved_chunk_ids": evidence_ids(result),
             "telemetry": _context_telemetry(result, session_id=session_id, request_config=request_config),
         }
         if policy_block is not None:
@@ -1854,7 +1959,7 @@ def make_handlers(
                 refit_fields: dict[str, object] = {
                     "context": refitted.context,
                     "pending_whisper_ids": refitted.pending_whisper_ids,
-                    "retrieved_chunk_ids": _retrieved_chunk_ids(refitted),
+                    "retrieved_chunk_ids": evidence_ids(refitted),
                 }
                 if enricher is not None:
                     refit_fields["ontology"] = refitted.ontology
@@ -1876,7 +1981,7 @@ def make_handlers(
                 slots.pop(normalized_pipeline_id or "", None)  # re-insert as most recent
                 slots[normalized_pipeline_id or ""] = (
                     list(fitted_result.pending_whisper_ids),
-                    _retrieved_chunk_ids(fitted_result),
+                    evidence_ids(fitted_result),
                 )
                 while len(slots) > _HELD_SLOTS_MAX:
                     del slots[next(iter(slots))]
@@ -2282,7 +2387,7 @@ def make_handlers(
             }
 
         found = wait_for_whispers(
-            store,
+            store if protected is None else cast(BaseStore, protected.guard(pipeline_id).store()),
             notifier,
             agent_id=agent_id,
             pipeline_id=pipeline_id,
@@ -2513,8 +2618,11 @@ def make_handlers(
             for key in ("result_summary", "result_full"):
                 if args.get(key) is not None:
                     args[key] = redactor(str(args[key]))
+        guard = None if protected is None else protected.guard(args.get("pipeline_id"))
         conscious = _build_conscious_from_args(store, args)
-        assembler = Assembler(store=store, config=config)
+        if guard is not None:
+            conscious = guard.store().check_agent(conscious)
+        assembler = Assembler(store=store if guard is None else None, config=config, guard=guard)
         raw_result_summary = args.get("result_summary")
         if raw_result_summary is None:
             raise ValueError("ncp_post_turn requires 'result_summary'")
@@ -2530,7 +2638,7 @@ def make_handlers(
             # about whether the chunk exists.
             if is_reserved_skill_identity(chunk_id=ref_id):
                 raise ValueError(f"ncp_post_turn: result_ref {ref_id!r} is in the reserved skill-cache namespace")
-            found = store.get_chunks_by_ids([ref_id])
+            found = (store if guard is None else guard.store()).get_chunks_by_ids([ref_id])
             ref_chunk = found[0] if found else None
             # One message for unknown and out-of-pipeline ids: no existence oracle.
             if ref_chunk is None or (
@@ -2539,6 +2647,8 @@ def make_handlers(
                 raise ValueError(
                     f"ncp_post_turn: result_ref {ref_id!r} is not a stored chunk in this turn's pipeline"
                 )
+            if guard is not None and protected is not None:
+                protected.show_chunks(guard, found)
             raw_loaded = ref_chunk.content
             if redactor is not None:
                 result_full = redactor(raw_loaded)
@@ -2617,7 +2727,8 @@ def make_handlers(
             memory_chunks.append(chunk)
             if demoted:
                 demoted_chunk_ids.append(chunk.chunk_id)
-        if result_truncated and not raw_ref_ids:
+        # Not in protected mode: such a copy would stay readable when a source of the turn is held.
+        if result_truncated and not raw_ref_ids and guard is None:
             # Chunk content is capped at 2000 chars, so the untruncated original
             # is kept as consecutive raw chunks (bounded) the turn can point at.
             window = 2000
@@ -2644,7 +2755,10 @@ def make_handlers(
             memory_chunks=memory_chunks or None,
             ack_whisper_ids=ack_ids,
             retrieved_chunk_ids=retrieved_ids or None,
+            sources=None if guard is None or protected is None else protected.sources(guard),
         )
+        if guard is not None and protected is not None:
+            protected.posted(guard)
         if defaulted:
             with sessions_lock:
                 held = sessions.get(post_session_id)
@@ -2789,11 +2903,15 @@ def make_handlers(
             if not skill_hits:
                 return {"result": "ncp_fetch:no_results query_too_specific_or_layer_empty"}
             return {"result": _encode_fetch_results(skill_hits)}
-        chunks = store.query(text=query_str, k=k, layer=layer, pipeline_id=effective_pipeline_id, **query_extra)
+        guard = None if protected is None else protected.guard(effective_pipeline_id)
+        chunks = (store if guard is None else guard.store()).query(
+            text=query_str, k=k, layer=layer, pipeline_id=effective_pipeline_id, **query_extra)
         if access_filter is not None:
             chunks = [c for c in chunks if access_filter.allows_chunk(c)]
         if not chunks:
             return {"result": "ncp_fetch:no_results query_too_specific_or_layer_empty"}
+        if guard is not None and protected is not None:
+            protected.show_chunks(guard, chunks)
         return {"result": _encode_fetch_results(chunks)}
 
     def _handle_skill(args: dict[str, object]) -> object:
@@ -3641,12 +3759,19 @@ def make_handlers(
         policy = resolve_context_policy(config, policy_name) if config is not None else None
         access_filter = policy.access_filter if policy is not None else None
         sig = _memo_signature_from_args(args)
+        guard = None if protected is None else protected.guard(args.get("pipeline_id"))
+        if guard is not None:
+            sig = memo_signature(guard, sig)
         # Use the telemetry-neutral peek here, not `store.lookup_memo` — the
         # latter unconditionally counts a hit as soon as a fresh row exists,
         # before the outcome/verified gating below runs. We only want to
         # count a hit once we know the memo will actually be returned as
         # usable; anything else (not found, stale, or gated) is a miss.
-        memo = store.peek_memo(sig)
+        memo = (store if guard is None else guard.store()).peek_memo(sig)
+        # A corrected source makes the memo wrong, and only its recorded revision shows that.
+        memo_sources = None if guard is None or memo is None else guard.store().recorded_sources(memo_sources_id(sig))
+        if guard is not None and memo_sources is None:
+            memo = None
         result: dict[str, object] = {"found": False, "memo": None}
         cfg = config
         usable = False
@@ -3667,6 +3792,10 @@ def make_handlers(
             store.record_memo_hit(sig)
         else:
             store.record_memo_miss()
+        if guard is not None and protected is not None:
+            if usable and memo_sources is not None:
+                protected.show(guard, memo_sources)
+            return result
         counters = _memo_counters()
         if counters is not None:
             result["stats"] = counters
@@ -3704,8 +3833,16 @@ def make_handlers(
                 output_tokens_est = max(0, int(raw_tokens))  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 output_tokens_est = None
+        key = sig
+        if protected is not None:
+            guard = protected.guard(args.get("pipeline_id"))
+            key = memo_signature(guard, sig)
+            sources = protected.sources(guard, after_post=True)
+            if sources is None or not guard.store().record_sources(memo_sources_id(key), sources, chunk_ids):
+                return {"recorded": False, "signature": sig, "reason": "sources_unknown"}
+            chunk_ids = list(dict.fromkeys([*sources, *chunk_ids]))
         recorded = store.record_memo(
-            sig, task, chunk_ids, result_summary, output_tokens_est
+            key, task, chunk_ids, result_summary, output_tokens_est
         )
         return {"recorded": recorded, "signature": sig}
 
@@ -3717,11 +3854,12 @@ def make_handlers(
                 "reason": "memoization_disabled",
             }
         sig = _memo_signature_from_args(args)
+        key = sig if protected is None else memo_signature(protected.guard(args.get("pipeline_id")), sig)
         try:
             outcome = float(args.get("outcome", 1.0))
         except (TypeError, ValueError):
             outcome = 1.0
-        updated = store.update_memo_outcome(sig, outcome, verified=True)
+        updated = store.update_memo_outcome(key, outcome, verified=True)
         return {"verified": updated, "signature": sig}
 
     def _handle_remember(args: dict[str, object]) -> object:
@@ -3789,15 +3927,18 @@ def make_handlers(
             raise ContextPolicyError("context_policy requires a loaded NCP config")
         policy = resolve_context_policy(config, policy_name) if config is not None else None
         access_filter = policy.access_filter if policy is not None else None
+        guard = None if protected is None else protected.guard(pipeline_id)
         hits = recall(
             query,
-            store=store,
+            store=store if guard is None else cast(BaseStore, guard.store()),
             config=config,
             pipeline_id=pipeline_id,
             k=k,
             mode=mode,
             access_filter=access_filter,
         )
+        if guard is not None and protected is not None:
+            protected.show_chunks(guard, hits)
         lines = [f"ncp_recall:results k:{len(hits)}"]
         for chunk in hits:
             lines.append(
@@ -3866,6 +4007,11 @@ def make_handlers(
     # Writes by a pipeline-limited principal must not reveal hidden chunk ids.
     for name in ("ncp_write_memory", "ncp_post_turn", "ncp_record_decision"):
         handlers[name] = _with_restricted_targets(handlers[name])
+    if protected is not None:
+        handlers = {name: handler for name, handler in handlers.items() if name in PROTECTED_TOOL_NAMES}
+        for name in ("ncp_write_memory", "ncp_post_turn", "ncp_emit_whisper"):
+            handlers[name] = without_other_chunks(handlers[name])
+        return {name: refusing(handler) for name, handler in {**handlers, **protected.handlers()}.items()}
     if config is not None and config.ontology.enabled:
         # Opt-in: only an enabled [ontology] builds the facade (and so creates
         # the ontology tables). Disabled leaves the handler table unchanged.
@@ -5195,7 +5341,9 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
         route = _API_ROUTES.get(path)
-        if route is None and path != "/api/overview":
+        # These read the bare store, so they are not there in protected mode.
+        shut = self.server.config is not None and self.server.config.knowledge.enabled
+        if shut or (route is None and path != "/api/overview"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
         params = _query_params(query)

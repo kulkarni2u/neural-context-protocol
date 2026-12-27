@@ -32,8 +32,8 @@ _MAX_PROBE = 1000
 _TURN_REF = "r:sub/"
 
 _WRITES = frozenset({
-    "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost", "log_drift_history", "log_turn_record",
-    "record_memo", "record_memo_hit", "record_memo_miss", "write",
+    "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost",
+    "log_drift_history", "log_turn_record", "record_memo", "record_memo_hit", "record_memo_miss", "write",
 })
 # Reads that name no chunk.
 _NEUTRAL = frozenset({"config", "get_pipeline_goal_versions", "retrieval_fallback_count", "retrieval_policy"})
@@ -253,13 +253,13 @@ class ProtectedStore:
         return record
 
     def record_sources(self, turn_id: str, sources: Mapping[str, str], *, retrieved: Iterable[str] = (),
-                       wrote: Iterable[str] = ()) -> None:
+                       wrote: Iterable[str] = ()) -> bool:
         """Record what a turn rests on: ``sources``, the ids it ``retrieved`` besides, and those it ``wrote``.
 
         What it retrieved counts in the version this store returned, which may
         not be the present one. If that is not known, or there were several,
         nothing is recorded and the turn stays unreadable. The same if
-        something it wrote cannot be read.
+        something it wrote cannot be read. False then, or if there is nothing to record.
         """
         revisions = dict(sources)
         for chunk_id in retrieved:
@@ -267,16 +267,34 @@ class ProtectedStore:
             if chunk_id in sources:
                 seen.add(sources[chunk_id])
             if len(seen) != 1:
-                return
+                return False
             revisions[chunk_id] = seen.pop()
         written = [chunk_id for chunk_id in wrote if chunk_id not in revisions]
         try:
             readable = self.guard.resolve(written)
         except ConsistencyError:
-            return  # The answer has been checked and is delivered. Later turns cannot use it.
-        if all(chunk_id in readable for chunk_id in written):
-            revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in written)
-            self._store.link_turn_sources(turn_id, revisions)
+            return False  # The answer has been checked and is delivered. Later turns cannot use it.
+        if not all(chunk_id in readable for chunk_id in written):
+            return False
+        revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in written)
+        self._store.link_turn_sources(turn_id, revisions)
+        return bool(revisions)
+
+    def recorded_sources(self, turn_id: str) -> dict[str, str] | None:
+        """What ``record_sources`` recorded, if all of it can still be read in that revision."""
+        sources = self._sources_as_recorded([turn_id])
+        return None if sources is None or self._turn_sources(sources) is None else sources[turn_id]
+
+    def sources_of_chunks(self, chunks: Iterable[SubconsciousChunk]) -> dict[str, str]:
+        """``{chunk_id: revision}`` of chunks about to be shown.
+
+        Raises :class:`ReadInterrupted` if one was held or rewritten since it was read.
+        """
+        shown = {chunk.chunk_id: chunk.content for chunk in chunks}
+        readable = self.guard.resolve(shown)
+        if any(i not in readable or readable.records[i].chunk.content != text for i, text in shown.items()):
+            raise ReadInterrupted()
+        return {i: _revision(readable, i) for i in shown}
 
     def _sources_as_recorded(self, turn_ids: Iterable[str]) -> dict[str, dict[str, str]] | None:
         """``{turn_id: {chunk_id: revision}}``; None if the list of one is missing or incomplete."""

@@ -7,8 +7,9 @@ quarantined through the sidecar still counted as evidence in
 [insights](../insights/a1_evidence_independence.md), because snapshots only
 looked at a marker in the chunk's own metadata.
 
-It is off unless you pass a guard. Nothing in NCP uses it by default, and
-importing it opens no file and starts no thread.
+It is off unless you pass a guard or enable `[knowledge]` for a project
+([below](#a-whole-project)). Nothing in NCP uses it by default, and importing
+it opens no file and starts no thread.
 
 ## One decision
 
@@ -153,6 +154,92 @@ against holds.
   affects. A dependency that cannot be read is shown as `task:<id>`. Unfinished
   impact walks are listed as incomplete coverage.
 
+## A whole project
+
+`[knowledge]` puts the project's MCP server behind guards and adds three
+reports. It needs [principals](../NCP_HTTP_API.md) and names, for each of them,
+an access filter:
+
+```toml
+[knowledge]
+enabled = true
+sidecar = ".ncp/consistency.db"          # relative to the project
+principal_scope = "team"
+access_policy = ".ncp/access.toml"       # one table per principal, or "none"
+principal = "alice"                      # who stdio and the CLI read as
+
+[principals.alice]
+token_sha256 = "..."
+agent_id = "alice"
+pipelines = ["pipe"]
+
+[principals.rita]
+token_sha256 = "..."
+agent_id = "rita"
+capabilities = ["verify"]                # a reviewer
+```
+
+Then a reviewer binds the sidecar, once:
+
+```bash
+ncp knowledge bind --principal rita --pipeline pipe --create
+```
+
+`--create` makes a new, empty sidecar. Leave it out if you already have one, and
+never use it to replace a lost one: restore a backup.
+
+A half-configured `[knowledge]` stops the start. Changes to the principals, the
+access filters or the sidecar apply from the next request.
+
+### Reports
+
+| Python (`ncp.integration.service`) | CLI | MCP |
+|---|---|---|
+| `status(guard=, task_id=)` | `ncp knowledge status --pipeline P [--task T]` | `ncp_knowledge_status` |
+| `coverage(requirements, guard=)` | `ncp knowledge coverage --pipeline P --requirements FILE` | `ncp_knowledge_coverage` |
+| `debt(guard=, limit=)` | `ncp knowledge debt --pipeline P [--limit N]` | `ncp_knowledge_debt` |
+
+`KnowledgeService(config, store).guard(pipeline_id)` builds the guard in Python.
+All three give the same JSON:
+
+- `complete: false` means that something may be missing: an impact walk is not
+  finished, or there are more than 1,000 readable chunks. A report never
+  presents that as "nothing found".
+- Entries are in a fixed order. At most 100 requirements or issues and about
+  16 KiB are returned; `truncated` says that there are more.
+- If protected knowledge cannot be checked, the answer is
+  `{"available": false, "error": "visibility_unavailable"}` (or `access_denied`,
+  `read_interrupted`). Do not read it as "nothing is held". The CLI exits with 1;
+  with 2 for invalid input or if `[knowledge]` is not enabled.
+- They only read. Quarantine, release and merge approvals stay with
+  `ncp.consistency` and its reviewers.
+
+The MCP tools are listed in the `standard` and `full` profiles.
+
+### The existing MCP tools
+
+`ncp_get_context`, `ncp_fetch`, `ncp_recall`, `ncp_wait_whispers`,
+`ncp_post_turn`, `ncp_record_outcome`, the memo tools, `ncp_write_memory`,
+`ncp_remember` and `ncp_emit_whisper` keep their names, arguments and profiles.
+They read as the authenticated principal (over stdio: the configured one),
+whose agent and pipeline the arguments have to name. All other tools and the
+`/api/*` routes read the bare store and are switched off, and so are
+`ncp handoff` and other code that assembles context without a guard. `stream`
+in `ncp_get_context` is ignored.
+
+- The server remembers what it showed each principal in a pipeline since its
+  last `ncp_post_turn`, and records all of it with the turn or memo, whatever
+  the caller names. Turns of one principal in one pipeline that overlap share
+  that list. Use one principal per concurrent worker.
+- A turn posted without an `ncp_get_context` from the same server process, for
+  example after a restart, is stored, but guarded reads do not show it. A memo
+  is then not recorded (`"reason": "sources_unknown"`).
+- An answer that is longer than `result_full` may be is cut without keeping the
+  original in raw chunks.
+
+The other CLI commands are operator tools on the bare store. Do not give them,
+or the store's credentials, to an agent.
+
 ## When the sidecar is not there
 
 A missing, unreadable, damaged, outdated or wrongly bound sidecar, or one with
@@ -177,7 +264,9 @@ older NCP version can still open the file.
 | `capture_snapshot_sync`, `capture_snapshot_async`, and consensus, coverage and evaluation computed from their snapshots | with `guard=` |
 | `get_context`, `run`, `stream`, `Assembler(guard=...)`, `ReadGuard.store()`, the memos they use | with `guard=` |
 | `missed`, `AccessCheckedCache`, `recheck_access_before_export`, `rank_issues(findings=...)` | with `guard=` or its findings |
-| MCP tools, the CLI, `assess_support(store=...)`, `coverage(store=...)`, ontology | no |
+| `ncp knowledge`, `ncp_knowledge_*`, and the MCP tools listed [above](#the-existing-mcp-tools) | with `[knowledge]` enabled |
+| other MCP tools, `/api/*`, ontology, `ncp handoff` | switched off with `[knowledge]` enabled, otherwise not guarded |
+| other CLI commands, `assess_support(store=...)`, `coverage(store=...)` | no |
 
 - A hold belongs to one principal scope and pipeline. A global chunk held in one
   pipeline can still be read in another.
@@ -200,9 +289,17 @@ older NCP version can still open the file.
 
 ## Turning it off again
 
-Stop the workers that rely on protected reads first. Keep the sidecar, its
-events and its audit trail; they are the only record of what is held. Then stop
-passing guards or go back to the earlier package version. Reads without a guard
-return held chunks, so turning protection off never means that held knowledge
-was cleared. Before protected work resumes, compare the open holds with what
-changed in between.
+1. Pause the workers that rely on protected reads and whatever changes
+   dependencies: `python -m ncp.consistency pause`.
+2. Keep the sidecar, its pending events and its audit trail. They are the only
+   record of what is held.
+3. Then set `[knowledge] enabled = false`, stop passing guards, or go back to the
+   earlier package version. Leave protected work paused: reads without a guard
+   return held chunks. Turning protection off never means that held knowledge
+   was cleared.
+4. Before protected work resumes, compare the open holds with what changed in
+   between. Turns and memos made meanwhile stay unreadable for guarded readers.
+
+## Cost
+
+`benchmarks/integration/` has the commands, the raw results and what they mean.

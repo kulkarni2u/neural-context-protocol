@@ -374,7 +374,9 @@ class Visibility:
     def require_store(self, store: Any) -> None:
         """Refuse to judge the rows of another store than the one the sidecar is bound to."""
         with _unavailable():
-            if store is not self.own_store and store_identity(store) != self._binding["store"]:
+            if store is self.own_store or store is self.sources.store:
+                return
+            if store_identity(store) != self._binding["store"]:
                 raise StateError("the guard belongs to another store")
 
     @contextmanager
@@ -456,8 +458,11 @@ class ReadGuard:
 
     @property
     def own_store(self) -> Any:
-        """The store itself, for trusted code that applies this guard. Unguarded."""
-        return self.visibility.own_store
+        """The store itself, for trusted code that applies this guard. Unguarded.
+
+        For an async-native store it works only in the worker threads of ``AsyncReadGuard.call``.
+        """
+        return self.visibility.sources.store
 
     def findings(self) -> Findings:
         """Open holds and unresolved impacts this principal may know of, for ``rank_issues``."""
@@ -509,7 +514,7 @@ class AsyncReadGuard:
 
     @property
     def own_store(self) -> Any:
-        return self.sync.own_store
+        return self.sync.visibility.own_store
 
     async def findings(self) -> Findings:
         return await anyio.to_thread.run_sync(self.sync.findings)

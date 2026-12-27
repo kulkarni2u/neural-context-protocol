@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import Any, get_args
 
+from pydantic import BaseModel, ConfigDict, model_validator
+
 from ncp.ontology.policy import OntologyConfig
 
 try:
@@ -414,6 +416,30 @@ DEFAULT_CONFIG = {
 }
 
 
+class KnowledgeConfig(BaseModel):
+    """``[knowledge]``: protected reads and the knowledge tools. Off by default; see ``docs/integration``.
+
+    ``sidecar`` and ``access_policy`` are relative to the project.
+    ``access_policy`` is a TOML file with every principal's access filter, or
+    ``"none"`` to confirm that no principal has one. ``principal`` is who a
+    caller without an authenticated identity (stdio, CLI) reads as.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    sidecar: str = ".ncp/consistency.db"
+    principal_scope: str | None = None
+    principal: str | None = None
+    access_policy: str | None = None
+
+    @model_validator(mode="after")
+    def _complete(self) -> KnowledgeConfig:
+        if self.enabled and not (self.sidecar and self.principal_scope and self.access_policy):
+            raise ValueError('[knowledge] needs sidecar, principal_scope and access_policy (a file, or "none")')
+        return self
+
+
 @dataclass(slots=True)
 class NCPConfig:
     """Normalized NCP configuration."""
@@ -424,6 +450,10 @@ class NCPConfig:
     @property
     def ontology(self) -> OntologyConfig:
         return OntologyConfig.model_validate(self.values.get("ontology", {}))
+
+    @property
+    def knowledge(self) -> KnowledgeConfig:
+        return KnowledgeConfig.model_validate(self.values.get("knowledge", {}))
 
     @property
     def store_type(self) -> str:
@@ -1073,6 +1103,8 @@ def load_config(
     config = NCPConfig(values=values, project_root=project_root)
     if "ontology" in values:
         config.ontology  # Validate an explicitly configured ontology section at startup.
+    if "knowledge" in values:
+        config.knowledge  # A half-configured [knowledge] must not start as if it were off.
     return config
 
 

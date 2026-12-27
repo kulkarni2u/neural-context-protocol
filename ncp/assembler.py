@@ -200,6 +200,9 @@ class Assembler:
             self._protected = guard.store()
             access_filter = guard.boundary().access_filter
             store = cast(BaseStore, self._protected)
+        elif config is not None and config.knowledge.enabled:
+            # Whoever assembles without a guard would show what is held back.
+            raise ValueError("[knowledge] is enabled, so context needs a read guard (see ncp.integration)")
         if store is None:
             raise ValueError("Assembler needs a store or a guard")
         self.store = store

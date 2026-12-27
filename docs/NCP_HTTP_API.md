@@ -956,6 +956,24 @@ redact relation attribute values whose key looks like a credential
 (`password`, `secret`, `token`, `api_key`, `private_key`, `credential`) as
 `[REDACTED]` unless the caller has `admin`.
 
+### Knowledge tools (opt-in, experimental)
+
+Listed only with `[knowledge] enabled = true` and the `standard` or `full`
+profile. That setting also puts the other tools behind the consistency
+sidecar's holds and switches off those that cannot be; see
+[Protected reads](./integration/README.md#a-whole-project). With it disabled
+(the default) `tools/list` and every tool response are unchanged.
+
+| Tool | Purpose |
+|------|---------|
+| `ncp_knowledge_status` | unresolved dependency changes in `pipeline_id`; with `task_id`, whether that task's registered assumptions still hold (`requires_revalidation`). Reviewers also get `open_holds` |
+| `ncp_knowledge_coverage` | `requirements` (1-100 objects with `key`, optional `min_roots`, `freshness_seconds`, `severity`, `require_verified`): which are verified, contested, stale, unverified, missing or unknown |
+| `ncp_knowledge_debt` | ranked weak spots with affected tasks and a suggested check; `limit` 1-100, default 20 |
+
+All three only read. `complete: false` means something may be missing.
+`{"available": false, "error": "..."}` means protected knowledge cannot be
+checked; it does not mean that nothing is held.
+
 ### Ontology-aware context (opt-in)
 
 With `[ontology] enabled = true`, `ncp_get_context` may append a

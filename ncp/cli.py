@@ -3872,6 +3872,102 @@ def doctor_command(cwd: Path, host: str, port: int, json_output: bool) -> None:
         raise SystemExit(1)
 
 
+@main.group("knowledge")
+def knowledge_group() -> None:
+    """Report on protected knowledge (experimental, opt-in with [knowledge])."""
+
+
+def _knowledge_report(cwd: Path | None, pipeline_id: str, principal: str | None, build: Any) -> None:
+    """Print one report as JSON. Exit 1 if protected knowledge cannot be checked, 2 on bad input."""
+    from ncp.config import load_config
+    from ncp.consistency.errors import InvalidInput
+    from ncp.integration import service
+
+    try:
+        config = load_config(cwd=cwd or Path.cwd())
+        if not config.knowledge.enabled:
+            raise click.UsageError("[knowledge] is not enabled in .ncp/config.toml (see docs/integration/README.md)")
+        knowledge = service.KnowledgeService(config, _resolve_runtime_store(config))
+        report = service.answer(lambda: build(service, knowledge.guard(pipeline_id, principal)))
+    except (InvalidInput, ValueError) as exc:
+        raise click.UsageError(str(exc)) from exc
+    click.echo(json.dumps(report, indent=2))
+    if not report["available"]:
+        raise SystemExit(1)
+
+
+def _knowledge_options(command: Any) -> Any:
+    for option in (
+        click.option("--cwd", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None,
+                     help="Project directory (default: current)."),
+        click.option("--principal", default=None, help="Read as this principal (default: [knowledge].principal)."),
+        click.option("--pipeline", "pipeline_id", required=True, help="Pipeline to report on."),
+    ):
+        command = option(command)
+    return command
+
+
+@knowledge_group.command("status")
+@_knowledge_options
+@click.option("--task", "task_id", default=None, help="Also check whether this task's assumptions still hold.")
+def knowledge_status_command(cwd: Path | None, principal: str | None, pipeline_id: str, task_id: str | None) -> None:
+    """Unresolved dependency changes and, for reviewers, open holds."""
+    _knowledge_report(cwd, pipeline_id, principal, lambda service, guard: service.status(guard=guard, task_id=task_id))
+
+
+@knowledge_group.command("coverage")
+@_knowledge_options
+@click.option("--requirements", type=click.File("r", encoding="utf-8"), required=True,
+              help="JSON list of requirements ('-' for stdin), e.g. [{\"key\": \"kafka.partitions\"}].")
+@click.option("--checklist-id", default="explicit", show_default=True)
+@click.option("--checklist-version", default="1", show_default=True)
+def knowledge_coverage_command(
+    cwd: Path | None, principal: str | None, pipeline_id: str, requirements: Any, checklist_id: str,
+    checklist_version: str,
+) -> None:
+    """Which requirements the readable evidence supports."""
+    try:
+        wanted = json.loads(requirements.read())
+    except ValueError as exc:
+        raise click.UsageError(f"--requirements is not JSON: {exc}") from exc
+    _knowledge_report(cwd, pipeline_id, principal, lambda service, guard: service.coverage(
+        wanted, guard=guard, checklist_id=checklist_id, checklist_version=checklist_version))
+
+
+@knowledge_group.command("debt")
+@_knowledge_options
+@click.option("--limit", type=int, default=20, show_default=True, help="Issues to list (1-100).")
+def knowledge_debt_command(cwd: Path | None, principal: str | None, pipeline_id: str, limit: int) -> None:
+    """Ranked conflicts, stale and weak sources, and unresolved dependency changes."""
+    _knowledge_report(cwd, pipeline_id, principal, lambda service, guard: service.debt(guard=guard, limit=limit))
+
+
+@knowledge_group.command("bind")
+@click.option("--cwd", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None,
+              help="Project directory (default: current).")
+@click.option("--principal", required=True, help="A reviewer (capability 'verify').")
+@click.option("--pipeline", "pipeline_id", required=True, help="A pipeline that principal may use.")
+@click.option("--create", is_flag=True, help="Create a new, empty sidecar. Only for the first set-up.")
+@click.option("--replace", is_flag=True, help="Bind again after the project or the store itself was moved.")
+def knowledge_bind_command(
+    cwd: Path | None, principal: str, pipeline_id: str, create: bool, replace: bool,
+) -> None:
+    """Tie the configured sidecar to this project and store (operator set-up)."""
+    from ncp.config import load_config
+    from ncp.consistency.errors import ConsistencyError
+    from ncp.integration import service
+
+    try:
+        config = load_config(cwd=cwd or Path.cwd())
+        if not config.knowledge.enabled:
+            raise click.UsageError("[knowledge] is not enabled in .ncp/config.toml (see docs/integration/README.md)")
+        changed = service.bind(config, _resolve_runtime_store(config), pipeline_id=pipeline_id, principal=principal,
+                               create=create, replace=replace)
+    except (ConsistencyError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("sidecar bound" if changed else "sidecar was bound already")
+
+
 @main.group("ontology")
 def ontology_group() -> None:
     """Manage the opt-in ontology (typed entity/relation graph)."""
