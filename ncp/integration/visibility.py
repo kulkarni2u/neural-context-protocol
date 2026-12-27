@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import threading
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -252,6 +253,7 @@ class Visibility:
         self._binding = expected_binding(store, project)
         self._opened: tuple[tuple[int, ...], Sidecar] | None = None
         self._newest = 0
+        self._newest_lock = threading.Lock()
 
     def guard(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> ReadGuard:
         """This policy for one scope. ``access_filter`` narrows the principal's own; it cannot widen it."""
@@ -349,16 +351,16 @@ class Visibility:
 
     def _holds(self, scope: Scope) -> frozenset[str]:
         with _unavailable():
-            state = self._open()
+            state, known = self._open(), self._newest
             with state.read() as connection:  # binding and holds from the same moment
-                self._check(connection, scope)
+                self._check(connection, scope, known)
                 return frozenset(state.held_ids(scope, connection))
 
     def _sidecar(self, scope: Scope) -> Sidecar:
         """The checked and correctly bound sidecar."""
-        state = self._open()
+        state, known = self._open(), self._newest
         with state.read() as connection:
-            self._check(connection, scope)
+            self._check(connection, scope, known)
         return state
 
     def _open(self) -> Sidecar:
@@ -369,13 +371,15 @@ class Visibility:
             opened = self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False))
         return opened[1]
 
-    def _check(self, connection: sqlite3.Connection, scope: Scope) -> None:
+    def _check(self, connection: sqlite3.Connection, scope: Scope, known: int) -> None:
+        """``known`` is the newest entry seen before this read began; other threads may see newer ones meanwhile."""
         if read_binding(connection, scope.principal_scope) != self._binding:
             raise StateError("the sidecar is not bound to this project and store")
         newest = int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0])
-        if newest < self._newest:
+        if newest < known:
             raise StateError("the sidecar was replaced by an older copy")
-        self._newest = newest
+        with self._newest_lock:
+            self._newest = max(self._newest, newest)
 
 
 _SEVERITY = [ContractStatus.VALID, ContractStatus.UNKNOWN, ContractStatus.STALE, ContractStatus.EXPIRED]
