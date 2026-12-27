@@ -60,8 +60,11 @@ The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
   change committed after the batch in step 2 is noticed by the next check. The
   strict path has the same window, but it is shorter for what it reads later or
   more than once.
-- If the task is not plainly valid, the original `validate` runs, so that drift is
-  recorded as a hold as before. The answer stops whatever that returns.
+- Every active contract of the task is checked, also after one has failed. What
+  changed is recorded as a hold from that same check, by the registry's own code,
+  and only if the contract still has the revision that was checked. Reading the
+  source again first could miss a change that was undone in between (found in the
+  review of PR #90).
 - Any error stops the answer. There is no fallback to fewer checks.
 
 ### Rollback

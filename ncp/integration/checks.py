@@ -139,11 +139,17 @@ def still_supported(
         with _unavailable():
             now = visibility.clock.now()
             grant = authorize(visibility.directory, scope)
-            valid = bool(contracts) and not unfinished and all(
-                loaded is not None and not loaded[1] and loaded[0].expires_at > now
-                and not registry._check(loaded[0], scope, grant).reasons for loaded in contracts)
+            valid = bool(contracts) and not unfinished
+            for loaded in contracts:  # all of them, as each keeps its own holds
+                if loaded is None or loaded[0].expires_at <= now:
+                    valid = False
+                    continue
+                contract, holds_open = loaded
+                check = registry._check(contract, scope, grant)
+                if check.drift:  # what was seen here, not a second reading: the source may be changed back by then
+                    registry._record_drift(contract, check, scope)
+                valid = valid and not holds_open and not check.reasons
         if not valid:
-            guard.validate(task_id)  # records what changed as a hold; the answer stops whatever it says
             return False
     with visibility.reading(scope) as connection:
         return True if recorded(connection) == before else None

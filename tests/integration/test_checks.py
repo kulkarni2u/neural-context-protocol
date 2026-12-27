@@ -19,11 +19,11 @@ import anyio
 import pytest
 
 import ncp.api as api
-from ncp.consistency import Assumption, Sidecar
-from ncp.consistency.errors import AccessDenied, ConsistencyError
-from ncp.consistency.sources import Sources
+from ncp.consistency import Assumption, Comparison, Sidecar
+from ncp.consistency.errors import AccessDenied, ConsistencyError, EvidenceRejected
+from ncp.consistency.sources import Sources, revision_token
 from ncp.context_policy import AccessFilter
-from ncp.integration import ReadInterrupted, VisibilityUnavailable, checks
+from ncp.integration import ReadInterrupted, RevalidationRequired, VisibilityUnavailable, checks
 from ncp.integration.reads import Emission, ShownParts
 
 from test_reads import PIPE, QUERY, Provider, _agent, _config, _drain, _read, _turn, _whisper
@@ -435,6 +435,151 @@ def test_what_is_committed_while_the_store_is_read_counts(deployment, name, with
             else:
                 await anyio.to_thread.run_sync(emission.check)
             assert not armed
+
+    anyio.run(main)
+
+
+# -- a change that is undone before it is recorded -------------------------
+
+
+def _once_seen(monkeypatch: Any, d: Any, chunk_id: str, revision: str, then: Any) -> list[str]:
+    """Run ``then`` right after a check has read this revision, before it does anything with it."""
+    real, waiting = Sources.records, [revision]
+
+    def records(self: Sources, ids: Any) -> Any:
+        found = real(self, ids)
+        if waiting and chunk_id in found and revision_token(found[chunk_id]["chunk"]) == revision:
+            waiting.clear()
+            anyio.from_thread.run(then)
+        return found
+
+    monkeypatch.setattr(Sources, "records", records)
+    return waiting
+
+
+async def _limit(d: Any, size: int) -> str:
+    await d.write("limit", {"size": size})
+    return (await d.do("alice", "source", "limit")).revision
+
+
+def _rows(d: Any, sql: str) -> list[tuple[Any, ...]]:
+    with d.state.read() as connection:
+        return [tuple(row) for row in connection.execute(sql)]
+
+
+HOLDS = "SELECT source_id, required_revision, change_id, status FROM holds ORDER BY rowid"
+
+
+async def _undone(d: Any, monkeypatch: Any, *, strict: bool, at: str, then: Any = None) -> str:
+    """A stream whose task needs a size of 250. A check sees 500, and it is 250 again before that is recorded."""
+    _bind(d)
+    await d.write("topic", f"kafka partitions are {MARKER}")
+    expected = await _limit(d, 250)
+    await d.do("alice", "register", TASK, [Assumption("size", "limit", Comparison.equals("size", 250))],
+               d.clock.now() + 3600)
+    seen: list[str] = []
+
+    async def back() -> None:
+        assert await _limit(d, 250) == expected
+        if then is not None:
+            await then(d)
+
+    async def change() -> None:
+        seen.append(await _limit(d, 500))
+        seen.append(_once_seen(monkeypatch, d, "limit", seen[0], back))  # type: ignore[arg-type]
+
+    memos: list[Any] = []
+    name = "async_record_memo" if d.is_async else "record_memo"
+    monkeypatch.setattr(d.store, name, lambda *a, **k: memos.append(a))
+    guard, pieces = _visibility(d, strict=strict).guard(d.scope()), []
+    provider = Marked(change) if at == "next_piece" else Marked(last=change)
+    with pytest.raises(ReadInterrupted):
+        await _read(d, _drain, guard=guard, out=pieces, adapter=provider, agent=_agent(), turn=QUERY, config=_config(d),
+                    k=2, task_id=TASK)
+    assert len(pieces) == (1 if at == "next_piece" else 3) and not memos
+    assert MARKER in provider.contexts[0] and '"size"' not in provider.contexts[0], "only the task depends on it"
+    assert not seen[1], "the check has read the change"
+    assert not [t for t in await d.raw("recent_turns", pipeline_id=PIPE, limit=9)]
+    return seen[0]
+
+
+@pytest.mark.parametrize("at", ["next_piece", "completion"])
+def test_a_change_that_is_undone_before_it_is_recorded_is_still_held(deployment, kind, at) -> None:
+    async def main() -> None:
+        audits = []
+        for strict in (True, False):
+            async with deployment(kind, f"strict_{strict}") as d:
+                with pytest.MonkeyPatch.context() as patch:
+                    observed = await _undone(d, patch, strict=strict, at=at)
+                hold = ("limit", observed, "validate", "open")
+                assert _rows(d, HOLDS) == [hold]
+                guard = _visibility(d, strict=strict).guard(d.scope())
+                for _ in range(2):  # the source is as expected again, but nobody has looked into it
+                    with pytest.raises(RevalidationRequired):
+                        await _read(d, _drain, guard=guard, out=[], adapter=Marked(), agent=_agent(), turn=QUERY,
+                                    config=_config(d), k=2, task_id=TASK)
+                assert _rows(d, HOLDS) == [hold], "the same change is held once"
+
+                [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts")
+                with pytest.raises(EvidenceRejected):
+                    await d.do("alice", "revalidate", contract, revision, [])
+                with pytest.raises(ConsistencyError):
+                    await d.do("bob", "revalidate", contract, revision, [])
+                current = (await d.do("alice", "source", "limit")).revision
+                await d.write("measured", "the size is 250", source_refs=[current])
+                await d.do("alice", "revalidate", contract, revision, ["measured"])
+                pieces: list[str] = []
+                await _read(d, _drain, guard=guard, out=pieces, adapter=Marked(), agent=_agent(), turn=QUERY,
+                            config=_config(d), k=2, task_id=TASK)
+                assert len(pieces) == 3 and [row[3] for row in _rows(d, HOLDS)] == ["cleared"]
+                audits.append(_rows(d, "SELECT action, actor, entity_kind FROM audit ORDER BY seq"))
+        assert audits[0] == audits[1] and [row[0] for row in audits[1]].count("hold_opened") == 1
+
+    anyio.run(main)
+
+
+async def _renew(d: Any) -> None:
+    [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts")
+    await d.do("alice", "renew", contract, revision, d.clock.now() + 7200)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("name", ["renewed", "retired"])
+def test_what_was_seen_is_not_held_against_a_contract_that_moved_on(deployment, monkeypatch, name, strict) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _undone(d, monkeypatch, strict=strict, at="next_piece",
+                          then={"renewed": _renew, "retired": _task_retired}[name])
+            assert _rows(d, HOLDS) == []
+            assert _rows(d, "SELECT revision, status FROM contracts") == [
+                (2, "active" if name == "renewed" else "retired")]
+            assert _visibility(d).guard(d.scope()).validate(TASK).requires_revalidation == (name == "retired")
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_every_contract_of_a_task_keeps_what_was_seen(deployment, monkeypatch, strict) -> None:
+    """The first contract fails already. That must not hide what the second one was checked against."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.write("second", "a note for the second contract")
+            await d.do("alice", "register", TASK, [Assumption("s", "second")], d.clock.now() + 3600)
+            emission = _emission(d, strict=strict)
+            await _task_only(d)
+            await d.write("second", "a note for the second contract, corrected")
+            changed = (await d.do("alice", "source", "second")).revision
+
+            async def back() -> None:
+                await d.write("second", "a note for the second contract")
+
+            waiting = _once_seen(monkeypatch, d, "second", changed, back)
+            with pytest.raises(ReadInterrupted):
+                await anyio.to_thread.run_sync(emission.check)
+            assert not waiting
+            assert [row[0] for row in _rows(d, HOLDS)] == ["elsewhere", "second"]
+            assert _rows(d, HOLDS)[1][1] == changed
 
     anyio.run(main)
 
