@@ -13,6 +13,18 @@ All notable changes to Neural Context Protocol will be documented in this file.
   rows is not recovered. Migration 023 adds an index on `chunks.caused_by`.
   Migration 024 adds `chunks.written_at_drift`.
 
+### Added
+
+- Experimental, off by default: `ncp.integration`, one decision about what a
+  caller may read. It combines the principal's access, the context policy and
+  the quarantine holds in the consistency sidecar, on SQLite, sync and async
+  pgvector. `capture_snapshot_sync` and `capture_snapshot_async` accept a
+  `guard`; with it, a chunk quarantined through the sidecar, its merged and
+  filtered copies, and outcomes that rest on it no longer count as evidence.
+  `docs/integration/README.md` lists the guarded reads and the limits.
+- `Sidecar(path, create=False)` opens an existing sidecar and never creates or
+  migrates one.
+
 ### Fixed
 
 - pgvector: the dashboard's chunk, turn and whisper listings, the

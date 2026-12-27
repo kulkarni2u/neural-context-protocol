@@ -116,6 +116,7 @@ and filtered copies. Contracts on it validate as `UNKNOWN` (`evidence_held`),
 and it cannot serve as evidence. The NCP chunk is untouched: content, trust,
 verified flag and history stay as they were, and **bare NCP callers still see
 it**.
+[Protected reads](../integration/README.md) apply the same holds to insight snapshots.
 
 A memo is returned only if it lists its source chunks and every one is
 readable, current and not held. A memo without a source list is rejected.

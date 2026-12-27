@@ -72,19 +72,27 @@ class Sidecar:
         *,
         clock: Clock | None = None,
         read_only: bool = False,
+        create: bool = True,
         lock_attempts: int = 60,
         lock_wait_ms: int = 100,
         migrations: Migrations = MIGRATIONS,
     ) -> None:
+        """Open the sidecar at ``path``.
+
+        ``create=False`` opens an existing, current file for reading and writing
+        and refuses otherwise. No later connection brings a removed file back:
+        an empty new sidecar would silently report that nothing is held.
+        """
         self.path = Path(path).expanduser().absolute()
         self.clock = clock or SystemClock()
         self.read_only = read_only
+        self.create = create and not read_only
         self.lock_attempts = max(1, int(lock_attempts))
         self.lock_wait_ms = max(1, int(lock_wait_ms))
         self._migrations = tuple(migrations)
-        if read_only:
+        if not self.create:
             if not self.path.exists():
-                raise StateError(f"no sidecar at {self.path}; a read-only open does not create one")
+                raise StateError(f"no sidecar at {self.path}; this open does not create one")
             _check_file(self.path)
             with self._connection() as connection:
                 self._check_version(connection, allow_older=False)
@@ -97,9 +105,9 @@ class Sidecar:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         try:
-            if self.read_only:
+            if not self.create:
                 connection = sqlite3.connect(
-                    f"{self.path.as_uri()}?mode=ro", uri=True, isolation_level=None,
+                    f"{self.path.as_uri()}?mode={'ro' if self.read_only else 'rw'}", uri=True, isolation_level=None,
                     timeout=self.lock_wait_ms / 1000,
                 )
             else:

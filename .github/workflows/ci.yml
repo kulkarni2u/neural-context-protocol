@@ -143,7 +143,10 @@ jobs:
           NCP_TASKS_PG_DSN: "postgresql://postgres:postgres@127.0.0.1:5432/ncp"
           NCP_TASKS_REDIS_URL: "redis://127.0.0.1:6379/0"
         run: >-
-          python -m pytest -p no:cacheprovider
+          python -m pytest -p no:cacheprovider -rs --junitxml=live-tests.xml
+          tests/consistency/test_consistency_backends.py
+          tests/insights/test_review_findings.py
+          tests/integration
           tests/test_async_auto_embed_retrieval.py
           tests/test_async_calibrate.py
           tests/test_async_consolidate.py
@@ -184,3 +187,10 @@ jobs:
           tests/test_store_lifecycle_postgres.py
           tests/test_task_ledger.py
           tests/test_value_correction_dedup.py
+
+      - name: Require the live sync and async cases to have run
+        run: >-
+          python scripts/check_live_tests.py live-tests.xml
+          tests/consistency/test_consistency_backends.py:sqlite,pgvector-sync,pgvector-async
+          tests/insights/test_review_findings.py:sync_and_async
+          tests/integration:sqlite,pgvector-sync,pgvector-async

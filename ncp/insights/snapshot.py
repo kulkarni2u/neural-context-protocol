@@ -8,6 +8,8 @@ Follows NCP integration rules:
   in-memory records without ever invoking a blocking driver in the event loop.
 - Keeps raw text out of exported reports, invalidates cached results when the
   access boundary or scope changes, and rechecks access before exporting.
+- With a ``guard`` (``ncp.integration``), leaves out everything the caller may
+  not read now, quarantined chunks included, and every reference to it.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import (
@@ -34,6 +36,14 @@ from ncp.insights.models import (
 from ncp.stores.graph import parse_supersedes_ids
 from ncp.types import ChunkEdge, ChunkSource, SubconsciousChunk
 
+if TYPE_CHECKING:
+    from ncp.integration.visibility import AsyncReadGuard, Boundary, ReadGuard, Resolution
+
+QUARANTINE_MARKERS: frozenset[str] = frozenset({"quarantined", "quarantined:true", "status:quarantined"})
+# Stands for every reference a guarded caller cannot read: missing, hidden and
+# held ones alike, however many there are. It keeps a derived chunk from
+# passing as a root of its own without saying what it was derived from.
+UNRESOLVED_REFERENCE = "ncp:unresolved-reference"
 _FORBIDDEN_RAW_TEXT_KEYS: frozenset[str] = frozenset(
     {"content", "raw_text", "raw_prompt", "prompt_text", "chunk_text"}
 )
@@ -52,7 +62,7 @@ def _parse_chunk_metadata(chunk: SubconsciousChunk) -> dict[str, Any]:
     """Extract structured non-text insight metadata encoded in chunk conditions/refs."""
     meta: dict[str, Any] = {}
     for cond in chunk.conditions:
-        if cond in {"quarantined", "quarantined:true", "status:quarantined"}:
+        if cond in QUARANTINE_MARKERS:
             meta["quarantined"] = True
             continue
         if ":" not in cond:
@@ -476,11 +486,174 @@ def _validate_policy_args(
     return ensure_utc_datetime(as_of, "as_of")
 
 
+def _guarded_scope(
+    boundary: Boundary,
+    *,
+    principal_id: str | None,
+    pipeline_id: str | None,
+    access_filter: AccessFilter | None,
+    visible_pipelines: Sequence[str] | None,
+) -> tuple[str, str, AccessFilter | None, tuple[str, ...]]:
+    """Scope of a guarded capture: the guard's own, which arguments may narrow but not change."""
+    from ncp.integration.visibility import intersect_filters
+
+    if principal_id not in (None, boundary.principal):
+        raise PolicyContextError("principal_id does not match the guard")
+    if pipeline_id not in (None, boundary.pipeline_id):
+        raise PolicyContextError("pipeline_id does not match the guard")
+    visible: tuple[str, ...] = (boundary.pipeline_id,)
+    if visible_pipelines is not None and boundary.pipeline_id not in visible_pipelines:
+        visible = ()
+    return (
+        boundary.principal,
+        boundary.pipeline_id,
+        intersect_filters(boundary.access_filter, access_filter),
+        visible,
+    )
+
+
+def _reference_head(reference: str) -> str:
+    """The chunk id in a reference; evidence cites ``<chunk_id>@<fingerprint>``."""
+    head, _, fingerprint = reference.rpartition("@")
+    if head and len(fingerprint) == 16 and all(c in "0123456789abcdef" for c in fingerprint):
+        return head
+    return reference
+
+
+def _referenced_ids(
+    records: Mapping[str, Mapping[str, Any]],
+    edges: Sequence[ChunkEdge],
+    raw_outcomes: Sequence[Any],
+    raw_tasks: Sequence[Any],
+) -> list[str]:
+    """Every chunk id a snapshot of these rows could name."""
+    found: dict[str, None] = dict.fromkeys(records)
+    for record in records.values():
+        chunk: SubconsciousChunk | None = record.get("chunk")
+        if chunk is None:
+            continue
+        refs = [chunk.caused_by, chunk.evidence_id, chunk.raw_ref, chunk.superseded_by, *chunk.source_refs]
+        refs.extend(parse_supersedes_ids(chunk.supersedes))
+        refs.append(_parse_chunk_metadata(chunk).get("dissent_from"))
+        found.update((_reference_head(ref), None) for ref in refs if ref)
+    for edge in edges:
+        found.update({edge.src_chunk_id: None, edge.dst_chunk_id: None})
+    for outcome in raw_outcomes:
+        found.update((str(cid), None) for cid in (getattr(outcome, "chunk_ids", ()) or ()) if cid)
+    for task in raw_tasks:
+        found.update((str(cid), None) for cid in task.result_chunk_ids if cid)
+    return list(found)
+
+
+def _hide_unreadable(
+    observation: Observation, readable: Resolution, lineage: Sequence[ChunkEdge]
+) -> Observation:
+    """Drop every trace of what ``readable`` does not contain.
+
+    An objection by, or to, something the caller cannot read is no objection.
+    An unreadable source or successor stays as :data:`UNRESOLVED_REFERENCE`, so
+    the item is neither independent nor current by mistake.
+    """
+
+    def known(reference: str) -> bool:
+        return _reference_head(reference) in readable
+
+    parents = [ref if known(ref) else UNRESOLVED_REFERENCE for ref in observation.parent_ids]
+    if any(edge.src_chunk_id == observation.id and edge.dst_chunk_id not in readable for edge in lineage):
+        parents.append(UNRESOLVED_REFERENCE)
+    successor = observation.superseded_by
+    dissent = observation.dissent_from
+    return observation.model_copy(
+        update={
+            "parent_ids": tuple(dict.fromkeys(parents)),
+            "contradicted_by": tuple(ref for ref in observation.contradicted_by if known(ref)),
+            "superseded_by": successor if successor is None or known(successor) else UNRESOLVED_REFERENCE,
+            "dissent_from": dissent if dissent is None or known(dissent) else None,
+        }
+    )
+
+
+def _build_observations(
+    ids: Sequence[str],
+    records: Mapping[str, Mapping[str, Any]],
+    aliases: Mapping[str, str],
+    contradictions: Sequence[ChunkEdge],
+    scope: InsightScope,
+    *,
+    captured_at: datetime,
+    created_at_by_id: Mapping[str, float],
+    readable: Resolution | None,
+    lineage: Sequence[ChunkEdge],
+) -> tuple[Observation, ...]:
+    contra_map: dict[str, list[str]] = {}
+    for edge in contradictions:
+        contra_map.setdefault(edge.dst_chunk_id, []).append(edge.src_chunk_id)
+    observations: list[Observation] = []
+    for cid in ids:
+        rec = records.get(cid)
+        if not rec or rec.get("chunk") is None or (readable is not None and cid not in readable):
+            continue
+        chunk: SubconsciousChunk = rec["chunk"]
+        if not scope.allows(
+            pipeline_id=chunk.pipeline_id,
+            scope=chunk.scope,
+            base_trust=chunk.base_trust,
+            verified=chunk.verified,
+            src=chunk.src,
+        ):
+            continue
+        if readable is not None:
+            # References are free text; one that is not an id would fail validation.
+            chunk = chunk.model_copy(
+                update={
+                    "source_refs": [
+                        ref if _reference_head(ref) in readable else UNRESOLVED_REFERENCE for ref in chunk.source_refs
+                    ]
+                }
+            )
+        observation = chunk_to_observation(
+            chunk,
+            tombstoned=bool(rec.get("tombstoned", False)),
+            aliased_to=aliases.get(cid),
+            contradicted_by=contra_map.get(cid, ()),
+            created_at=created_at_by_id.get(cid),
+            captured_at=captured_at,
+        )
+        observations.append(
+            observation if readable is None else _hide_unreadable(observation, readable, lineage)
+        )
+    return tuple(observations)
+
+
+def _build_tasks(
+    raw_tasks: Sequence[Any], scope: InsightScope, readable: Resolution | None
+) -> tuple[tuple[TaskInfo, ...], str | None]:
+    """The visible tasks, and an error if one could not be converted (the list is then incomplete)."""
+    tasks: list[TaskInfo] = []
+    try:
+        for t in raw_tasks:
+            if scope.allows(pipeline_id=t.pipeline_id):
+                tasks.append(
+                    TaskInfo(
+                        task_id=t.task_id,
+                        pipeline_id=t.pipeline_id,
+                        status=t.status
+                        if t.status in {"open", "claimed", "running", "done", "failed", "cancelled"}
+                        else "open",
+                        affected_ids=tuple(cid for cid in t.result_chunk_ids if readable is None or cid in readable),
+                    )
+                )
+    except Exception as exc:
+        return tuple(tasks), type(exc).__name__ if readable is not None else f"{type(exc).__name__}: {exc}"
+    return tuple(tasks), None
+
+
 def _filter_authorized_outcomes(
     raw_outcomes: Sequence[Any],
     chunk_records: Mapping[str, Mapping[str, Any]],
     scope: InsightScope,
     requested_pipeline: str | None = None,
+    readable: Resolution | None = None,
 ) -> tuple[Outcome, ...]:
     """Filter outcomes strictly by authorized chunk & pipeline ownership.
 
@@ -489,6 +662,7 @@ def _filter_authorized_outcomes(
     - outcomes with any missing, tombstoned, or unauthorized chunk (mixed-access rejected)
     - outcomes with an explicit foreign ``pipeline_id`` attribute
     - outcomes or non-global chunks outside ``requested_pipeline`` when set
+    - with ``readable``, outcomes that rest on any chunk the caller cannot read now
     """
     authorized: list[Outcome] = []
     for o in raw_outcomes:
@@ -502,6 +676,8 @@ def _filter_authorized_outcomes(
         cids = tuple(str(c) for c in (getattr(o, "chunk_ids", ()) or ()) if c)
         if not cids:
             # Unscoped outcome cannot establish authorization
+            continue
+        if readable is not None and not all(cid in readable for cid in cids):
             continue
         all_allowed = True
         for cid in cids:
@@ -560,8 +736,21 @@ def capture_snapshot_sync(
     pipeline_id: str | None = None,
     seed_ids: Sequence[str] = (),
     limit: int = 500,
+    guard: ReadGuard | None = None,
 ) -> Snapshot:
-    """Capture an immutable, policy-scoped ``Snapshot`` v1 from a synchronous NCP store."""
+    """Capture an immutable, policy-scoped ``Snapshot`` v1 from a synchronous NCP store.
+
+    With ``guard`` the capture runs in the guard's scope and leaves out what its
+    principal may not read now. Quarantined chunks look exactly like missing ones.
+    """
+    if guard is not None:
+        principal_id, pipeline_id, access_filter, visible_pipelines = _guarded_scope(
+            guard.boundary(),
+            principal_id=principal_id,
+            pipeline_id=pipeline_id,
+            access_filter=access_filter,
+            visible_pipelines=visible_pipelines,
+        )
     as_of_dt = _validate_policy_args(scope_id=scope_id, policy_revision=policy_revision, as_of=as_of)
     scope = InsightScope(
         scope_id=scope_id,
@@ -626,80 +815,64 @@ def capture_snapshot_sync(
         if ids
         else []
     )
-    contra_map: dict[str, list[str]] = {}
-    for edge in edges:
-        contra_map.setdefault(edge.dst_chunk_id, []).append(edge.src_chunk_id)
-
-    observations: list[Observation] = []
-    for cid in ids:
-        rec = records.get(cid)
-        if not rec or rec.get("chunk") is None:
-            continue
-        chunk: SubconsciousChunk = rec["chunk"]
-        if not scope.allows(
-            pipeline_id=chunk.pipeline_id,
-            scope=chunk.scope,
-            base_trust=chunk.base_trust,
-            verified=chunk.verified,
-            src=chunk.src,
-        ):
-            continue
-        observations.append(
-            chunk_to_observation(
-                chunk,
-                tombstoned=bool(rec.get("tombstoned", False)),
-                aliased_to=aliases.get(cid),
-                contradicted_by=contra_map.get(cid, ()),
-                created_at=created_at_by_id.get(cid),
-                captured_at=as_of_dt,
-            )
-        )
 
     raw_outcomes = store.list_outcomes(limit=limit) if hasattr(store, "list_outcomes") else []
-    outcome_cids = sorted(
-        {
-            str(cid)
-            for o in raw_outcomes
-            for cid in (getattr(o, "chunk_ids", ()) or ())
-            if cid
-        }
+    raw_tasks: list[Any] = []
+    task_list_complete = True
+    task_list_error: str | None = None
+    if hasattr(store, "list_tasks"):
+        task_cap = min(50, limit)
+        try:
+            raw_tasks = list(store.list_tasks(pipeline_id=pipeline_id, limit=task_cap))
+            if len(raw_tasks) >= task_cap:
+                task_list_complete = False
+                task_list_error = "bounded_task_list"
+        except Exception as exc:
+            task_list_complete = False
+            task_list_error = type(exc).__name__ if guard is not None else f"{type(exc).__name__}: {exc}"
+
+    readable: Resolution | None = None
+    lineage: list[ChunkEdge] = []
+    if guard is not None:
+        if ids:
+            lineage = store.get_chunk_edges(
+                ids, edge_types=["derived_from", "caused_by"], direction="out", limit=None
+            )
+        readable = guard.resolve(
+            _referenced_ids(records, [*edges, *lineage], raw_outcomes, raw_tasks), as_of_dt.timestamp()
+        )
+        if not readable.complete:
+            search_complete = False
+            search_reasons.append("unresolved_references")
+
+    observations = _build_observations(
+        ids,
+        records,
+        aliases,
+        edges,
+        scope,
+        captured_at=as_of_dt,
+        created_at_by_id=created_at_by_id,
+        readable=readable,
+        lineage=lineage,
     )
     outcome_records = dict(records)
-    missing_outcome_cids = [cid for cid in outcome_cids if cid not in outcome_records]
-    if missing_outcome_cids and hasattr(store, "get_chunk_records_by_ids"):
+    missing_outcome_cids = sorted(
+        {str(cid) for o in raw_outcomes for cid in (getattr(o, "chunk_ids", ()) or ()) if cid}
+        - outcome_records.keys()
+    )
+    if missing_outcome_cids:
         outcome_records.update(store.get_chunk_records_by_ids(missing_outcome_cids))
     outcomes = _filter_authorized_outcomes(
         raw_outcomes,
         outcome_records,
         scope,
         requested_pipeline=pipeline_id,
+        readable=readable,
     )
-
-    tasks: list[TaskInfo] = []
-    task_list_complete = True
-    task_list_error: str | None = None
-    if hasattr(store, "list_tasks"):
-        task_cap = min(50, limit)
-        try:
-            raw_tasks = store.list_tasks(pipeline_id=pipeline_id, limit=task_cap)
-            if len(raw_tasks) >= task_cap:
-                task_list_complete = False
-                task_list_error = "bounded_task_list"
-            for t in raw_tasks:
-                if scope.allows(pipeline_id=t.pipeline_id):
-                    tasks.append(
-                        TaskInfo(
-                            task_id=t.task_id,
-                            pipeline_id=t.pipeline_id,
-                            status=t.status
-                            if t.status in {"open", "claimed", "running", "done", "failed", "cancelled"}
-                            else "open",
-                            affected_ids=tuple(t.result_chunk_ids),
-                        )
-                    )
-        except Exception as exc:
-            task_list_complete = False
-            task_list_error = f"{type(exc).__name__}: {exc}"
+    tasks, task_error = _build_tasks(raw_tasks, scope, readable)
+    if task_error is not None:
+        task_list_complete, task_list_error = False, task_error
 
     return Snapshot(
         scope_id=scope_id,
@@ -714,9 +887,9 @@ def capture_snapshot_sync(
         search_reasons=tuple(sorted(set(search_reasons))),
         task_list_complete=task_list_complete,
         task_list_error=task_list_error,
-        observations=tuple(observations),
+        observations=observations,
         outcomes=outcomes,
-        tasks=tuple(tasks),
+        tasks=tasks,
     )
 
 
@@ -734,14 +907,23 @@ async def capture_snapshot_async(
     pipeline_id: str | None = None,
     seed_ids: Sequence[str] = (),
     limit: int = 500,
+    guard: AsyncReadGuard | None = None,
 ) -> Snapshot:
     """Capture an immutable, policy-scoped ``Snapshot`` v1 from an async store.
 
     Awaits ``async_graph_data``, ``async_get_chunk_records_by_ids``,
     ``async_get_chunk_aliases_for``, ``async_get_chunk_edges``,
     ``async_list_outcomes``, and ``async_list_tasks`` without calling any sync
-    DB driver.
+    DB driver. ``guard`` works as in :func:`capture_snapshot_sync`.
     """
+    if guard is not None:
+        principal_id, pipeline_id, access_filter, visible_pipelines = _guarded_scope(
+            await guard.boundary(),
+            principal_id=principal_id,
+            pipeline_id=pipeline_id,
+            access_filter=access_filter,
+            visible_pipelines=visible_pipelines,
+        )
     as_of_dt = _validate_policy_args(scope_id=scope_id, policy_revision=policy_revision, as_of=as_of)
     scope = InsightScope(
         scope_id=scope_id,
@@ -788,79 +970,64 @@ async def capture_snapshot_async(
         if ids
         else []
     )
-    contra_map: dict[str, list[str]] = {}
-    for edge in edges:
-        contra_map.setdefault(edge.dst_chunk_id, []).append(edge.src_chunk_id)
-
-    observations: list[Observation] = []
-    for cid in ids:
-        rec = records.get(cid)
-        if not rec or rec.get("chunk") is None:
-            continue
-        chunk: SubconsciousChunk = rec["chunk"]
-        if not scope.allows(
-            pipeline_id=chunk.pipeline_id,
-            scope=chunk.scope,
-            base_trust=chunk.base_trust,
-            verified=chunk.verified,
-            src=chunk.src,
-        ):
-            continue
-        observations.append(
-            chunk_to_observation(
-                chunk,
-                tombstoned=bool(rec.get("tombstoned", False)),
-                aliased_to=aliases.get(cid),
-                contradicted_by=contra_map.get(cid, ()),
-                captured_at=as_of_dt,
-            )
-        )
 
     raw_outcomes = await store.async_list_outcomes(limit=limit) if hasattr(store, "async_list_outcomes") else []
-    outcome_cids = sorted(
-        {
-            str(cid)
-            for o in raw_outcomes
-            for cid in (getattr(o, "chunk_ids", ()) or ())
-            if cid
-        }
+    raw_tasks: list[Any] = []
+    task_list_complete = True
+    task_list_error: str | None = None
+    if hasattr(store, "async_list_tasks"):
+        task_cap = min(50, limit)
+        try:
+            raw_tasks = list(await store.async_list_tasks(pipeline_id=pipeline_id, limit=task_cap))
+            if len(raw_tasks) >= task_cap:
+                task_list_complete = False
+                task_list_error = "bounded_task_list"
+        except Exception as exc:
+            task_list_complete = False
+            task_list_error = type(exc).__name__ if guard is not None else f"{type(exc).__name__}: {exc}"
+
+    readable: Resolution | None = None
+    lineage: list[ChunkEdge] = []
+    if guard is not None:
+        if ids:
+            lineage = await store.async_get_chunk_edges(
+                ids, edge_types=["derived_from", "caused_by"], direction="out", limit=None
+            )
+        readable = await guard.resolve(
+            _referenced_ids(records, [*edges, *lineage], raw_outcomes, raw_tasks), as_of_dt.timestamp()
+        )
+        if not readable.complete:
+            search_complete = False
+            search_reasons.append("unresolved_references")
+
+    observations = _build_observations(
+        ids,
+        records,
+        aliases,
+        edges,
+        scope,
+        captured_at=as_of_dt,
+        created_at_by_id={},
+        readable=readable,
+        lineage=lineage,
     )
     outcome_records = dict(records)
-    missing_outcome_cids = [cid for cid in outcome_cids if cid not in outcome_records]
-    if missing_outcome_cids and hasattr(store, "async_get_chunk_records_by_ids"):
+    missing_outcome_cids = sorted(
+        {str(cid) for o in raw_outcomes for cid in (getattr(o, "chunk_ids", ()) or ()) if cid}
+        - outcome_records.keys()
+    )
+    if missing_outcome_cids:
         outcome_records.update(await store.async_get_chunk_records_by_ids(missing_outcome_cids))
     outcomes = _filter_authorized_outcomes(
         raw_outcomes,
         outcome_records,
         scope,
         requested_pipeline=pipeline_id,
+        readable=readable,
     )
-
-    tasks: list[TaskInfo] = []
-    task_list_complete = True
-    task_list_error: str | None = None
-    if hasattr(store, "async_list_tasks"):
-        task_cap = min(50, limit)
-        try:
-            raw_tasks = await store.async_list_tasks(pipeline_id=pipeline_id, limit=task_cap)
-            if len(raw_tasks) >= task_cap:
-                task_list_complete = False
-                task_list_error = "bounded_task_list"
-            for t in raw_tasks:
-                if scope.allows(pipeline_id=t.pipeline_id):
-                    tasks.append(
-                        TaskInfo(
-                            task_id=t.task_id,
-                            pipeline_id=t.pipeline_id,
-                            status=t.status
-                            if t.status in {"open", "claimed", "running", "done", "failed", "cancelled"}
-                            else "open",
-                            affected_ids=tuple(t.result_chunk_ids),
-                        )
-                    )
-        except Exception as exc:
-            task_list_complete = False
-            task_list_error = f"{type(exc).__name__}: {exc}"
+    tasks, task_error = _build_tasks(raw_tasks, scope, readable)
+    if task_error is not None:
+        task_list_complete, task_list_error = False, task_error
 
     return Snapshot(
         scope_id=scope_id,
@@ -875,9 +1042,9 @@ async def capture_snapshot_async(
         search_reasons=tuple(sorted(set(search_reasons))),
         task_list_complete=task_list_complete,
         task_list_error=task_list_error,
-        observations=tuple(observations),
+        observations=observations,
         outcomes=outcomes,
-        tasks=tuple(tasks),
+        tasks=tasks,
     )
 
 
