@@ -518,7 +518,7 @@ def test_a_change_that_is_undone_before_it_is_recorded_is_still_held(deployment,
                     with pytest.raises(RevalidationRequired):
                         await _read(d, _drain, guard=guard, out=[], adapter=Marked(), agent=_agent(), turn=QUERY,
                                     config=_config(d), k=2, task_id=TASK)
-                assert _rows(d, HOLDS) == [hold], "the same change is held once"
+                assert _rows(d, HOLDS) == [hold]
 
                 [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts")
                 with pytest.raises(EvidenceRejected):
@@ -534,6 +534,51 @@ def test_a_change_that_is_undone_before_it_is_recorded_is_still_held(deployment,
                 assert len(pieces) == 3 and [row[3] for row in _rows(d, HOLDS)] == ["cleared"]
                 audits.append(_rows(d, "SELECT action, actor, entity_kind FROM audit ORDER BY seq"))
         assert audits[0] == audits[1] and [row[0] for row in audits[1]].count("hold_opened") == 1
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_change_is_held_once_and_the_next_one_as_well(deployment, kind, strict) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            text = "unrelated payroll note"
+            revisions = []
+            for later in ("corrected twice", "corrected"):
+                await d.write("elsewhere", f"{text}, {later}")
+                revisions.insert(0, (await d.do("alice", "source", "elsewhere")).revision)
+            await d.write("elsewhere", text)
+
+            def checked(*, guard: Any) -> None:
+                protected = guard.store()
+                shown = ShownParts(protected.get_chunks_by_ids(["topic"]), [], {"topic": "retrieval"})
+                emission = Emission(protected, shown, task_id=TASK)
+                emission.check()
+
+                def write(content: str) -> None:
+                    anyio.from_thread.run(d.write, "elsewhere", content)
+
+                write(f"{text}, corrected")
+                for _ in range(3):  # still changed, and held by now
+                    with pytest.raises(ReadInterrupted):
+                        emission.check()
+                first = ("elsewhere", revisions[0], "validate")
+                assert _rows(d, HOLDS) == [(*first, "open")]
+
+                async def back() -> None:
+                    await d.write("elsewhere", text)
+
+                write(f"{text}, corrected twice")
+                with pytest.MonkeyPatch.context() as patch:
+                    waiting = _once_seen(patch, d, "elsewhere", revisions[1], back)
+                    with pytest.raises(ReadInterrupted):
+                        emission.check()
+                assert not waiting
+                assert _rows(d, HOLDS) == [
+                    (*first, "superseded"), ("elsewhere", revisions[1], "validate", "open")]
+
+            await _read(d, checked, guard=_visibility(d, strict=strict).guard(d.scope()))
 
     anyio.run(main)
 

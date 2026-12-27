@@ -60,11 +60,11 @@ The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
   change committed after the batch in step 2 is noticed by the next check. The
   strict path has the same window, but it is shorter for what it reads later or
   more than once.
-- Every active contract of the task is checked, also after one has failed. What
-  changed is recorded as a hold from that same check, by the registry's own code,
-  and only if the contract still has the revision that was checked. Reading the
-  source again first could miss a change that was undone in between (found in the
-  review of PR #90).
+- If the answer itself is still supported, every active contract of the task that
+  has not expired is checked, also after one has failed. What changed is recorded
+  as a hold from that same check, by the registry's own code, and only if the
+  contract still has the revision that was checked. Reading the source again first
+  could miss a change that was undone in between (found in the review of PR #90).
 - Any error stops the answer. There is no fallback to fewer checks.
 
 ### Rollback
@@ -88,6 +88,17 @@ an older package.
 | p95 without holds | at most 10% higher |
 | Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector, but for the limit above |
 | Interrupted answers | never finished, never memoized |
+
+### Known gap, not changed here
+
+If what the answer shows has changed, a check stops there and does not look at the
+contracts of the task. A source that the context shows **and** the task depends on
+can therefore change and change back without leaving a hold. The strict path and main
+do the same, so closing it changes the strict path too: check the contracts and record
+drift before stopping. It needs a decision and is left to a follow-up.
+
+A contract that is renewed while a check runs keeps nothing from that check, even if
+its source changed just after the renewal. The renewal has checked the sources itself.
 
 ## Results
 

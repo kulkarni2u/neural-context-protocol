@@ -110,6 +110,9 @@ def still_supported(
 ) -> bool | None:
     """Whether everything an answer rests on, and the contract of its task, is as it was.
 
+    If the answer is, but a source of the task has changed, that is recorded as a
+    hold on the contract, as :meth:`ReadGuard.validate` does.
+
     None if a hold or a contract changed while this was being found out. It may
     concern something else, so the caller has to ask the strict path.
     """
