@@ -679,6 +679,92 @@ def test_what_was_seen_is_not_held_against_a_contract_that_moved_on(deployment, 
     anyio.run(main)
 
 
+async def _revalidate(d: Any) -> None:
+    await d.write("topic", "kafka partitions are 600")
+    current = (await d.do("alice", "source", "topic")).revision
+    await d.write("measured", "it is 600", source_refs=[current])
+    [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts WHERE task='shown'")
+    await d.do("alice", "revalidate", contract, revision, ["measured"])
+
+
+async def _register_again(d: Any) -> None:
+    await d.write("topic", "kafka partitions are 600")
+    await d.do("alice", "register", "shown", [Assumption("t", "topic")], d.clock.now() + 3600)
+
+
+async def _renew_restored(d: Any) -> None:
+    await d.write("topic", f"kafka partitions are {MARKER}")
+    [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts WHERE task='shown'")
+    await d.do("alice", "renew", contract, revision, d.clock.now() + 7200)
+
+
+async def _retire_shown(d: Any) -> None:
+    [(contract, revision)] = _rows(d, "SELECT contract_id, revision FROM contracts WHERE task='shown'")
+    await d.do("alice", "retire", contract, revision, "over")
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("then", [_revalidate, _register_again, _renew_restored, _retire_shown])
+def test_a_change_in_the_text_is_held_only_against_contracts_as_they_were(deployment, monkeypatch, then, strict) -> None:
+    """The contract moves on after the check has read the changed text, and before it is recorded."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.do("alice", "register", "shown", [Assumption("t", "topic")], d.clock.now() + 3600)
+            [(first,)] = _rows(d, "SELECT contract_id FROM contracts WHERE task='shown'")
+            emission = _emission(d, strict=strict)
+            emission._task_id = "shown"
+            await _rewrite(d)
+            changed = (await d.do("alice", "source", "topic")).revision
+            waiting = _once_seen(monkeypatch, d, "topic", changed, partial(then, d))
+            with pytest.raises(ReadInterrupted):
+                await anyio.to_thread.run_sync(emission.check)
+            assert not waiting
+            held = _rows(d, "SELECT contract_id, required_revision FROM holds")
+            assert held == ([(first, changed)] if then is _register_again else [])
+            if then in (_revalidate, _renew_restored):
+                assert not _visibility(d).guard(d.scope()).validate("shown").requires_revalidation
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_run_does_not_start_over_after_a_change_of_its_task(deployment, strict) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.do("alice", "register", "shown", [Assumption("t", "topic")], d.clock.now() + 3600)
+
+            async def undone() -> None:
+                await _rewrite(d)
+                changed = (await d.do("alice", "source", "topic")).revision
+                _once_seen(patch, d, "topic", changed, partial(d.write, "topic", f"kafka partitions are {MARKER}"))
+
+            provider = Provider(undone)
+            with pytest.MonkeyPatch.context() as patch, pytest.raises(RevalidationRequired):
+                await _read(d, api.run, guard=_visibility(d, strict=strict).guard(d.scope()), agent=_agent(), turn=QUERY,
+                            adapter=provider, config=_config(d), k=2, task_id="shown")
+            assert len(provider.contexts) == 1 and len(_rows(d, HOLDS)) == 1
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_check_notices_a_sidecar_older_than_the_last_one_it_read(deployment, strict) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            older = d.state.path.read_bytes()
+            emission = _emission(d, with_task=False, strict=strict)
+            await _unrelated(d)
+            emission.check()
+            d.state.path.write_bytes(older)
+            with pytest.raises(VisibilityUnavailable):
+                emission.check()
+
+    anyio.run(main)
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_every_contract_of_a_task_keeps_what_was_seen(deployment, monkeypatch, strict) -> None:
     """The first contract fails already. That must not hide what the second one was checked against."""

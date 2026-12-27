@@ -70,9 +70,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   holds, chunks and contracts again for every rule. The rules, and what is
   checked, stay as they were. `docs/integration/README.md` says what a check
   notices.
-- When a guarded `stream` or `run` stops because something changed, every contract
-  of its task that requires the changed source gets a hold, even if the change is
-  undone right after. Before, a source that the context also showed left none.
+- When a check of a guarded answer finds a source changed, the contracts of its task
+  that require this source get a hold, even if the change is undone right after.
+  Before, a source that the context also showed left none.
 - A derived chunk (`caused_by` / `derived_from`) can no longer carry more
   `base_trust` than its sources, or be `global` when a source is
   pipeline-scoped. This applies at write time, when an edge or a forward

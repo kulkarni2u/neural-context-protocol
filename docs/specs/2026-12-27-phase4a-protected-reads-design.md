@@ -71,7 +71,7 @@ The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
 ### Rollback
 
 `Visibility(..., strict=True)`, or `[knowledge] strict_checks = true`, uses the
-original path, with the same statements while an answer goes on. Nothing is stored differently,
+original path, with one statement more for the contracts of a task. Nothing is stored differently,
 so there is nothing to migrate back.
 
 ### Interface changes
@@ -96,11 +96,13 @@ Before, a check that stopped because the text itself had changed did not look at
 contracts. A source that the context shows **and** the task depends on could change
 and change back without a hold, on main as well. The strict path still asks the store
 as often as before. It now also remembers what it saw, and when it stops, records it
-like the new path does.
+like the new path does. For that it reads once more from the sidecar which contracts
+the task has, before it reads any text: what it saw is not held against a contract
+that was registered, renewed or revalidated since.
 
 What a check never read is not held: a change that is made and undone between two
-checks, or while the context is assembled. A contract that is renewed while a check
-runs keeps nothing from that check; the renewal has checked the sources itself.
+checks, or while the context is assembled. If the change cannot be recorded, that
+error stops the answer instead of `ReadInterrupted`.
 
 ## Results
 

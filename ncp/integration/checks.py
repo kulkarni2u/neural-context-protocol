@@ -32,7 +32,8 @@ from __future__ import annotations
 import copy
 import sqlite3
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -125,21 +126,33 @@ class Remembering(Sources):
         return found
 
 
-class _Over(Visibility):
-    """A :class:`Visibility` that reads the store through other :class:`Sources`."""
+class _Loaded(Visibility):
+    """A :class:`Visibility` over facts that are loaded already. It does not open the sidecar."""
 
-    def __init__(self, visibility: Visibility, sources: Sources) -> None:
+    def __init__(self, visibility: Visibility, facts: FactsOnce) -> None:
         vars(self).update(vars(visibility))
-        self.sources = sources
-
-
-class _Loaded(_Over):
-    """The same over facts that are loaded already. It does not open the sidecar."""
-
-    sources: FactsOnce
+        self.sources: FactsOnce = facts
 
     def held_ids(self, scope: Scope) -> set[str]:
         return self.sources.held_now()
+
+
+class _Remembered(Visibility):
+    """A :class:`Visibility` that remembers the text it reads, and which contracts a task had before that."""
+
+    def __init__(self, visibility: Visibility, sources: Remembering, task_id: str | None) -> None:
+        vars(self).update(vars(visibility))
+        self.sources: Remembering = sources
+        self.contracts: list[tuple[str, int]] | None = None
+        self._visibility = visibility
+        self._task_id = task_id
+
+    @contextmanager
+    def reading(self, scope: Scope) -> Iterator[sqlite3.Connection]:
+        with self._visibility.reading(scope) as connection:  # it knows the newest sidecar seen, a copy would not
+            if self.contracts is None and self._task_id is not None:
+                self.contracts = active_contracts(connection, scope, self._task_id)
+            yield connection
 
 
 def _reading(store: ProtectedStore, visibility: Visibility) -> ProtectedStore:
@@ -167,25 +180,23 @@ def _all_valid(
     return valid
 
 
-def basis_as_remembered(
-    store: ProtectedStore, shown: Shown, basis: Basis, as_of: float | None,
-) -> tuple[Basis | None, FactsOnce]:
-    """What the answer rests on now, each fact read again whenever a rule asks, and what was read for it."""
-    visibility = store.guard.visibility
-    sources = Remembering(visibility.sources, basis.revisions)
-    return _reading(store, _Over(visibility, sources)).basis_of(shown, as_of), sources.facts
-
-
-def hold_changes(store: ProtectedStore, task_id: str, facts: FactsOnce) -> None:
-    """Record for the contracts of a task what ``facts`` already show to have changed."""
+def strictly_supported(
+    store: ProtectedStore, shown: Shown, basis: Basis, *, as_of: float | None = None, task_id: str | None = None,
+) -> bool:
+    """As :func:`still_supported`, but each fact is read again whenever a rule asks for it."""
     visibility, scope = store.guard.visibility, store.guard.scope
-    with visibility.reading(scope) as connection:
-        facts.recorded_holds = frozenset(ids_of_holds(hold_rows(connection, scope)))
-        registry = ContractRegistry(visibility._open(), facts, visibility.directory, visibility.clock)
-        contracts = [registry._load(connection, scope, contract_id)
-                     for contract_id, _ in active_contracts(connection, scope, task_id)]
-    with _unavailable():
-        _all_valid(registry, contracts, scope)
+    reader = _Remembered(visibility, Remembering(visibility.sources, basis.revisions), task_id)
+    if basis.supported_by(_reading(store, reader).basis_of(shown, as_of)):
+        return task_id is None or not store.guard.validate(task_id).requires_revalidation
+    if reader.contracts:  # the task may rest on what changed
+        facts = reader.sources.facts
+        with visibility.reading(scope) as connection:
+            facts.recorded_holds = frozenset(ids_of_holds(hold_rows(connection, scope)))
+            registry = ContractRegistry(visibility._open(), facts, visibility.directory, visibility.clock)
+            loaded = [registry._load(connection, scope, contract_id) for contract_id, _ in reader.contracts]
+        with _unavailable():  # what was read before a contract moved on says nothing about it
+            _all_valid(registry, [c for c, (_, was) in zip(loaded, reader.contracts) if c and c[0].revision == was], scope)
+    return False
 
 
 def still_supported(
