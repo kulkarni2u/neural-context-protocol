@@ -60,17 +60,18 @@ The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
   change committed after the batch in step 2 is noticed by the next check. The
   strict path has the same window, but it is shorter for what it reads later or
   more than once.
-- If the answer itself is still supported, every active contract of the task that
-  has not expired is checked, also after one has failed. What changed is recorded
-  as a hold from that same check, by the registry's own code, and only if the
-  contract still has the revision that was checked. Reading the source again first
-  could miss a change that was undone in between (found in the review of PR #90).
+- Every active contract of the task that has not expired is checked, also after one
+  has failed and also if the answer itself has to stop. A changed source that a
+  contract requires is recorded as a hold from the reading that showed the change,
+  by the registry's own code, and only if the contract still has the revision that
+  was checked. Reading the source again first could miss a change that was undone in
+  between (found in the review of PR #90).
 - Any error stops the answer. There is no fallback to fewer checks.
 
 ### Rollback
 
 `Visibility(..., strict=True)`, or `[knowledge] strict_checks = true`, uses the
-original path, which stays in the code unchanged. Nothing is stored differently,
+original path, with the same statements while an answer goes on. Nothing is stored differently,
 so there is nothing to migrate back.
 
 ### Interface changes
@@ -89,16 +90,17 @@ an older package.
 | Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector, but for the limit above |
 | Interrupted answers | never finished, never memoized |
 
-### Known gap, not changed here
+### Changed in the strict path
 
-If what the answer shows has changed, a check stops there and does not look at the
-contracts of the task. A source that the context shows **and** the task depends on
-can therefore change and change back without leaving a hold. The strict path and main
-do the same, so closing it changes the strict path too: check the contracts and record
-drift before stopping. It needs a decision and is left to a follow-up.
+Before, a check that stopped because the text itself had changed did not look at the
+contracts. A source that the context shows **and** the task depends on could change
+and change back without a hold, on main as well. The strict path still asks the store
+as often as before. It now also remembers what it saw, and when it stops, records it
+like the new path does.
 
-A contract that is renewed while a check runs keeps nothing from that check, even if
-its source changed just after the renewal. The renewal has checked the sources itself.
+What a check never read is not held: a change that is made and undone between two
+checks, or while the context is assembled. A contract that is renewed while a check
+runs keeps nothing from that check; the renewal has checked the sources itself.
 
 ## Results
 

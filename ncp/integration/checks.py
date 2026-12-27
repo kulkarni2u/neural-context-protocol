@@ -21,6 +21,10 @@ this one. Whatever was committed before a check began is always noticed.
 Nothing outlives a check. No verdict is reused, and no counter is trusted to
 tell that nothing changed. ``Visibility(..., strict=True)`` goes back to asking
 one after the other.
+
+Either way, a changed source that a contract of the task requires is recorded as
+a hold, from the reading that showed the change. A second reading could find it
+changed back.
 """
 
 from __future__ import annotations
@@ -28,13 +32,13 @@ from __future__ import annotations
 import copy
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ncp.consistency.access import Scope, authorize
-from ncp.consistency.contracts import ContractRegistry, _incomplete, active_contracts
-from ncp.consistency.sources import Sources
+from ncp.consistency.contracts import Contract, ContractRegistry, _incomplete, active_contracts
+from ncp.consistency.sources import Sources, revision_token
 from ncp.consistency.state import Sidecar, hold_rows, ids_of_holds
 from ncp.integration.visibility import Visibility, _unavailable
 
@@ -45,9 +49,9 @@ if TYPE_CHECKING:
 class FactsOnce(Sources):
     """:class:`Sources` that asks the store for each id at most once. Made for one check, then dropped."""
 
-    def __init__(self, sources: Sources, recorded_holds: frozenset[str]) -> None:
+    def __init__(self, sources: Sources, recorded_holds: frozenset[str] = frozenset()) -> None:
         super().__init__(sources.store, config=sources.config)
-        self._recorded_holds = recorded_holds
+        self.recorded_holds = recorded_holds
         self._held: set[str] | None = None
         self._records: dict[str, dict[str, Any]] = {}
         self._loaded_at: dict[str, float] = {}
@@ -66,6 +70,11 @@ class FactsOnce(Sources):
         self._records.update(super().records(new))
         return {i: self._records[i] for i in wanted if i in self._records}
 
+    def keep(self, records: Mapping[str, dict[str, Any]]) -> None:
+        """Take over what somebody else has read, so it is not asked for again."""
+        self._asked["records"].update(records)
+        self._records.update(records)
+
     def _read_at(self, chunk_id: str, now: float) -> float:
         return self._loaded_at.get(chunk_id, now)
 
@@ -82,27 +91,101 @@ class FactsOnce(Sources):
     def load(self, ids: Sequence[str]) -> None:
         """What is known to be needed, in as few queries as possible. The rules may still ask for more."""
         self.records(ids)
-        self.aliases([*ids, *self._recorded_holds])
+        self.aliases([*ids, *self.recorded_holds])
 
     def held_now(self) -> set[str]:
         """The recorded holds and what they were merged into. Built once; do not change it."""
         if self._held is None:
-            self._held = {*self._recorded_holds, *self.aliases(self._recorded_holds).values()}
+            self._held = {*self.recorded_holds, *self.aliases(self.recorded_holds).values()}
         return self._held
 
     def held(self, state: Sidecar, scope: Scope) -> set[str]:
         return self.held_now()
 
 
-class _Loaded(Visibility):
-    """A :class:`Visibility` over facts that are loaded already. It does not open the sidecar."""
+class Remembering(Sources):
+    """:class:`Sources` that asks the store every time, as the strict path does, and keeps what it saw in ``facts``.
 
-    def __init__(self, visibility: Visibility, facts: FactsOnce) -> None:
+    An id may be read more than once. A version other than the one in ``revisions`` is not forgotten for a later one.
+    """
+
+    def __init__(self, sources: Sources, revisions: Mapping[str, str]) -> None:
+        super().__init__(sources.store, config=sources.config)
+        self.facts = FactsOnce(sources)
+        self._revisions = revisions
+        self._changed: set[str] = set()
+
+    def records(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        found = super().records(ids)
+        self.facts.keep({i: record for i, record in found.items() if i not in self._changed})
+        self._changed.update(
+            i for i, record in found.items()
+            if record.get("chunk") is not None
+            and revision_token(record["chunk"]).rpartition("@")[2] != self._revisions.get(i))
+        return found
+
+
+class _Over(Visibility):
+    """A :class:`Visibility` that reads the store through other :class:`Sources`."""
+
+    def __init__(self, visibility: Visibility, sources: Sources) -> None:
         vars(self).update(vars(visibility))
-        self.sources: FactsOnce = facts
+        self.sources = sources
+
+
+class _Loaded(_Over):
+    """The same over facts that are loaded already. It does not open the sidecar."""
+
+    sources: FactsOnce
 
     def held_ids(self, scope: Scope) -> set[str]:
         return self.sources.held_now()
+
+
+def _reading(store: ProtectedStore, visibility: Visibility) -> ProtectedStore:
+    reader = copy.copy(store)
+    reader.guard = replace(store.guard, visibility=visibility)
+    return reader
+
+
+def _all_valid(
+    registry: ContractRegistry, contracts: Sequence[tuple[Contract, list[sqlite3.Row]] | None], scope: Scope,
+) -> bool:
+    """Whether every contract holds. A changed source is recorded as a hold on each contract that requires it."""
+    now = registry.clock.now()
+    grant = authorize(registry.directory, scope)
+    valid = bool(contracts)
+    for loaded in contracts:  # all of them, as each keeps its own holds
+        if loaded is None or loaded[0].expires_at <= now:
+            valid = False
+            continue
+        contract, holds_open = loaded
+        check = registry._check(contract, scope, grant)
+        if check.drift:  # what was seen here, not a second reading: the source may be changed back by then
+            registry._record_drift(contract, check, scope)
+        valid = valid and not holds_open and not check.reasons
+    return valid
+
+
+def basis_as_remembered(
+    store: ProtectedStore, shown: Shown, basis: Basis, as_of: float | None,
+) -> tuple[Basis | None, FactsOnce]:
+    """What the answer rests on now, each fact read again whenever a rule asks, and what was read for it."""
+    visibility = store.guard.visibility
+    sources = Remembering(visibility.sources, basis.revisions)
+    return _reading(store, _Over(visibility, sources)).basis_of(shown, as_of), sources.facts
+
+
+def hold_changes(store: ProtectedStore, task_id: str, facts: FactsOnce) -> None:
+    """Record for the contracts of a task what ``facts`` already show to have changed."""
+    visibility, scope = store.guard.visibility, store.guard.scope
+    with visibility.reading(scope) as connection:
+        facts.recorded_holds = frozenset(ids_of_holds(hold_rows(connection, scope)))
+        registry = ContractRegistry(visibility._open(), facts, visibility.directory, visibility.clock)
+        contracts = [registry._load(connection, scope, contract_id)
+                     for contract_id, _ in active_contracts(connection, scope, task_id)]
+    with _unavailable():
+        _all_valid(registry, contracts, scope)
 
 
 def still_supported(
@@ -110,13 +193,13 @@ def still_supported(
 ) -> bool | None:
     """Whether everything an answer rests on, and the contract of its task, is as it was.
 
-    If the answer is, but a source of the task has changed, that is recorded as a
-    hold on the contract, as :meth:`ReadGuard.validate` does.
+    If a source that the contract requires has changed, that is recorded as a hold,
+    as :meth:`ReadGuard.validate` does.
 
     None if a hold or a contract changed while this was being found out. It may
     concern something else, so the caller has to ask the strict path.
     """
-    guard, visibility, scope = store.guard, store.guard.visibility, store.guard.scope
+    visibility, scope = store.guard.visibility, store.guard.scope
 
     def recorded(connection: sqlite3.Connection) -> tuple[list[str], list[tuple[str, int]], bool]:
         """Holds, contracts of the task in their revision, and whether an impact walk is unfinished."""
@@ -134,25 +217,12 @@ def still_supported(
     assumed = [a.source_id for loaded in contracts if loaded for a in loaded[0].assumptions]
     facts.load([*basis.revisions, *assumed])
 
-    reader = copy.copy(store)
-    reader.guard = replace(guard, visibility=_Loaded(visibility, facts))
-    if not basis.supported_by(reader.basis_of(shown, as_of)):
-        return False
-    if task_id is not None:
+    now = _reading(store, _Loaded(visibility, facts)).basis_of(shown, as_of)
+    valid = True
+    if task_id is not None:  # also if the answer has to stop anyway: its task may rest on what changed
         with _unavailable():
-            now = visibility.clock.now()
-            grant = authorize(visibility.directory, scope)
-            valid = bool(contracts) and not unfinished
-            for loaded in contracts:  # all of them, as each keeps its own holds
-                if loaded is None or loaded[0].expires_at <= now:
-                    valid = False
-                    continue
-                contract, holds_open = loaded
-                check = registry._check(contract, scope, grant)
-                if check.drift:  # what was seen here, not a second reading: the source may be changed back by then
-                    registry._record_drift(contract, check, scope)
-                valid = valid and not holds_open and not check.reasons
-        if not valid:
-            return False
+            valid = _all_valid(registry, contracts, scope) and not unfinished
+    if not valid or not basis.supported_by(now):
+        return False
     with visibility.reading(scope) as connection:
         return True if recorded(connection) == before else None

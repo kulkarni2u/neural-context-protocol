@@ -539,6 +539,82 @@ def test_a_change_that_is_undone_before_it_is_recorded_is_still_held(deployment,
 
 
 @pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("where", ["shown", "earlier_turn", "both"])
+def test_a_change_of_what_the_answer_rests_on_is_held_for_the_task_too(deployment, kind, where, strict) -> None:
+    """The task depends on it as well. The answer stops because of the text, and that must not be all."""
+    source, text = ("old_basis", "consumer lag was 7") if where == "earlier_turn" else (
+        "topic", f"kafka partitions are {MARKER}")
+
+    async def main() -> None:
+        async with deployment(kind) as d:
+            earlier = await _seed(d)
+            if where == "both":  # the strict check reads it twice
+                earlier = await _turn(d, "t_topic", "topic")
+            await d.do("alice", "register", TASK, [Assumption("shown", source)], d.clock.now() + 3600)
+            seen: list[Any] = []
+
+            async def back() -> None:
+                await d.write(source, text, expiry=d.clock.now() + 600)
+
+            async def change() -> None:
+                await d.write(source, f"{text}, corrected", expiry=d.clock.now() + 600)
+                seen.append((await d.do("alice", "source", source)).revision)
+                seen.append(_once_seen(patch, d, source, seen[0], back))
+
+            guard, pieces = _visibility(d, strict=strict).guard(d.scope()), []
+            with pytest.MonkeyPatch.context() as patch, pytest.raises(ReadInterrupted):
+                await _read(d, _drain, guard=guard, out=pieces, adapter=Marked(change), agent=_agent(recent=[earlier]),
+                            turn=QUERY, config=_config(d), k=2, task_id=TASK)
+            assert pieces == ["first "] and not seen[1]
+            assert _rows(d, HOLDS) == [(source, seen[0], "validate", "open")]
+            with pytest.raises(RevalidationRequired):
+                await _read(d, _drain, guard=guard, out=[], adapter=Marked(), agent=_agent(), turn=QUERY,
+                            config=_config(d), k=2, task_id=TASK)
+
+    anyio.run(main)
+
+
+def test_the_strict_check_keeps_a_change_between_two_of_its_readings(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            earlier = await _turn(d, "t_topic", "topic")  # so it reads the shown chunk twice
+            await d.do("alice", "register", TASK, [Assumption("shown", "topic")], d.clock.now() + 3600)
+            before = (await d.do("alice", "source", "topic")).revision
+            waiting: list[Any] = []
+
+            async def soon() -> None:
+                waiting.append(_once_seen(monkeypatch, d, "topic", before, partial(_rewrite, d)))
+
+            with pytest.raises(ReadInterrupted):
+                await _read(d, _drain, guard=_visibility(d, strict=True).guard(d.scope()), out=[], adapter=Marked(soon),
+                            agent=_agent(recent=[earlier]), turn=QUERY, config=_config(d), k=2, task_id=TASK)
+            assert not waiting[0]
+            changed = (await d.do("alice", "source", "topic")).revision
+            assert _rows(d, HOLDS) == [("topic", changed, "validate", "open")]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_source_that_may_not_be_read_opens_no_hold_of_its_own(deployment, strict) -> None:
+    """It is under quarantine, so what it says by now is nobody's evidence. The task is blocked by that already."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.do("alice", "register", TASK, [Assumption("shown", "topic")], d.clock.now() + 3600)
+            emission = _emission(d, strict=strict)
+            await _rewrite(d)
+            await _hold(d)
+            with pytest.raises(ReadInterrupted):
+                emission.check()
+            assert _rows(d, HOLDS) == []
+            assert _visibility(d).guard(d.scope()).validate(TASK).requires_revalidation
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("strict", [True, False])
 def test_a_change_is_held_once_and_the_next_one_as_well(deployment, kind, strict) -> None:
     async def main() -> None:
         async with deployment(kind) as d:

@@ -22,7 +22,7 @@ from ncp.consistency.state import digest
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
-from ncp.integration.checks import still_supported
+from ncp.integration.checks import basis_as_remembered, hold_changes, still_supported
 from ncp.integration.visibility import Resolution, VisibleRecord, intersect_filters
 from ncp.stores.consolidation import is_near_duplicate
 from ncp.stores.graph import parse_supersedes_ids
@@ -566,7 +566,11 @@ class Emission:
             raise ReadInterrupted()
 
     def _check_strictly(self) -> None:
-        if self._basis is None or not self._basis.supported_by(self._store.basis_of(self._shown, self._as_of)):
+        assert self._basis is not None
+        now, seen = basis_as_remembered(self._store, self._shown, self._basis, self._as_of)
+        if not self._basis.supported_by(now):
+            if self._task_id is not None:
+                hold_changes(self._store, self._task_id, seen)
             raise ReadInterrupted()
         if self._task_id is not None and self._store.guard.validate(self._task_id).requires_revalidation:
             raise ReadInterrupted()
