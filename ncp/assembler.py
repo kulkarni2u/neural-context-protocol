@@ -27,7 +27,7 @@ from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
 if TYPE_CHECKING:
-    from ncp.integration.reads import ProtectedStore
+    from ncp.integration.reads import Basis, ProtectedStore
     from ncp.integration.visibility import ReadGuard
     from ncp.ontology.enrichment import GraphContext, OntologyEnricher
 
@@ -58,9 +58,9 @@ class AssemblyResult:
     fanin_dropped_malformed_count: int = 0
     # chunk_id -> EvidenceSource for every chunk in ``chunks`` (post-trim).
     evidence_sources: dict[str, str] = field(default_factory=dict)
-    # Only with a read guard: ``{chunk_id: revision}`` of everything the context
-    # rests on, sources of earlier turns included. Pass it on to ``post_turn``.
-    sources: dict[str, str] | None = None
+    # Only with a read guard: every chunk the context rests on, in its revision,
+    # those of earlier turns included.
+    basis: Basis | None = None
     # Opt-in ontology enrichment (``None`` unless an enricher ran). Graph path
     # statements cite evidence chunk ids but are not stored chunks, so they
     # never enter ``chunks`` / ``stored_evidence_ids`` (no false outcome credit).
@@ -80,6 +80,11 @@ class AssemblyResult:
     # distilled ones: the reader holds only the shortened text). A server uses
     # it as the session's delivered-state update for cross-turn delta.
     delivered_hashes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def sources(self) -> dict[str, str] | None:
+        """``{chunk_id: revision}`` of what a guarded context rests on. Pass it on to ``post_turn``."""
+        return None if self.basis is None else self.basis.revisions
 
     @property
     def ontology(self) -> dict[str, object] | None:
@@ -182,17 +187,18 @@ class Assembler:
     ) -> None:
         """``guard`` limits every read to what its principal may read now.
 
-        It brings its own store, narrows ``access_filter`` and does not allow
-        ``ontology``: graph statements are not checked against holds.
+        It brings its own store and does not allow ``ontology``: graph
+        statements are not checked against holds. ``access_filter`` narrows it
+        for everything the context shows: chunks, references, whispers and
+        earlier turns.
         """
         self._protected: ProtectedStore | None = None
         if guard is not None:
             if ontology is not None:
                 raise ValueError("ontology enrichment is not available with a read guard")
-            from ncp.integration.visibility import intersect_filters
-
+            guard = guard.narrowed(access_filter)
             self._protected = guard.store()
-            access_filter = intersect_filters(guard.boundary().access_filter, access_filter)
+            access_filter = guard.boundary().access_filter
             store = cast(BaseStore, self._protected)
         if store is None:
             raise ValueError("Assembler needs a store or a guard")
@@ -599,9 +605,10 @@ class Assembler:
         if self._protected is None:
             return once()
         for _ in range(2):
+            self._protected.start_context()
             result = once()
-            result.sources = self._protected.sources_of(result)
-            if result.sources is not None:
+            result.basis = self._protected.basis_of(result, as_of)
+            if result.basis is not None:
                 named = self._protected.readable_ids(chunk_id for chunk_id, _ in result.evicted_high_relevance)
                 result.evicted_high_relevance = [e for e in result.evicted_high_relevance if e[0] in named]
                 return result
@@ -770,9 +777,11 @@ class Assembler:
 
         With a guard, holds and access are checked before each section, and
         ``ReadInterrupted`` ends the iteration if something shown in it was
-        withdrawn. A section that was already yielded cannot be taken back.
+        withdrawn or changed. A section that was already yielded cannot be taken back.
         """
         encode_now = time.time()
+        if self._protected is not None:
+            self._protected.start_context()
         prepared = self._prepare_assembly(
             conscious=conscious,
             budget=budget,
@@ -791,7 +800,8 @@ class Assembler:
         if self._protected is not None:
             from ncp.integration.reads import Emission, ShownParts
 
-            check = Emission(self._protected, ShownParts(combined_chunks, combined_whispers, prepared[-2])).check
+            shown = ShownParts(combined_chunks, combined_whispers, prepared[-2])
+            check = Emission(self._protected, shown, as_of=as_of).check
 
         conscious_text = self.encoder._encode_conscious(hydrated)
         yield "conscious", conscious_text

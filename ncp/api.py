@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, ContextManager
+from typing import TYPE_CHECKING, Any, ContextManager, cast
 from uuid import uuid4
 
 from ncp.adapters.base import BaseAdapter
@@ -727,8 +727,10 @@ def stream(
     """Yield a streamed response through the adapter.
 
     ``guard`` and ``task_id`` work as in :func:`run`, but a stream is not
-    started again: ``ReadInterrupted`` ends it as soon as a change is seen,
-    before the next piece. Text that was already delivered cannot be recalled.
+    started again: everything the answer rests on and the task's contract are
+    checked before each piece, and ``ReadInterrupted`` ends the stream if
+    something was withdrawn, rewritten, superseded or expired. Text that was
+    already delivered cannot be recalled.
     An interrupted answer is not memoized and not recorded as a turn.
     """
 
@@ -741,7 +743,7 @@ def stream(
     if started.memo is not None:
         # Memo hit: synthesize a single-chunk "stream" from the cached content
         # instead of calling the provider.
-        started.finish()
+        started.check()
         content = str(started.memo["result_summary"])
         yield content
         response = started.memo_response()
@@ -753,7 +755,7 @@ def stream(
                 started.check()
                 chunks.append(chunk)
                 yield chunk
-            started.finish()
+            started.check()
         except Exception as exc:
             started.log_interrupted(exc, "".join(chunks))
             raise
@@ -778,7 +780,6 @@ class _Turn:
     policy_block: dict[str, object] | None
     protected: ProtectedStore | None
     check: Callable[[], None]
-    finish: Callable[[], None]
     start: float
 
     def response(self, content: str) -> NCPResponse:
@@ -858,24 +859,18 @@ def _begin_turn(
         access_filter=policy.access_filter,
     )
     protected: ProtectedStore | None = None
-    check = finish = _nothing
+    check = _nothing
     if guard is not None:
-        from ncp.integration.reads import Emission, ReadInterrupted
+        from ncp.integration.reads import Emission
 
-        protected = guard.store()
+        protected = cast("ProtectedStore", assembler.store)  # with the policy's filter
         agent = protected.check_agent(agent)
-        emission = Emission(protected, assembly, assembly.sources)
-        check = emission.check
-
-        def finish() -> None:
-            emission.finish()
-            if task_id is not None and guard.validate(task_id).requires_revalidation:
-                raise ReadInterrupted()
+        check = Emission(protected, assembly, assembly.basis, task_id=task_id).check
 
     return _Turn(
         agent=agent, turn=turn, adapter=adapter, config=resolved_config, assembler=assembler, assembly=assembly,
         memo_signature=memo_signature, memo=memo, policy_block=policy.describe(requested_max_tokens=max_tokens),
-        protected=protected, check=check, finish=finish, start=start,
+        protected=protected, check=check, start=start,
     )
 
 
@@ -891,13 +886,13 @@ def _nothing() -> None:
 
 def _run_turn(started: _Turn) -> NCPResponse:
     if started.memo is not None:
-        started.finish()
+        started.check()
         return started.record(str(started.memo["result_summary"]), started.memo_response())
     _reset_usage(started.adapter)
     content = started.adapter.call(started.assembly.context, started.turn)
     response = started.response(content)
     try:
-        started.finish()
+        started.check()
     except Exception as exc:
         started.log_interrupted(exc, content)
         raise

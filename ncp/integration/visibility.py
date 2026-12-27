@@ -427,6 +427,10 @@ class ReadGuard:
     scope: Scope
     access_filter: AccessFilter | None = None
 
+    def narrowed(self, access_filter: AccessFilter | None) -> ReadGuard:
+        """This guard for a request that asks for less."""
+        return replace(self, access_filter=intersect_filters(self.access_filter, access_filter))
+
     def require_store(self, store: Any) -> None:
         self.visibility.require_store(store)
 

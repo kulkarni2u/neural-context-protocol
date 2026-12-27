@@ -16,10 +16,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ncp.consistency.errors import AccessDenied, ConsistencyError
+from ncp.consistency.sources import revision_token
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
-from ncp.integration.visibility import Resolution, intersect_filters
+from ncp.integration.visibility import Resolution, VisibleRecord, intersect_filters
 from ncp.stores.graph import parse_supersedes_ids
 from ncp.types import ChunkEdge, ConsciousBlock, SubconsciousChunk, TurnRecord, Whisper
 
@@ -145,12 +146,40 @@ class ShownParts:
     evidence_sources: dict[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class Basis:
+    """What an answer rests on: every stored chunk in its revision, and which of them were already outdated."""
+
+    revisions: dict[str, str]
+    stale: frozenset[str] = frozenset()
+
+    def supported_by(self, now: Basis | None) -> bool:
+        """Whether ``now`` still has the same revisions and none was superseded or expired since."""
+        return now is not None and now.revisions == self.revisions and now.stale <= self.stale
+
+
 class ProtectedStore:
-    """See the module docstring. Built by :meth:`ReadGuard.store`; holds nothing between reads."""
+    """See the module docstring. Built by :meth:`ReadGuard.store`.
+
+    Between reads it only remembers which version of a chunk it returned, for
+    :meth:`basis_of`. :meth:`start_context` forgets that.
+    """
 
     def __init__(self, guard: ReadGuard) -> None:
         self.guard = guard
         self._store: Any = guard.visibility.sources.store
+        self._returned: dict[str, set[tuple[str, bool]]] = {}
+
+    def start_context(self) -> None:
+        self._returned = {}
+
+    def _return(self, chunks: Iterable[SubconsciousChunk], readable: Resolution) -> list[SubconsciousChunk]:
+        """The readable ones of ``chunks``, scrubbed; their version is the one in ``chunks``, not a later one."""
+        kept = [c for c in chunks if c.chunk_id in readable]
+        for chunk in kept:
+            version = (revision_token(chunk).rpartition("@")[2], readable.records[chunk.chunk_id].stale)
+            self._returned.setdefault(chunk.chunk_id, set()).add(version)
+        return [scrub(c, readable) for c in kept]
 
     def __getattr__(self, name: str) -> Any:
         if name in _WRITES or name in _NEUTRAL:
@@ -181,12 +210,12 @@ class ProtectedStore:
                 break
             # A marker, or a copy made after the hold: the filter above cannot see those.
             excluded |= dropped
-        return [scrub(c, readable) for c in found if c.chunk_id in readable]
+        return self._return(found, readable)
 
     def get_chunks_by_ids(self, ids: Sequence[str], *, as_of: float | None = None) -> list[SubconsciousChunk]:
         found: list[SubconsciousChunk] = self._store.get_chunks_by_ids(ids, as_of=as_of)
         readable = self.guard.resolve({i for c in found for i in (c.chunk_id, *chunk_references(c))}, as_of)
-        return [scrub(c, readable) for c in found if c.chunk_id in readable]
+        return self._return(found, readable)
 
     def get_chunk_edges(self, chunk_ids: Sequence[str], **options: Any) -> list[ChunkEdge]:
         edges: list[ChunkEdge] = self._store.get_chunk_edges(chunk_ids, **options)
@@ -206,7 +235,10 @@ class ProtectedStore:
         record: TurnRecord | None = self._store.resolve_recent_ref(ref)
         if record is None or record.pipeline_id != self.guard.scope.pipeline_id:
             return None
-        return None if self._turn_sources([record.turn_id]) is None else record
+        if self._turn_sources([record.turn_id]) is None:
+            return None
+        # Text and sources are two reads. If the turn was posted again in between, they do not belong together.
+        return record if self._store.resolve_recent_ref(ref) == record else None
 
     def record_sources(self, turn_id: str, sources: Mapping[str, str], also: Iterable[str] = ()) -> None:
         """Record what a turn rests on: ``sources`` and the ids in ``also``.
@@ -224,21 +256,21 @@ class ProtectedStore:
             revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in added)
             self._store.link_turn_sources(turn_id, revisions)
 
-    def _turn_sources(self, turn_ids: Iterable[str]) -> dict[str, str] | None:
-        """``{chunk_id: revision}`` of all chunks these turns rest on; None if one is unknown, changed or hidden."""
+    def _turn_sources(self, turn_ids: Iterable[str], as_of: float | None = None) -> dict[str, VisibleRecord] | None:
+        """All chunks these turns rest on; None if one is unknown, changed or hidden."""
         wanted = list(dict.fromkeys(turn_ids))
         if not wanted:
             return {}
         recorded: dict[str, dict[str, str]] = self._store.get_turn_sources(wanted)
         if any(not recorded.get(turn_id) for turn_id in wanted):
             return None
-        sources = {chunk_id: revision for turn_id in wanted for chunk_id, revision in recorded[turn_id].items()}
-        readable = self.guard.resolve(sources)
+        sources = {chunk_id for turn_id in wanted for chunk_id in recorded[turn_id]}
+        readable = self.guard.resolve(sources, as_of)
         for turn_id in wanted:
             for chunk_id, revision in recorded[turn_id].items():
                 if chunk_id not in readable or _revision(readable, chunk_id) != revision:
                     return None
-        return sources
+        return dict(readable.records)
 
     # -- whispers --------------------------------------------------------
 
@@ -295,10 +327,12 @@ class ProtectedStore:
         self._require_pipeline(agent.pipeline_id)
         return agent
 
-    def sources_of(self, shown: Shown) -> dict[str, str] | None:
-        """``{chunk_id: revision}`` of every stored chunk an answer to this context can rest on.
+    def basis_of(self, shown: Shown, as_of: float | None = None) -> Basis | None:
+        """Every stored chunk an answer to this context can rest on.
 
-        None if anything the context shows may not be read any more.
+        None if anything the context shows may not be read any more, or has
+        become another version than the one this store returned for it.
+        ``as_of`` is the time the context was assembled for.
         """
         from ncp.assembler import stored_evidence_ids
 
@@ -309,12 +343,19 @@ class ProtectedStore:
             chunk_ids, turn_ids = whisper_references(whisper)
             named += chunk_ids
             turns += turn_ids
-        earlier = self._turn_sources(turns)
+        earlier = self._turn_sources(turns, as_of)
         stored = stored_evidence_ids(shown.chunks, shown.evidence_sources)
-        readable = self.guard.resolve([*stored, *named])
+        readable = self.guard.resolve([*stored, *named], as_of)
         if earlier is None or any(i not in readable for i in stored) or any(not readable.may_name(i) for i in named):
             return None
-        return {**{i: _revision(readable, i) for i in (*stored, *named) if i in readable}, **earlier}
+        for chunk_id in stored:
+            revision, stale = _revision(readable, chunk_id), readable.records[chunk_id].stale
+            if any(seen != revision or (stale and not was_stale)
+                   for seen, was_stale in self._returned.get(chunk_id, ())):
+                return None
+        records = {**readable.records, **earlier}
+        return Basis({i: r.revision.rpartition("@")[2] for i, r in records.items()},
+                     frozenset(i for i, r in records.items() if r.stale))
 
     def readable_ids(self, chunk_ids: Iterable[str]) -> set[str]:
         return set(self.guard.resolve(chunk_ids).records)
@@ -335,25 +376,23 @@ def _revision(readable: Resolution, chunk_id: str) -> str:
 class Emission:
     """Whether an answer may go on being delivered.
 
-    ``check`` is cheap and runs before each piece: it compares the principal's
-    grant and the set of held ids. Only if one of them changed are the sources
-    of the answer resolved again. ``finish`` always does, and also notices a
-    source that was rewritten.
+    ``check`` runs before each piece and once more before the answer is kept.
+    It reads everything the answer rests on again: grant, holds, every source,
+    and the task's contract. Nothing cheaper would do. No counter covers all
+    writers of a store, and an expiry is written by nobody.
     """
 
-    def __init__(self, store: ProtectedStore, shown: Shown, sources: Mapping[str, str] | None = None) -> None:
+    def __init__(self, store: ProtectedStore, shown: Shown, basis: Basis | None = None, *,
+                 as_of: float | None = None, task_id: str | None = None) -> None:
         self._store = store
         self._shown = shown
-        self._seen = store.guard.state()
-        self._sources = store.sources_of(shown) if sources is None else sources
-        self.finish()
+        self._as_of = as_of
+        self._task_id = task_id
+        self._basis = store.basis_of(shown, as_of) if basis is None else basis
+        self.check()
 
     def check(self) -> None:
-        now = self._store.guard.state()
-        if now != self._seen:
-            self.finish()
-            self._seen = now
-
-    def finish(self) -> None:
-        if self._sources is None or self._store.sources_of(self._shown) != self._sources:
+        if self._basis is None or not self._basis.supported_by(self._store.basis_of(self._shown, self._as_of)):
+            raise ReadInterrupted()
+        if self._task_id is not None and self._store.guard.validate(self._task_id).requires_revalidation:
             raise ReadInterrupted()

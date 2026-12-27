@@ -99,17 +99,27 @@ In a guarded snapshot:
   if everything it rests on is recorded, was not deleted, and can be read in the
   revision the turn saw. Correcting a chunk does not bring back a turn made from
   the old text.
+- A stricter context policy, or `Assembler(access_filter=...)`, applies to the
+  references, whispers and earlier turns of a context as well, not only to its
+  chunks.
 - **`run`** checks again after the provider call. If something the answer rests
-  on was withdrawn meanwhile, the answer is thrown away and made once more;
+  on was withdrawn, rewritten, superseded or expired meanwhile, the answer is
+  thrown away and made once more;
   the second time `ReadInterrupted` is raised. The calls are still billed and
   logged. The answer is recorded with all its sources, those of the earlier
   turns it was shown included.
 - **`Assembler(guard=...)`**: pass `AssemblyResult.sources` to
   `post_turn(sources=...)`. A turn posted without it is stored, but no guarded
   read shows it.
-- **`stream`** checks before each piece and stops with `ReadInterrupted`. Text
-  that was already delivered cannot be recalled. The interrupted answer is
-  neither memoized nor recorded as a turn.
+- **`stream`** makes the same check before each piece, and once more at the
+  end: grants, holds, every source in its revision, supersession, expiry, and
+  with `task_id` the contract, including dependencies the context does not
+  show. If one fails it stops with `ReadInterrupted` before the next piece.
+  **Text that was already delivered cannot be recalled**: a caller that shows
+  pieces at once has to mark them as withdrawn. The interrupted answer is
+  neither memoized nor recorded as a turn. Changes to other knowledge do not
+  interrupt it. Each piece costs a few store and sidecar reads, so pass on
+  larger pieces if your provider sends single tokens and the store is remote.
 - **Memos** belong to one principal, pipeline and access filter. One is reused
   only if it lists its sources and each can still be read, is current and was
   not merged away. An answer without sources is not memoized.

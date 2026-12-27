@@ -19,7 +19,7 @@ import pytest
 import ncp.api as api
 from ncp.adapters.base import BaseAdapter
 from ncp.assembler import Assembler
-from ncp.config import NCPConfig
+from ncp.config import NCPConfig, load_config
 from ncp.consistency import Assumption, Comparison
 from ncp.consistency.errors import AccessDenied
 from ncp.consistency.impact import WalkLimits
@@ -431,6 +431,27 @@ def test_a_turn_stays_hidden_when_its_source_is_deleted_or_corrected(deployment,
     anyio.run(main)
 
 
+def test_a_turn_that_is_replaced_while_it_is_read_is_not_paired_with_its_new_sources(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            earlier = await _turn(d, "t_old", "secret")
+            await d.quarantine("secret")
+            real, races = d.store.resolve_recent_ref, [partial(_turn, d, "t_old", "open")]
+
+            def read(ref: str) -> Any:
+                record = real(ref)
+                if races:
+                    anyio.from_thread.run(races.pop())
+                return record
+
+            monkeypatch.setattr(d.store, "resolve_recent_ref", read)
+            assert await _store(d, "resolve_recent_ref", earlier) is None, "the old text, which rests on a held chunk"
+            assert await _store(d, "resolve_recent_ref", earlier) is not None, "the new one"
+
+    anyio.run(main)
+
+
 def test_a_turn_posted_by_hand_needs_the_sources_of_its_context(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -605,6 +626,150 @@ def test_findings_keep_to_a_narrower_filter(deployment) -> None:
             visibility = _visibility(d)
             assert [f.cause_id for f in visibility.guard(d.scope("rita")).findings().items] == ["secret"]
             assert visibility.guard(d.scope("rita"), access_filter=AccessFilter(min_trust=0.95)).findings().items == ()
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("change", ["rewrite", "supersede", "expire", "earlier_turn", "task", "task_expired", "unrelated"])
+def test_a_stream_stops_before_the_next_piece_when_its_basis_changes(deployment, kind, change) -> None:
+    """Grants and holds stay as they are here; only the evidence or the contract changes (review finding P3B-01)."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("topic", "kafka partitions are 250", expiry=d.clock.now() + 600)
+            await d.write("old_basis", "consumer lag was 7")
+            await d.write("elsewhere", "unrelated payroll note")
+            earlier = await _turn(d, "t_old", "old_basis")
+            lifetime = 60 if change == "task_expired" else 3600
+            await d.do("alice", "register", "size", [Assumption("lag", "elsewhere")], d.clock.now() + lifetime)
+
+            async def happens() -> None:
+                if change == "rewrite":
+                    await d.write("topic", "kafka partitions are 500", expiry=d.clock.now() + 600)
+                elif change == "supersede":
+                    await d.write("newer", "kafka partitions are 500")
+                    await d.raw("supersede", "topic", "newer")
+                elif change == "expire":
+                    d.clock.advance(601)
+                elif change == "earlier_turn":
+                    await d.raw("supersede", "old_basis", "elsewhere")
+                elif change == "task":
+                    await d.write("elsewhere", "unrelated payroll note, corrected")
+                elif change == "task_expired":
+                    d.clock.advance(61)
+                else:
+                    await d.write("stranger", "nobody asked for this")
+                    await d.write("stranger", "nobody asked for this, corrected")
+
+            memos: list[str] = []
+            name = "async_record_memo" if d.is_async else "record_memo"
+            record = getattr(d.store, name)
+            setattr(d.store, name, lambda **memo: (memos.append(memo["signature"]), record(**memo))[1])
+            pieces: list[str] = []
+            options = {"agent": _agent(recent=[earlier]), "turn": QUERY, "config": _config(d), "k": 2, "task_id": "size"}
+            provider = Provider(happens)
+            if change == "unrelated":
+                await _read(d, _drain, out=pieces, adapter=provider, **options)
+                assert pieces == ["first ", "second ", "third"] and len(memos) == 1
+                return
+            with pytest.raises(ReadInterrupted):
+                await _read(d, _drain, out=pieces, adapter=provider, **options)
+            assert "250" in provider.contexts[0] and "summary of t_old" in provider.contexts[0]
+            assert "payroll" not in provider.contexts[0], "the task depends on something the context does not show"
+            assert pieces == ["first "] and memos == []
+            assert [t.turn_id for t in await d.raw("recent_turns", pipeline_id=PIPE, limit=9)] == ["t_old"]
+
+    anyio.run(main)
+
+
+def test_a_stream_notices_a_change_that_only_its_policy_or_a_whisper_makes_relevant(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("topic", "kafka partitions are 250", base_trust=0.9)
+            await d.write("named", "something else entirely", base_trust=0.9)
+            await _whisper(d, "w", ref="named")
+            strict = load_config(cwd=d.project, env={})
+            strict.values["context_policies"] = {"strict": {"version": 1, "access": {"min_trust": 0.8}}}
+            for chunk_id, content, trust in (
+                ("topic", "kafka partitions are 250", 0.3),  # the same text, but no longer good enough
+                ("named", "something else, corrected", 0.9),
+            ):
+                pieces: list[str] = []
+                change = partial(d.write, chunk_id, content, base_trust=trust)
+                with pytest.raises(ReadInterrupted):
+                    await _read(d, _drain, agent=_agent(), turn=QUERY, out=pieces, adapter=Provider(change), k=1,
+                                config=strict, context_policy="strict")
+                assert pieces == ["first "]
+                await d.write("topic", "kafka partitions are 250", base_trust=0.9)
+
+    anyio.run(main)
+
+
+def test_a_context_as_of_an_earlier_time_is_judged_at_that_time(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            now = d.clock.now()
+            await d.write("topic", "kafka partitions were 250", valid_from=now - 100, valid_to=now + 50)
+
+            def assemble(*, guard: Any) -> Any:
+                return Assembler(guard=guard, config=_config(d)).assemble(
+                    conscious=_agent(), budget=BudgetContext(), query_text=QUERY, as_of=now + 10)
+
+            d.clock.advance(60)  # no longer valid now, but it was then
+            assert (await _read(d, assemble)).stored_evidence_ids() == ["topic"]
+
+    anyio.run(main)
+
+
+def test_a_stricter_filter_applies_to_everything_a_context_shows(deployment, kind) -> None:
+    """References, whispers and earlier turns follow the same filter as the chunks (as P3A-01 for snapshots)."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("weak", "kafka partitions are maybe 250", base_trust=0.1)
+            await d.write("strong", "kafka partitions are 250", base_trust=0.9, source_refs=["weak"], raw_ref="weak")
+            earlier = await _turn(d, "t_old", "weak")
+            await _whisper(d, "w", ref="weak")
+
+            def assemble(*, guard: Any, access_filter: AccessFilter | None = None) -> Any:
+                return Assembler(guard=guard, access_filter=access_filter, config=_config(d)).assemble(
+                    conscious=_agent(recent=[earlier]), budget=BudgetContext(), query_text=QUERY, k=4)
+
+            everything = await _read(d, assemble)
+            assert set(everything.sources) == {"weak", "strong"} and len(everything.whispers) == 1
+            strict = await _read(d, assemble, access_filter=AccessFilter(min_trust=0.8))
+            assert set(strict.sources) == {"strong"} and strict.whispers == []
+            assert "summary of t_old" not in strict.context
+            assert "weak" not in strict.context and "weak" not in "".join(c.model_dump_json() for c in strict.chunks)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("change", ["rewrite", "supersede"])
+def test_an_answer_is_not_tied_to_a_revision_its_context_did_not_show(deployment, monkeypatch, change) -> None:
+    """The text was read, then changed, and only then were the sources noted down."""
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            await d.write("topic", "kafka partitions are 250")
+            await d.write("newer", "kafka brokers: 3")
+            real, times = Assembler._assemble, []
+
+            def then_change(self: Any, **kwargs: Any) -> Any:
+                result = real(self, **kwargs)
+                if not times:
+                    times.append(1)
+                    if change == "rewrite":
+                        anyio.from_thread.run(partial(d.write, "topic", "kafka partitions are 500"))
+                    else:
+                        anyio.from_thread.run(partial(d.raw, "supersede", "topic", "newer"))
+                return result
+
+            monkeypatch.setattr(Assembler, "_assemble", then_change)
+            shown = await _context(d)
+            assert "250" not in shown and "brokers" in shown, "assembled once more, from what is there now"
 
     anyio.run(main)
 
