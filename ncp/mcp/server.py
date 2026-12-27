@@ -994,10 +994,14 @@ PROTECTED_TOOL_NAMES = frozenset({
 _PROTECTED_ARGS: dict[str, dict[str, object]] = {
     "ncp_post_turn": {"context_ids": {
         "type": "array", "items": {"type": "string"},
-        "description": "Required for the turn to be shown again: the context_id of every ncp_get_context this "
-                       "answer uses, earlier ones that are still in your transcript included."}},
+        "description": "Required for the turn to be shown again: the context_id of every answer this turn uses "
+                       "(ncp_get_context, ncp_fetch, ncp_recall, ncp_lookup_memo), earlier ones that are still in "
+                       "your transcript included."}},
     "ncp_record_memo": {"turn_id": {
         "type": "string", "description": "Required: the posted turn this memo is about. It rests on the same chunks."}},
+    "ncp_verify_memo": {"version": {
+        "type": "string", "description": "Required: the version that ncp_record_memo or ncp_lookup_memo returned with "
+                                         "the answer you checked. Another answer is not verified."}},
     "ncp_record_outcome": {"pipeline_id": {
         "type": "string", "description": "Required: the pipeline of the chunks."}},
 }
@@ -1402,7 +1406,7 @@ def make_handlers(
     if config is not None and config.knowledge.enabled:
         from ncp.integration import KnowledgeService
         from ncp.mcp.knowledge import (
-            ProtectedReads, memo_signature, refusing, without_other_chunks,
+            ProtectedReads, memo_signature, new_context_id, refusing, without_other_chunks,
         )
 
         protected = ProtectedReads(KnowledgeService(config, store), current_principal)
@@ -1706,13 +1710,10 @@ def make_handlers(
         self_reported = (
             conscious.drift_score if ("drift_score" in args or had_prior_conscious) else None
         )
-        turns_fn = getattr(store, "recent_turns", None)
+        turns_fn = getattr(store if guard is None else guard.store(), "recent_turns", None)
         recent_records = (
             turns_fn(pipeline_id=conscious.pipeline_id, limit=drift_window_turns) if callable(turns_fn) else []
         )
-        if guard is not None:
-            readable = guard.store()
-            recent_records = [r for r in recent_records if readable.resolve_recent_ref(f"r:sub/{r.turn_id}") == r]
         recent_turn_texts = [f"{record.task} {record.slot} {record.result}" for record in recent_records]
         reading = compute_drift(
             recent_turn_texts,
@@ -1924,7 +1925,7 @@ def make_handlers(
             delta=DeltaContext(prior_delivered, skip_recent_agent=conscious.agent_id) if delta_applied else None,
         )
 
-        context_id = f"ctx_{uuid4().hex}"
+        context_id = "" if protected is None else new_context_id()
 
         def evidence_ids(shown: AssemblyResult) -> list[str]:
             if guard is not None and protected is not None:
@@ -2663,6 +2664,7 @@ def make_handlers(
             raise ValueError("ncp_post_turn requires 'result_summary'")
         result_summary = str(raw_result_summary)
         raw_ref_ids: list[str] = []
+        ref_sources: dict[str, str] = {}
         config_result_cap = config.turn_result_full_max_chars if config is not None else 8000
         result_full: str
         if args.get("result_full") is not None:
@@ -2682,8 +2684,8 @@ def make_handlers(
                 raise ValueError(
                     f"ncp_post_turn: result_ref {ref_id!r} is not a stored chunk in this turn's pipeline"
                 )
-            if guard is not None and protected is not None:
-                protected.show_chunks(guard, found)
+            if guard is not None:
+                ref_sources = guard.store().sources_of_chunks(found)
             raw_loaded = ref_chunk.content
             if redactor is not None:
                 result_full = redactor(raw_loaded)
@@ -2785,6 +2787,8 @@ def make_handlers(
         sources: dict[str, str] | None = None
         if guard is not None and protected is not None:
             sources = protected.take(guard, args.get("context_ids"))
+            if sources is not None:
+                sources = {**ref_sources, **sources}  # The oldest revision stays.
             readable = guard.store().readable_ids(retrieved_ids)
             if not readable.issuperset(retrieved_ids):
                 # It says that it rests on something it may not read (any more).
@@ -2955,7 +2959,7 @@ def make_handlers(
         if not chunks:
             return {"result": "ncp_fetch:no_results query_too_specific_or_layer_empty"}
         if guard is not None and protected is not None:
-            protected.show_chunks(guard, chunks)
+            return {"context_id": protected.show_chunks(guard, chunks), "result": _encode_fetch_results(chunks)}
         return {"result": _encode_fetch_results(chunks)}
 
     def _handle_skill(args: dict[str, object]) -> object:
@@ -3840,7 +3844,7 @@ def make_handlers(
             store.record_memo_miss()
         if guard is not None and protected is not None:
             if usable:
-                protected.show(guard, memo_sources)
+                result["context_id"] = protected.show(guard, memo_sources)
             return result
         counters = _memo_counters()
         if counters is not None:
@@ -3888,10 +3892,11 @@ def make_handlers(
             if turn is not None and turn.agent_id == guard.agent_id():
                 sources = guard.store().recorded_sources(turn.turn_id)
             # An id the turn does not list: nobody knows which version of it the answer was made from.
-            if sources is None or not sources.keys() >= set(chunk_ids) or not guard.store().record_sourced_memo(
-                    key, task, sources, result_summary, output_tokens_est):
+            version = None if sources is None or not sources.keys() >= set(chunk_ids) else (
+                guard.store().record_sourced_memo(key, task, sources, result_summary, output_tokens_est))
+            if version is None:
                 return {"recorded": False, "signature": sig, "reason": "sources_unknown"}
-            return {"recorded": True, "signature": sig}
+            return {"recorded": True, "signature": sig, "version": version}
         recorded = store.record_memo(
             key, task, chunk_ids, result_summary, output_tokens_est
         )
@@ -3905,12 +3910,18 @@ def make_handlers(
                 "reason": "memoization_disabled",
             }
         sig = _memo_signature_from_args(args)
-        key = sig if protected is None else memo_signature(protected.guard(args.get("pipeline_id")), sig)
         try:
             outcome = float(args.get("outcome", 1.0))
         except (TypeError, ValueError):
             outcome = 1.0
-        updated = store.update_memo_outcome(key, outcome, verified=True)
+        if protected is not None:
+            guard = protected.guard(args.get("pipeline_id"))
+            version = args.get("version")
+            if not isinstance(version, str) or not version:
+                raise ValueError("version is required while [knowledge] is enabled")
+            updated = guard.store().verify_sourced_memo(memo_signature(guard, sig), version, outcome)
+            return {"verified": updated, "signature": sig}
+        updated = store.update_memo_outcome(sig, outcome, verified=True)
         return {"verified": updated, "signature": sig}
 
     def _handle_remember(args: dict[str, object]) -> object:
@@ -3988,8 +3999,9 @@ def make_handlers(
             mode=mode,
             access_filter=access_filter,
         )
-        if guard is not None and protected is not None:
-            protected.show_chunks(guard, hits)
+        shown = {}
+        if guard is not None and protected is not None and hits:
+            shown = {"context_id": protected.show_chunks(guard, hits)}
         lines = [f"ncp_recall:results k:{len(hits)}"]
         for chunk in hits:
             lines.append(
@@ -3997,7 +4009,7 @@ def make_handlers(
                 f"score:{chunk.relevance:.1f} src:{chunk.src} trust:{chunk.base_trust:.1f}"
             )
             lines.append(f"  {chunk.content}")
-        return {"result": "\n".join(lines)}
+        return {**shown, "result": "\n".join(lines)}
 
     def _handle_explain_chunk(args: dict[str, object]) -> object:
         from ncp.provenance import explain_chunk

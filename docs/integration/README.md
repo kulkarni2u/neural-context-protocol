@@ -237,22 +237,28 @@ the sidecar cannot be read, writes are refused as well.
 **What a turn rests on.** The server records what it showed, by context, so that a
 later hold or correction withdraws the turns made from it.
 
-- `ncp_get_context` returns a `context_id`. Pass the ids to `ncp_post_turn` as
-  `context_ids`: every context the answer uses, earlier ones that are still in
-  the agent's transcript included.
+- `ncp_get_context`, `ncp_fetch`, `ncp_recall` and `ncp_lookup_memo` return a
+  `context_id` with what they show. Pass the ids to `ncp_post_turn` as
+  `context_ids`: all that the answer uses, earlier ones that are still in the
+  agent's transcript included.
 - The turn is recorded with everything these contexts showed, and with
-  everything else the principal has open in that pipeline. Naming too few
-  contexts of overlapping turns therefore loses nothing, but a turn may depend on
-  more than it used. Use one principal per concurrent worker to avoid that.
+  everything else the principal has open in that pipeline. Only naming a context
+  closes it. Naming too few therefore loses nothing for 6 hours in the same
+  server process, but turns may then depend on more than they used, and one held
+  chunk hides all of them. Use one principal per concurrent worker to avoid that.
 - `sources_recorded: false` in the answer means that the turn is stored, but that
   guarded reads leave it out. That happens if `context_ids` is missing, or names a
   context this server process does not know: after a restart, after 6 hours, or
-  after 64 newer ones.
+  after 256 newer ones. A fetch from before that, which the turn does not name,
+  cannot be noticed.
 - `ncp_record_memo` needs the `turn_id` of the posted turn it is about. Otherwise
   nothing is recorded (`"reason": "sources_unknown"`). The same if `chunk_ids`
   names one that the turn does not rest on. The answer, its sources and their
   revisions are one row: a replacement is stored as a whole or not at all, and
-  it needs a new verification if any of them differs. Memos belong to one
+  it needs a new verification if any of them differs. `ncp_record_memo` and
+  `ncp_lookup_memo` return the `version` of the answer, and `ncp_verify_memo`
+  needs it: it does not verify an answer that has replaced the one you checked,
+  or one that rests on something held or outdated. Memos belong to one
   principal, so only a principal with `verify` can verify its own; others reuse
   theirs only with `[memoization] allow_unverified = true`.
 

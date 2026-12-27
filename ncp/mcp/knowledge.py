@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from ncp.consistency.errors import ConsistencyError, InvalidInput
 from ncp.consistency.state import digest
@@ -25,13 +26,13 @@ _ABOUT_OTHER_CHUNKS = frozenset({
 
 
 # Contexts remembered for each caller, and for how long. A turn that names a forgotten one has unknown sources.
-_MAX_CONTEXTS = 64
+_MAX_CONTEXTS = 256
 _CONTEXT_SECONDS = 6 * 3600.0
 
 
 @dataclass(slots=True)
 class _Context:
-    """``{chunk_id: revision}`` of what one context showed, or None if that is not known."""
+    """``{chunk_id: revision}`` of what one read showed, or None if that is not known."""
 
     sources: dict[str, str] | None
     at: float
@@ -41,8 +42,8 @@ class _Context:
 @dataclass(slots=True)
 class _Caller:
     contexts: dict[str, _Context] = field(default_factory=dict)
-    # Shown while no context was open, for example by a fetch between two turns.
-    loose: dict[str, str] = field(default_factory=dict)
+    # Of open contexts that had to make room. Their ids are not known any more, what they showed is.
+    crowded_out: _Context | None = None
 
 
 class HandlerAuthorizes(ToolAuthorizer):
@@ -56,9 +57,10 @@ class ProtectedReads:
     """What tool calls may do in protected mode, and what each caller was shown.
 
     A later hold reaches a turn only through the chunks it rests on. Callers
-    can forget one, so the server keeps what it showed, by context. A turn names
-    the contexts it used and rests on those and on everything else that the
-    same principal has open in the pipeline. If it names none, or one this
+    can forget one, so the server keeps what it showed, by context: each answer
+    that shows chunks has an id of its own. A turn names the contexts it used
+    and rests on those and on everything else that the same principal has open
+    in the pipeline. Only naming a context closes it. If a turn names none, or one this
     process does not know (after a restart, for example), its sources are not
     known: it is stored, and guarded reads leave it out.
     """
@@ -81,28 +83,30 @@ class ProtectedReads:
             caller = self._caller(guard)
             context = caller.contexts.get(context_id)
             if context is None:
-                context = caller.contexts[context_id] = _Context(caller.loose, time.monotonic())
-                caller.loose = {}
+                context = caller.contexts[context_id] = _Context({}, time.monotonic())
                 while len(caller.contexts) > _MAX_CONTEXTS:
-                    del caller.contexts[next(iter(caller.contexts))]
-            if sources is None or context.sources is None:
-                context.sources = None
-            else:
-                _add(context.sources, sources)
+                    self._drop_one(caller)
+            _merge(context, sources)
 
-    def show(self, guard: ReadGuard, sources: Mapping[str, str]) -> None:
-        """Shown outside a context. It belongs to every open one: the server cannot tell which turn asked."""
-        with self._lock:
-            caller = self._caller(guard)
-            opened = [context for context in caller.contexts.values() if not context.posted]
-            for context in opened:
-                if context.sources is not None:
-                    _add(context.sources, sources)
-            if not opened:
-                _add(caller.loose, sources)
+    @staticmethod
+    def _drop_one(caller: _Caller) -> None:
+        """The oldest one that belongs to a turn already, or else the oldest."""
+        dropped = next((i for i, context in caller.contexts.items() if context.posted), next(iter(caller.contexts)))
+        context = caller.contexts.pop(dropped)
+        if not context.posted:
+            if caller.crowded_out is None:
+                caller.crowded_out = _Context({}, context.at)
+            caller.crowded_out.at = context.at
+            _merge(caller.crowded_out, context.sources)
 
-    def show_chunks(self, guard: ReadGuard, chunks: Iterable[SubconsciousChunk]) -> None:
-        self.show(guard, guard.store().sources_of_chunks(chunks))
+    def show(self, guard: ReadGuard, sources: Mapping[str, str]) -> str:
+        """Shown outside ``ncp_get_context``. The server cannot tell for which turn, so this has an id as well."""
+        context_id = new_context_id()
+        self.show_context(guard, context_id, sources)
+        return context_id
+
+    def show_chunks(self, guard: ReadGuard, chunks: Iterable[SubconsciousChunk]) -> str:
+        return self.show(guard, guard.store().sources_of_chunks(chunks))
 
     def take(self, guard: ReadGuard, context_ids: object) -> dict[str, str] | None:
         """What a turn that used these contexts rests on, or None if that is not known. It closes them."""
@@ -115,18 +119,22 @@ class ProtectedReads:
                     if context_id in named or not context.posted]
             for context_id in named:
                 caller.contexts[context_id].posted = True
+            if caller.crowded_out is not None:
+                used.append(caller.crowded_out)
             sources: dict[str, str] = {}
             for context in used:
                 if context.sources is None:
                     return None
                 _add(sources, context.sources)
-            return _add(sources, caller.loose)
+            return sources
 
     def _caller(self, guard: ReadGuard) -> _Caller:
         caller = self._callers.setdefault((guard.scope.principal, guard.scope.pipeline_id), _Caller())
         oldest = time.monotonic() - _CONTEXT_SECONDS
         for context_id in [i for i, context in caller.contexts.items() if context.at < oldest]:
             del caller.contexts[context_id]
+        if caller.crowded_out is not None and caller.crowded_out.at < oldest:
+            caller.crowded_out = None
         return caller
 
     # -- what a call may do ----------------------------------------------
@@ -246,6 +254,17 @@ def _strings(value: object, name: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"{name} must be an array of strings")
     return value
+
+
+def new_context_id() -> str:
+    return f"ctx_{uuid4().hex}"
+
+
+def _merge(context: _Context, sources: Mapping[str, str] | None) -> None:
+    if sources is None or context.sources is None:
+        context.sources = None
+    else:
+        _add(context.sources, sources)
 
 
 def _add(sources: dict[str, str], more: Mapping[str, str]) -> dict[str, str]:

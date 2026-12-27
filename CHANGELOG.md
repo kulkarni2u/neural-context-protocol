@@ -33,9 +33,10 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `ncp_knowledge_status`, `ncp_knowledge_coverage` and `ncp_knowledge_debt`.
   While it is enabled, tools, `/api/*`, `/events` and `ncp handoff`, which read
   the bare store, are switched off; calls act as the configured or
-  authenticated principal on stdio and HTTP alike; `ncp_get_context` returns a
-  `context_id` that `ncp_post_turn` takes in `context_ids`, and
-  `ncp_record_memo` needs a `turn_id`. Off by default, with no change to any
+  authenticated principal on stdio and HTTP alike; every answer that shows
+  chunks has a `context_id` that `ncp_post_turn` takes in `context_ids`,
+  `ncp_record_memo` needs a `turn_id`, and `ncp_verify_memo` the `version` of the
+  answer that was checked. Off by default, with no change to any
   tool list or response. `benchmarks/integration/` measures cost and leaks.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
   `async_get_pipeline_goal_versions`; every store gained `link_turn_sources`

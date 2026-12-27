@@ -73,12 +73,13 @@ class Server:
         self.contexts: list[str] = []
 
     async def __call__(self, tool: str, **args: Any) -> Any:
-        return await anyio.to_thread.run_sync(self.handlers[tool], args)
+        found = await anyio.to_thread.run_sync(self.handlers[tool], args)
+        if isinstance(found, dict) and "context_id" in found:
+            self.contexts.append(found["context_id"])
+        return found
 
     async def context(self, **args: Any) -> dict[str, Any]:
-        found = await self("ncp_get_context", **{**ASK, "k": 4, "diversity_limit": 9, **args})
-        self.contexts.append(found["context_id"])
-        return found
+        return await self("ncp_get_context", **{**ASK, "k": 4, "diversity_limit": 9, **args})
 
     async def post(self, turn_id: str, **args: Any) -> dict[str, Any]:
         """A turn that names the contexts since the last one, like a host that follows the tool description."""
@@ -475,6 +476,40 @@ def test_overlapping_turns_keep_their_own_sources(deployment, kind) -> None:
     anyio.run(main)
 
 
+def test_what_was_fetched_between_turns_is_not_lost(deployment, kind) -> None:
+    """Whether another turn of the principal is open, and whether it posts first (review of #89)."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            only_open = {"k": 1, "task": "brokers", "recent": []}
+            reads = {
+                "ncp_fetch": {"query": "partitions SECRET", "k": 4, "agent_id": "alice"},
+                "ncp_recall": {"query": "kafka partitions SECRET 250", "k": 8},
+            }
+            for tool, args in reads.items():
+                other = await mcp.context(**only_open)
+                fetched = await mcp(tool, pipeline_id=PIPE, **args)
+                assert "SECRET 250" in fetched["result"]
+                for turn_id, context in (("other", other), ("ours", None), ("named", fetched), ("after", None)):
+                    context = context or await mcp.context(**only_open)
+                    name = f"{turn_id}_{tool}"
+                    assert (await mcp.post(name, context_ids=[context["context_id"]]))["sources_recorded"]
+                    rests_on = (await d.raw("get_turn_sources", [name]))[name].keys()
+                    assert ("secret" in rests_on) == (turn_id != "after"), name
+
+            # The turn that returns a stored chunk as its result rests on that chunk; later ones do not.
+            shown = await mcp.context(**only_open)
+            named = [shown["context_id"]]
+            await mcp.post("by_ref", result_ref="secret", context_ids=named)
+            await mcp.post("after_ref", context_ids=named)
+            sources = await d.raw("get_turn_sources", ["by_ref", "after_ref"])
+            assert "secret" in sources["by_ref"] and "secret" not in sources["after_ref"]
+
+    anyio.run(main)
+
+
 def test_a_turn_that_names_what_it_may_not_read_is_not_shown(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -509,17 +544,39 @@ def test_forgotten_contexts_do_not_count(monkeypatch) -> None:
     for n in range(knowledge._MAX_CONTEXTS + 1):
         reads.show_context(guard, f"c{n}", {f"x{n}": "1"})
     assert reads.take(guard, ["c0"]) is None, "too long ago to be known"
-    assert len(reads.take(guard, ["c1"]) or {}) == knowledge._MAX_CONTEXTS
+    assert len(reads.take(guard, ["c1"]) or {}) == knowledge._MAX_CONTEXTS + 1, "but what it showed still counts"
     reads.show_context(guard, "broken", {"y": "1"})
     reads.show_context(guard, "broken", None)
     assert reads.take(guard, ["c2"]) is None, "one open context could not be tracked"
     now[0] += knowledge._CONTEXT_SECONDS + 1
     assert reads.take(guard, ["c3"]) is None
-    reads.show(guard, {"loose": "1"})
-    reads.show_context(guard, "new", {"loose": "2", "z": "1"})
-    assert reads.take(guard, ["new"]) == {"loose": "1", "z": "1"}, "the oldest revision"
-    reads.show(guard, {"after": "1"})
-    assert "after" in (reads.take(guard, ["new"]) or {}), "a second turn from the same context, with a fetch between"
+    fetched = reads.show(guard, {"x": "1"})
+    reads.show_context(guard, "new", {"x": "2", "z": "1"})
+    assert reads.take(guard, ["new"]) == {"x": "1", "z": "1"}, "the oldest revision, and nothing from before"
+    assert reads.take(guard, ["new"]) == {"x": "1", "z": "1"}, "nobody named the fetch, so it is still open"
+    assert reads.take(guard, ["new", fetched]) == {"x": "1", "z": "1"}
+    assert reads.take(guard, ["new"]) == {"x": "2", "z": "1"}, "now it belongs to a turn"
+
+    # What had to make room is not lost, and what belongs to a turn already goes first.
+    reads.show(guard, {"unnamed": "1"})
+    for n in range(knowledge._MAX_CONTEXTS - 4):
+        reads.show(guard, {f"y{n}": "1"})
+    reads.show_context(guard, "last", {"z": "1"})
+    assert reads.take(guard, ["new"]) is not None and reads.take(guard, [fetched]) is not None
+    reads.show_context(guard, "one more", {"z": "1"})
+    assert reads.take(guard, [fetched]) is None
+    for n in range(5):
+        reads.show(guard, {f"more{n}": "1"})
+    assert {"unnamed", "y0", "z"} <= (reads.take(guard, ["last"]) or {}).keys()
+    now[0] += knowledge._CONTEXT_SECONDS + 1
+    reads.show_context(guard, "later", {"z": "1"})
+    assert reads.take(guard, ["later"]) == {"z": "1"}
+    now[0] += knowledge._CONTEXT_SECONDS + 1
+    old, posted = reads.show(guard, {"old": "1"}), reads.show(guard, {"posted": "1"})
+    assert reads.take(guard, [posted])
+    for n in range(knowledge._MAX_CONTEXTS - 1):
+        reads.show(guard, {"z": "1"})
+    assert reads.take(guard, [posted]) is None and reads.take(guard, [old]) is not None
 
 
 def test_memos_over_mcp(deployment, kind) -> None:
@@ -545,7 +602,7 @@ def test_memos_over_mcp(deployment, kind) -> None:
             assert by_signature["found"] and by_signature["memo"]["signature"] == recorded["signature"]
             assert (await mcp("ncp_lookup_memo", **key))["found"]
             with pytest.raises(AuthorizationError, match="verify"):
-                await mcp("ncp_verify_memo", **key, outcome=1.0)
+                await mcp("ncp_verify_memo", **key, outcome=1.0, version=recorded["version"])
 
             for name in ("bob", "rita"):
                 token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, name))
@@ -554,7 +611,9 @@ def test_memos_over_mcp(deployment, kind) -> None:
                     assert await mcp("ncp_record_memo", **key, result_summary="x", turn_id="t1") | {
                         "signature": ""} == refused
                     if name == "rita":
-                        assert not (await mcp("ncp_verify_memo", **key))["verified"]
+                        assert not (await mcp("ncp_verify_memo", **key, version=recorded["version"]))["verified"]
+                        with pytest.raises(ValueError, match="version"):
+                            await mcp("ncp_verify_memo", **key)
                 finally:
                     server._CURRENT_PRINCIPAL.reset(token)
 
@@ -585,20 +644,30 @@ def test_a_memo_is_replaced_as_a_whole_or_not_at_all(deployment, kind, monkeypat
                 assert "@" not in json.dumps(found), "sources are plain ids for the caller"
                 return found["memo"]["result_summary"] if found["found"] else None
 
-            async def record(text: str, turn_id: str) -> None:
-                assert (await mcp("ncp_record_memo", **key, result_summary=text, turn_id=turn_id))["recorded"]
+            versions: dict[str, str] = {}
 
-            async def reviewed() -> None:
+            async def record(text: str, turn_id: str) -> None:
+                recorded = await mcp("ncp_record_memo", **key, result_summary=text, turn_id=turn_id)
+                assert recorded["recorded"]
+                versions[turn_id] = recorded["version"]
+
+            async def verify(turn_id: str) -> bool:
+                return (await mcp("ncp_verify_memo", **key, outcome=1.0, version=versions[turn_id]))["verified"]
+
+            async def reviewed(turn_id: str) -> None:
                 if not unverified:
                     assert await look() is None, "not before it was verified"
-                    assert (await mcp("ncp_verify_memo", **key, outcome=1.0))["verified"]
+                    for other in versions.keys() - {turn_id}:
+                        assert not await verify(other), "checked another answer, or one from other sources"
+                    assert await look() is None
+                    assert await verify(turn_id)
 
             token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, "rita"))  # she may verify her own
             try:
                 await mcp.context(**rita)
                 await mcp.post("v1", **rita)
                 await record("ANSWER 250", "v1")
-                await reviewed()
+                await reviewed("v1")
                 assert await look() == "ANSWER 250"
                 await mcp.context(**rita)
                 await mcp.post("read_it", **rita)  # what a lookup showed belongs to the next turn
@@ -625,7 +694,7 @@ def test_a_memo_is_replaced_as_a_whole_or_not_at_all(deployment, kind, monkeypat
 
                 monkeypatch.setattr(mcp.store, "peek_memo", slow)
                 assert await look() is None, "the old answer, read before, with the new sources, read after"
-                await reviewed()
+                await reviewed("v2")
                 assert await look() == "ANSWER 500"
                 # The same answer again keeps its review; the same words from another revision do not.
                 await record("ANSWER 500", "v2")
@@ -636,7 +705,7 @@ def test_a_memo_is_replaced_as_a_whole_or_not_at_all(deployment, kind, monkeypat
                 await mcp.context(**rita)
                 await mcp.post("v3", **rita)
                 await record("ANSWER 500", "v3")
-                await reviewed()
+                await reviewed("v3")
                 assert await look() == "ANSWER 500"
             finally:
                 server._CURRENT_PRINCIPAL.reset(token)
@@ -648,6 +717,7 @@ def test_every_store_keeps_a_memo_and_its_sources_together(deployment, kind, mon
     async def main() -> None:
         async with deployment(kind) as d:
             await _knowledge(d)
+            versions: dict[str, str] = {}
             write, read = ("async_record_memo", "async_peek_memo") if d.is_async else ("record_memo", "peek_memo")
             real_write, real_read = getattr(d.store, write), getattr(d.store, read)
 
@@ -655,7 +725,9 @@ def test_every_store_keeps_a_memo_and_its_sources_together(deployment, kind, mon
                 return revision_token((await d.raw("get_chunk_records_by_ids", ["secret"]))["secret"]["chunk"])[-16:]
 
             async def record(text: str) -> None:
-                assert await _store(d, "record_sourced_memo", "sig", "task", {"secret": await revision()}, text)
+                versions[text] = await _store(
+                    d, "record_sourced_memo", "sig", "task", {"secret": await revision()}, text)
+                assert versions[text]
 
             async def look() -> str | None:
                 found = await _store(d, "peek_sourced_memo", "sig")
@@ -684,8 +756,27 @@ def test_every_store_keeps_a_memo_and_its_sources_together(deployment, kind, mon
             monkeypatch.setattr(d.store, read, slow if d.is_async else lambda s: anyio.from_thread.run(slow, s))
             assert await look() is None
             assert await look() == "ANSWER 500"
-            await d.quarantine("secret")
+
+            async def verify(text: str) -> bool:
+                return await _store(d, "verify_sourced_memo", "sig", versions[text], 1.0)
+
+            async def verified() -> bool:
+                return bool((await d.raw("peek_memo", "sig"))["verified"])
+
+            assert not await verify("ANSWER 250") and not await verified()
+            assert await verify("ANSWER 500") and await verified()
+            await record("ANSWER 501")
+            assert not await verified()
+            # Replaced after the version was compared, before the store writes.
+            monkeypatch.setattr(d.store, read, slow if d.is_async else lambda s: anyio.from_thread.run(slow, s))
+            assert not await verify("ANSWER 501") and not await verified()
+            assert await look() == "ANSWER 500"
+            held = await d.quarantine("secret")
             assert await look() is None
+            assert not await verify("ANSWER 500"), "nobody can read it now"
+            await d.release("secret", held)
+            assert not await verified()
+            await d.quarantine("secret", revision=held + 1)
             if not d.is_async:  # which cannot delete for good
                 await d.raw("forget", chunk_ids=["secret"])
                 assert await d.raw("peek_memo", "sig") is None, "a deletion still finds the memo by the plain id"
@@ -705,7 +796,7 @@ def test_a_memo_needs_all_its_sources_and_passes_them_on(deployment, kind) -> No
                 return await _store(d, "peek_sourced_memo", signature)
 
             opened = {"open": revision_token((await d.raw("get_chunk_records_by_ids", ["open"]))["open"]["chunk"])[-16:]}
-            assert not await _store(d, "record_sourced_memo", "sig", "task", {}, "x")
+            assert await _store(d, "record_sourced_memo", "sig", "task", {}, "x") is None
             assert await d.raw("peek_memo", "sig") is None
             both = {**opened, "extra": revision_token(
                 (await d.raw("get_chunk_records_by_ids", ["extra"]))["extra"]["chunk"])[-16:]}
@@ -897,6 +988,19 @@ def test_drift_is_computed_from_readable_turns(deployment) -> None:
             assert (await mcp.context(recent=[]))["drift"] != none
             await d.quarantine("secret")
             assert (await mcp.context(recent=[]))["drift"] | {"self_reported": None} == none | {"self_reported": None}
+
+            # Turns that may not be read take no place in the window either.
+            await mcp.post("rests_on_what_is_held_now")
+            shown = await mcp.context(k=1, task="brokers", recent=[])
+            for n in range(3):
+                assert (await mcp.post(f"open{n}", task="bake_bread", context_ids=[shown["context_id"]]))["sources_recorded"]
+            seen = [t.turn_id for t in await _store(d, "recent_turns", pipeline_id=PIPE, limit=2)]
+            for n in range(12):
+                await mcp.post(f"unknown{n}", context_ids=None)
+            assert seen == ["open1", "open2"]
+            assert [t.turn_id for t in await _store(d, "recent_turns", pipeline_id=PIPE, limit=2)] == seen
+            assert [t.turn_id for t in await _store(d, "recent_turns", pipeline_id=PIPE, limit=9)] == ["open0", *seen]
+            assert (await mcp.context(recent=[]))["drift"]["score"] > none["score"]
 
     anyio.run(main)
 

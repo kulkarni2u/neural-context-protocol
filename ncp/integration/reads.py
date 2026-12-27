@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from ncp.consistency.errors import AccessDenied, ConsistencyError
 from ncp.consistency.sources import revision_token
+from ncp.consistency.state import digest
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
@@ -272,6 +273,25 @@ class ProtectedStore:
         self._returned_turns.setdefault(record.turn_id, []).append(sources[record.turn_id])
         return record
 
+    def recent_turns(self, *, pipeline_id: str | None, limit: int = 20) -> list[TurnRecord]:
+        """``store.recent_turns``, oldest first; turns that may not be read do not use up ``limit``."""
+        self._require_pipeline(pipeline_id)
+        asked = limit
+        verdicts: dict[str, bool] = {}
+        while True:
+            found: list[TurnRecord] = self._store.recent_turns(pipeline_id=self.guard.scope.pipeline_id, limit=asked)
+            new = [record for record in found if record.turn_id not in verdicts]
+            recorded = self._store.get_turn_sources([record.turn_id for record in new]) if new else {}
+            for record in reversed(new):  # the newest first
+                if sum(verdicts.values()) >= limit:
+                    break
+                verdicts[record.turn_id] = bool(recorded.get(record.turn_id)) and (
+                    self.resolve_recent_ref(_TURN_REF + record.turn_id) == record)
+            kept = [record for record in found if verdicts.get(record.turn_id)]
+            if len(kept) >= limit or len(found) < asked:
+                return kept
+            asked *= 4
+
     def record_sources(self, turn_id: str, sources: Mapping[str, str], *, retrieved: Iterable[str] = (),
                        wrote: Iterable[str] = ()) -> bool:
         """Record what a turn rests on: ``sources``, the ids it ``retrieved`` besides, and those it ``wrote``.
@@ -384,21 +404,35 @@ class ProtectedStore:
         return memo
 
     def record_sourced_memo(self, signature: str, task: str, sources: Mapping[str, str], result_summary: str | None,
-                            output_tokens_est: int | None = None) -> bool:
+                            output_tokens_est: int | None = None) -> str | None:
         """A memo with the revision of each source, for a signature that does not name them itself.
 
         Answer, sources and revisions are one row. So a replacement is stored
         as a whole or not at all, a reader gets one version of it, and a
-        verification ends when any of them changes.
+        verification ends when any of them changes. Returns that version, for
+        :meth:`verify_sourced_memo`, or None if nothing was recorded.
         """
         if not sources:
+            return None
+        stored = _encode_sources(sources)
+        recorded = self._store.record_memo(signature, task, stored, result_summary, output_tokens_est)
+        return _memo_version(result_summary, stored) if recorded else None
+
+    def verify_sourced_memo(self, signature: str, version: str, outcome: float) -> bool:
+        """Mark the answer verified that has this ``version``; not one that replaced it, and not one held or outdated."""
+        found = self.peek_sourced_memo(signature)
+        if found is None or found[0]["version"] != version:
             return False
-        recorded: bool = self._store.record_memo(
-            signature, task, _encode_sources(sources), result_summary, output_tokens_est)
-        return recorded
+        # The store compares again while it writes: a replacement may come in between.
+        updated: bool = self._store.update_memo_outcome(
+            signature, outcome, verified=True, only_if=(found[0]["result_summary"], _encode_sources(found[1])))
+        return updated
 
     def peek_sourced_memo(self, signature: str) -> tuple[dict[str, Any], dict[str, str]] | None:
-        """``(memo, {chunk_id: revision})`` if every source is readable, current and still in that revision."""
+        """``(memo, {chunk_id: revision})`` if every source is readable, current and still in that revision.
+
+        The memo has a ``version``, for :meth:`verify_sourced_memo`.
+        """
         memo: dict[str, Any] | None = self._store.peek_memo(signature)
         sources = None if memo is None else _decode_sources(memo.get("chunk_ids"))
         if memo is None or not sources:
@@ -408,7 +442,8 @@ class ProtectedStore:
             record = records.get(chunk_id)
             if record is None or record.stale or record.revision != f"{chunk_id}@{revision}":
                 return None
-        return {**memo, "chunk_ids": json.dumps(list(sources))}, sources
+        version = _memo_version(memo.get("result_summary"), _encode_sources(sources))
+        return {**memo, "chunk_ids": json.dumps(list(sources)), "version": version}, sources
 
     # -- one answer ------------------------------------------------------
 
@@ -469,6 +504,10 @@ class ProtectedStore:
 def _encode_sources(revisions: Mapping[str, str]) -> list[str]:
     """Each id, by which a deletion finds the memo, followed by its revision token."""
     return [part for chunk_id in sorted(revisions) for part in (chunk_id, f"{chunk_id}@{revisions[chunk_id]}")]
+
+
+def _memo_version(result_summary: str | None, stored: list[str]) -> str:
+    return digest("sourced-memo/1", result_summary, stored)[:32]
 
 
 def _decode_sources(stored: object) -> dict[str, str] | None:

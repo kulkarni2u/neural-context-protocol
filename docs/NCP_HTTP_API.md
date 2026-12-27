@@ -964,10 +964,12 @@ sidecar's holds and switches off those that cannot be; see
 [Protected reads](./integration/README.md#a-whole-project). With it disabled
 (the default) `tools/list` and every tool response are unchanged.
 
-While it is enabled, `ncp_get_context` also returns a `context_id`, and three
-tools take one more argument: `ncp_post_turn` the `context_ids` the answer used,
-`ncp_record_memo` the `turn_id` it is about, `ncp_record_outcome` the
-`pipeline_id`. `ncp_post_turn` answers `sources_recorded`: if it is `false`, the
+While it is enabled, `ncp_get_context`, `ncp_fetch`, `ncp_recall` and
+`ncp_lookup_memo` also return a `context_id`, `ncp_record_memo` and
+`ncp_lookup_memo` a `version` of the answer, and four tools take one more
+argument: `ncp_post_turn` the `context_ids` the answer used, `ncp_record_memo`
+the `turn_id` it is about, `ncp_verify_memo` the `version` that was checked,
+`ncp_record_outcome` the `pipeline_id`. `ncp_post_turn` answers `sources_recorded`: if it is `false`, the
 turn is stored but never shown again.
 
 | Tool | Purpose |
