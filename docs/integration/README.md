@@ -94,12 +94,19 @@ In a guarded snapshot:
 
 - **Context** leaves out unreadable chunks before ranking, so the result still
   has up to `k` chunks. References to unreadable chunks are removed. Whispers
-  that name one stay queued. An earlier turn is shown only if the chunks it
-  read and wrote are recorded and can all be read.
+  that name an unreadable chunk or turn in a reference or in the fields of a
+  result stay queued; free text is not searched. An earlier turn is shown only
+  if everything it rests on is recorded, was not deleted, and can be read in the
+  revision the turn saw. Correcting a chunk does not bring back a turn made from
+  the old text.
 - **`run`** checks again after the provider call. If something the answer rests
   on was withdrawn meanwhile, the answer is thrown away and made once more;
   the second time `ReadInterrupted` is raised. The calls are still billed and
-  logged.
+  logged. The answer is recorded with all its sources, those of the earlier
+  turns it was shown included.
+- **`Assembler(guard=...)`**: pass `AssemblyResult.sources` to
+  `post_turn(sources=...)`. A turn posted without it is stored, but no guarded
+  read shows it.
 - **`stream`** checks before each piece and stops with `ReadInterrupted`. Text
   that was already delivered cannot be recalled. The interrupted answer is
   neither memoized nor recorded as a turn.
@@ -121,10 +128,10 @@ against holds.
   `guard=`. A cached result is reused only while every source has the same
   revision and can be read.
 - `missed(turn, solution, runner, guard=guard, trace_digest=digest)` authorizes
-  the recorded ids itself. Store `turn.trace_digest()` when you capture the
-  turn, apart from the turn. If the trace was changed, belongs to somebody
-  else, or its baseline or candidate cannot be read, the runner is not called
-  and no saving is claimed.
+  the recorded ids itself. Capture the turn `with_revisions=True` and store
+  `turn.trace_digest()` apart from it. If the trace was changed, belongs to
+  somebody else, or its baseline or candidate cannot be read or has another
+  text now, the runner is not called and no saving is claimed.
 - `rank_issues(snapshot, findings=guard.findings())` adds open holds, for
   reviewers only, and changed dependencies of the caller's own tasks (for a
   reviewer, of all tasks). One cause is one issue, with the distinct tasks it
@@ -162,7 +169,9 @@ older NCP version can still open the file.
 - `assess_support` and `coverage` called with `store=` read the bare store, also
   when they are given a guarded snapshot.
 - Every worker of a pipeline has to use guarded calls. An unguarded turn does
-  not record the sources of the earlier turns it was shown.
+  not record what it rests on, so guarded readers do not see it, and neither do
+  they see turns from before you started to use a guard.
+- A whisper that repeats held text without naming its source is not recognized.
 - A paraphrase or summary is a new chunk, not a copy. It stays readable when its
   source is held, but does not count as independent evidence.
 - Whoever has the bare store, or its database, is not restricted by this.

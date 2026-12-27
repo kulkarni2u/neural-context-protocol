@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from ncp.consistency.access import authorize
 
 if TYPE_CHECKING:
-    from ncp.consistency.access import Scope
-    from ncp.integration.visibility import Visibility
+    from ncp.integration.visibility import ReadGuard
 
 FindingKind = Literal["open_hold", "unresolved_impact"]
 
@@ -32,13 +31,17 @@ class Finding:
 
 @dataclass(frozen=True, slots=True)
 class Findings:
+    """What one principal may know in one pipeline. Not for a report to anybody else."""
+
     pipeline_id: str
+    principal: str
     items: tuple[Finding, ...] = ()
     walks_complete: bool = True
 
 
-def load_findings(visibility: Visibility, scope: Scope) -> Findings:
-    """Open holds, unresolved impacts and whether every impact walk is finished, for this scope."""
+def load_findings(guard: ReadGuard) -> Findings:
+    """Open holds, unresolved impacts and whether every impact walk is finished, for this guard."""
+    visibility, scope, narrowed = guard.visibility, guard.scope, guard.access_filter
     grant = authorize(visibility.directory, scope)
     with visibility.reading(scope) as connection:
         held = {
@@ -74,19 +77,21 @@ def load_findings(visibility: Visibility, scope: Scope) -> Findings:
             chunk: object = record.get("chunk")
             if chunk is None or not grant.can_see(record["chunk"], scope.pipeline_id):
                 continue
+            if narrowed is not None and not narrowed.allows_chunk(record["chunk"]):
+                continue
             causes[("open_hold", item_id)] = set()
             held_by.update(dict.fromkeys(held[item_id], item_id))
         for source_id, task in dependents:
             if source_id in held_by:
                 causes[("open_hold", held_by[source_id])].add(task)
-    readable = visibility.resolve(scope, [source_id for source_id, _ in impacts])
+    readable = guard.resolve([source_id for source_id, _ in impacts])
     for source_id, task in impacts:
         if source_id in held_by:
             causes[("open_hold", held_by[source_id])].add(task)  # one cause, reported once
         else:
             cause = source_id if source_id in readable else f"task:{task}"
             causes.setdefault(("unresolved_impact", cause), set()).add(task)
-    return Findings(scope.pipeline_id, _sorted(causes), walks_complete)
+    return Findings(scope.pipeline_id, scope.principal, _sorted(causes), walks_complete)
 
 
 def _sorted(causes: Mapping[tuple[FindingKind, str], set[str]]) -> tuple[Finding, ...]:

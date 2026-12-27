@@ -23,6 +23,7 @@ from ncp.config import NCPConfig
 from ncp.consistency import Assumption, Comparison
 from ncp.consistency.errors import AccessDenied
 from ncp.consistency.impact import WalkLimits
+from ncp.consistency.sources import revision_token
 from ncp.context_policy import AccessFilter
 from ncp.insights.ablation import TrialOutcome
 from ncp.insights.consensus import assess_support
@@ -31,9 +32,10 @@ from ncp.insights.models import InsightScope, PolicyContextError
 from ncp.insights.regret import LaterSolution, RetrievalTraceWrapper, TurnSnapshot, missed
 from ncp.insights.snapshot import AccessCheckedCache, recheck_access_before_export
 from ncp.integration import (
-    ReadInterrupted, RevalidationRequired, VisibilityUnavailable, analyze, analyze_async,
+    Findings, ProtectedStore, ReadInterrupted, RevalidationRequired, VisibilityUnavailable, analyze, analyze_async,
 )
-from ncp.types import BudgetContext, ConsciousBlock, SubconsciousChunk, TurnRecord, Whisper
+from ncp.principals import Principal
+from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
 from test_visibility import PIPE, _bind, _merge, _snapshot, _visibility
 
@@ -122,9 +124,22 @@ async def _turn(d: Any, turn_id: str, *chunk_ids: str, pipeline: str = PIPE) -> 
     await d.raw("log_turn_record", TurnRecord(
         turn_id=turn_id, agent_id="alice", pipeline_id=pipeline, conscious_hash="h", slot="s1", intent="i", task="task",
         result=f"summary of {turn_id}", result_summary=f"summary of {turn_id}", result_full=f"summary of {turn_id}"))
+    records = await d.raw("get_chunk_records_by_ids", list(chunk_ids)) if chunk_ids else {}
     if chunk_ids:
         await d.raw("link_turn_chunks", turn_id, list(chunk_ids), relation="retrieved")
+        await d.raw("link_turn_sources", turn_id, {
+            i: revision_token(record["chunk"]).rpartition("@")[2] for i, record in records.items()})
     return f"r:sub/{turn_id}"
+
+
+async def _whisper(d: Any, whisper_id: str, payload: Any = "note", **fields: Any) -> None:
+    await d.raw("emit_whisper", Whisper(**{
+        "whisper_id": whisper_id, "from_agent": "bob", "target": "alice", "whisper_type": "nudge", "payload": payload,
+        "confidence": 0.9, "pipeline_id": PIPE, **fields}))
+
+
+async def _whispers(d: Any) -> set[str]:
+    return {w.whisper_id for w in await _store(d, "peek_whispers", agent_id="alice", max_items=9)}
 
 
 # -- 01 quarantine ---------------------------------------------------------
@@ -298,8 +313,9 @@ def test_a_stream_stops_and_leaves_nothing_behind(deployment, kind) -> None:
             # Something else that is held does not concern this answer.
             await d.write("unrelated", "nothing about it")
             pieces.clear()
-            await _stream(d, Provider(partial(d.quarantine, "unrelated")), pieces, query_text="kafka brokers")
-            assert "".join(pieces).startswith("first second third") or len(pieces) == 1
+            await _read(d, _drain, agent=_agent(), turn="another question", query_text="kafka brokers", out=pieces,
+                        adapter=Provider(partial(d.quarantine, "unrelated")), config=_config(d))
+            assert pieces == ["first ", "second ", "third"]
 
     anyio.run(main)
 
@@ -319,6 +335,276 @@ def test_sections_are_checked_one_by_one(deployment) -> None:
                 Assembler(guard=guard, ontology=object())  # type: ignore[arg-type]
             with pytest.raises(ValueError):
                 Assembler()
+
+    anyio.run(main)
+
+
+# -- what an answer rests on -----------------------------------------------
+
+
+def test_whispers_that_name_something_hidden_stay_queued(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            await d.write("aside", "kafka partitions ASIDE", pipeline_id="side")
+            await _turn(d, "t_secret", "secret")
+            await _turn(d, "t_open", "open")
+
+            def result(**fields: Any) -> dict[str, Any]:
+                return {"payload": {"status": "succeeded", "summary": "done", **fields}, "whisper_type": "result",
+                        "task_id": "t"}
+
+            await _whisper(d, "chunk", **result(result_chunk_ids=["open", "secret"]))
+            await _whisper(d, "foreign", **result(result_chunk_ids=["aside"]))
+            await _whisper(d, "turn", **result(turn_id="t_secret"))
+            await _whisper(d, "turn_ref", ref="r:sub/t_secret")
+            await _whisper(d, "fine", ref="r:sub/t_open")
+            await _whisper(d, "also_fine", **result(result_chunk_ids=["open"], turn_id="t_open"))
+            assert await _whispers(d) == {"chunk", "turn", "turn_ref", "fine", "also_fine"}
+            await d.quarantine("secret")
+            assert await _whispers(d) == {"fine", "also_fine"}
+            assert "secret" not in await _context(d)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("through", ["recent", "whisper", "result"])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_an_answer_is_tied_to_the_sources_of_the_turns_it_was_shown(deployment, kind, through, streamed) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            earlier = await _turn(d, "t_old", "secret")
+            if through == "whisper":
+                await _whisper(d, "w", ref=earlier)
+            elif through == "result":
+                await _whisper(d, "w", {"status": "succeeded", "summary": "SECRET 250", "turn_id": "t_old"},
+                               whisper_type="result", task_id="t")
+            options = {"agent": _agent(recent=[earlier] if through == "recent" else []), "turn": "brokers",
+                       "adapter": Provider(), "config": _config(d), "k": 2 if through == "recent" else 1, "query_text": "known brokers"}
+            if streamed:
+                await _read(d, _drain, out=[], **options)
+            else:
+                await _read(d, api.run, **options)
+            [answer] = [t.turn_id for t in await d.raw("recent_turns", pipeline_id=PIPE, limit=9) if t.turn_id != "t_old"]
+            assert set((await d.raw("get_turn_sources", [answer]))[answer]) == {"secret", "open"}
+            assert await _store(d, "resolve_recent_ref", f"r:sub/{answer}") is not None
+            await d.quarantine("secret")
+            assert await _store(d, "resolve_recent_ref", f"r:sub/{answer}") is None
+
+    anyio.run(main)
+
+
+def test_a_turn_stays_hidden_when_its_source_is_deleted_or_corrected(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            deleted, corrected = await _turn(d, "t_deleted", "secret", "open"), await _turn(d, "t_corrected", "open")
+
+            async def readable(ref: str) -> bool:
+                return await _store(d, "resolve_recent_ref", ref) is not None
+
+            assert await readable(deleted) and await readable(corrected)
+            revision = await d.quarantine("open")
+            await d.write("open", "kafka partitions CORRECTED")
+            await d.release("open", revision)
+            assert "CORRECTED" in await _context(d) and not await readable(corrected)
+
+            deleted = await _turn(d, "t_deleted", "secret", "open")
+            assert await readable(deleted), "posted again with what it rests on now"
+            await d.quarantine("secret")
+            if d.is_async:  # the async store has no forget of its own; this is what the sync one does
+                import psycopg
+
+                with psycopg.connect(d.store.dsn, autocommit=True) as connection:
+                    for table in ("chunks", "turn_chunks"):
+                        connection.execute(
+                            f"DELETE FROM {d.store.schema}.{d.store.table_prefix}{table} WHERE chunk_id='secret'")
+            else:
+                d.store.forget(chunk_ids=["secret"])
+            assert not await readable(deleted)
+            await d.raw("log_turn_record", TurnRecord(
+                turn_id="t_corrected", agent_id="alice", pipeline_id=PIPE, task="t", slot="s", result="other",
+                result_full="other"))
+            assert await d.raw("get_turn_sources", ["t_corrected"]) == {}, "another text, other sources"
+
+    anyio.run(main)
+
+
+def test_a_turn_posted_by_hand_needs_the_sources_of_its_context(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            earlier = await _turn(d, "t_old", "secret")
+            guard = _visibility(d).guard(d.scope())
+            assembler = Assembler(guard=guard, config=_config(d))
+            agent = _agent(recent=[earlier])
+            shown = assembler.assemble(conscious=agent, budget=BudgetContext(), query_text="known brokers", k=2)
+            assert shown.stored_evidence_ids() == ["open"] and set(shown.sources or ()) == {"open", "secret"}
+
+            def post(turn_id: str, **fields: Any) -> bool:
+                response = NCPResponse(content="text", turn_id=turn_id, pipeline_id=PIPE, model="m", input_tokens=1,
+                                       output_tokens=1, cost_usd=0.0, latency_ms=1)
+                assembler.post_turn(conscious=agent, response=response, result_summary="s", result_full="text",
+                                    retrieved_chunk_ids=shown.stored_evidence_ids(), **fields)
+                return guard.store().resolve_recent_ref(f"r:sub/{turn_id}") is not None
+
+            assert not post("unknown")
+            note = SubconsciousChunk(chunk_id="note", layer="semantic", content="a note about it", src="agent_inferred",
+                                     written_by="alice", pipeline_id=PIPE)
+            assert post("known", sources=shown.sources, memory_chunks=[note])
+            assert set(d.store.get_turn_sources(["known"])["known"]) == {"open", "secret", "note"}
+            await d.quarantine("note")
+            assert guard.store().resolve_recent_ref("r:sub/known") is None
+            assert not post("too_late", sources=shown.sources, memory_chunks=[note.model_copy(update={"content": "new"})])
+
+    anyio.run(main)
+
+
+def test_a_memo_is_checked_by_itself(deployment, kind) -> None:
+    """The key of a memo changes with its evidence; this looks only at what ``peek_memo`` does."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            await d.write("keeper", "kafka partitions keeper")
+            memos = {"held": ["open", "secret"], "fine": ["open"], "none": [], "missing": ["open", "nothing"],
+                     "merged": ["copy"], "old": ["former"]}
+            await d.write("copy", "kafka partitions copy")
+            await d.write("former", "kafka partitions former")
+            for name, sources in memos.items():
+                await d.raw("record_memo", signature=name, task="t", chunk_ids=sources, result_summary=name,
+                            output_tokens_est=1)
+
+            async def usable() -> set[str]:
+                return {name for name in memos if await _store(d, "peek_memo", name) is not None}
+
+            assert await usable() == {"held", "fine", "merged", "old"}
+            await d.quarantine("secret")
+            await _merge(d, "copy", "keeper")
+            await d.write("latest", "kafka partitions latest", supersedes="former")
+            await d.raw("supersede", "former", "latest")
+            assert await usable() == {"fine"}
+
+    anyio.run(main)
+
+
+def test_memos_differ_by_principal_and_by_filter(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            # The same agent, twice.
+            d.directory.grant("team", Principal("second", "alice", frozenset({PIPE}), frozenset()))
+            narrow = AccessFilter(min_trust=0.1)
+            provider = Provider()
+            guards = [_visibility(d).guard(d.scope()), _visibility(d).guard(d.scope("second")),
+                      _visibility(d).guard(d.scope(), access_filter=narrow)]
+            for calls, guard in enumerate(guards, 1):
+                for _ in range(2):
+                    await _read(d, api.run, agent=_agent(), turn=QUERY, adapter=provider, guard=guard, config=_config(d))
+                assert len(provider.contexts) == calls
+
+    anyio.run(main)
+
+
+def test_a_context_is_assembled_again_if_a_hold_comes_in_between(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.write("third", "kafka partitions THIRD thing")
+            real = Assembler._assemble
+            holds = ["secret"]
+
+            def assemble(self: Any, **kwargs: Any) -> Any:
+                result = real(self, **kwargs)
+                result.evicted_high_relevance.append(("third", 0.9))
+                if holds:
+                    anyio.from_thread.run(d.quarantine, holds.pop(0))
+                return result
+
+            monkeypatch.setattr(Assembler, "_assemble", assemble)
+            assert "SECRET" not in await _context(d)
+            holds.extend(["open", "third"])
+            with pytest.raises(ReadInterrupted):
+                await _context(d)
+
+            def whole(*, guard: Any) -> Any:
+                return Assembler(guard=guard, config=_config(d)).assemble(
+                    conscious=_agent(), budget=BudgetContext(), query_text=QUERY)
+
+            assert (await _read(d, whole)).evicted_high_relevance == [], "nor is a held chunk named as left out"
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_memo_hit_is_checked_again_before_it_is_delivered(deployment, monkeypatch, streamed) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await _run(d, Provider())
+            real = ProtectedStore.peek_memo
+
+            def peek(self: Any, signature: str) -> Any:
+                memo = real(self, signature)
+                if memo is not None:
+                    anyio.from_thread.run(d.quarantine, "secret")
+                return memo
+
+            monkeypatch.setattr(ProtectedStore, "peek_memo", peek)
+            pieces: list[str] = []
+            if streamed:
+                with pytest.raises(ReadInterrupted):
+                    await _stream(d, Provider(), pieces)
+                assert pieces == []
+            else:
+                assert "SECRET" not in (await _run(d, Provider())).content
+
+    anyio.run(main)
+
+
+def test_a_discarded_call_is_billed_whatever_ended_it(deployment, tmp_path: Path) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+
+            async def lose() -> None:
+                os.replace(d.state.path, tmp_path / "away.db")
+
+            async def revoke() -> None:
+                d.directory.revoke("team", "alice")
+
+            for step, error in ((lose, VisibilityUnavailable), (revoke, AccessDenied)):
+                before = d.store.cost_summary(pipeline_id=PIPE)
+                with pytest.raises(error):
+                    await _run(d, Provider(step), turn=f"kafka partitions {step.__name__}")
+                assert d.store.cost_summary(pipeline_id=PIPE) != before
+                if step is lose:
+                    os.replace(tmp_path / "away.db", d.state.path)
+
+    anyio.run(main)
+
+
+def test_a_principal_without_an_agent_is_its_own_agent(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            d.directory.grant("team", Principal("service", None, None, frozenset()))
+            assert "OPENLY" in await _context(d, "service")
+            guard = _visibility(d).guard(d.scope("service"))
+            with pytest.raises(AccessDenied):
+                await _read(d, api.get_context, agent=_agent("bob"), guard=guard, config=_config(d))
+
+    anyio.run(main)
+
+
+def test_findings_keep_to_a_narrower_filter(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.quarantine("secret")
+            visibility = _visibility(d)
+            assert [f.cause_id for f in visibility.guard(d.scope("rita")).findings().items] == ["secret"]
+            assert visibility.guard(d.scope("rita"), access_filter=AccessFilter(min_trust=0.95)).findings().items == ()
 
     anyio.run(main)
 
@@ -406,8 +692,10 @@ def test_open_holds_are_debt_for_reviewers_only(deployment, kind) -> None:
             await d.release("secret", revision)
             assert not [i for i in await debt("rita") if i.category == "open_hold"], "closing it removes it"
             with pytest.raises(PolicyContextError):
-                rank_issues(await _snapshot(d, "rita"), findings=type(await _read_findings(
-                    d, _visibility(d).guard(d.scope("rita"))))("elsewhere"))
+                rank_issues(await _snapshot(d, "rita"), findings=Findings("elsewhere", "rita"))
+            for_rita = await _read_findings(d, _visibility(d).guard(d.scope("rita")))
+            with pytest.raises(PolicyContextError):
+                rank_issues(await _snapshot(d, "bob"), findings=for_rita)
 
     anyio.run(main)
 
@@ -458,7 +746,8 @@ def _record(chunks: list[SubconsciousChunk], principal: str | None = "alice") ->
                          access_filter=AccessFilter(allowed_src=frozenset({"tool_result", "synthesis", "user_verified"})))
     return RetrievalTraceWrapper(scope).capture(
         turn_id="t1", task_id="task", task_class="analysis", model_family="m", budget_tokens=1000,
-        candidates=chunks, selected_ids=["base"], stage_reasons={"candidate": ("rank", "below_cutoff")})
+        candidates=chunks, selected_ids=["base"], stage_reasons={"candidate": ("rank", "below_cutoff")},
+        with_revisions=True)
 
 
 def test_replay_needs_current_authorization(deployment, kind) -> None:
@@ -517,12 +806,20 @@ def test_replay_needs_current_authorization(deployment, kind) -> None:
                 assert calls == 0 and not refused.claimed_saving, reason
                 assert refused.reasons == ("replay_not_authorized",) and refused.avoided_tokens_estimate is None, reason
 
+            # The same chunk with another text is not what the turn saw.
+            await d.write("candidate", "kafka partitions rewritten", base_trust=0.9)
+            assert (await replay())[1] == 0
+            await d.write("candidate", "kafka partitions candidate", base_trust=0.9)
+            assert (await replay())[1] == 2
+            unversioned = turn.model_copy(update={"revisions": None})
+            assert (await replay(unversioned, trace=unversioned.trace_digest()))[1] == 0
+
             # What the turn did not depend on does not matter.
             await d.quarantine("bystander")
             assert (await replay())[0].claimed_saving
             # Revoked during the replay: the calls were made, but nothing is claimed.
-            late, calls = await replay(runner=Runner(partial(d.quarantine, "base", revision=2)))
-            assert calls == 2 and not late.claimed_saving and late.reasons == ("replay_not_authorized",)
+            late, calls = await replay(runner=Runner(partial(d.quarantine, "base", revision=2)), seed=list(range(20)))
+            assert calls == 1 and not late.claimed_saving and late.reasons == ("replay_not_authorized",)
             with pytest.raises(ValueError):
                 await replay(reauthorized_selections=turn.selections)
 
@@ -579,6 +876,10 @@ def test_cached_reports_are_checked_when_they_are_read(deployment) -> None:
             put("open")
             await d.write("open", "kafka partitions CHANGED")
             assert cache.get("k", scope, guard=alice) is None
+            put("open")
+            await d.write("newer", "kafka partitions NEWER", supersedes="open")
+            await d.raw("supersede", "open", "newer")
+            assert cache.get("k", scope, guard=alice) is None, "no longer current"
             put("secret")
             recheck_access_before_export(scope=scope, exported_ids=["secret"], guard=alice)
             await d.quarantine("secret")

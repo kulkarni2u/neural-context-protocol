@@ -360,6 +360,8 @@ def rank_issues(
     if findings is not None:
         if findings.pipeline_id != snapshot.scope_id and findings.pipeline_id not in (snapshot.visible_pipelines or ()):
             raise PolicyContextError("findings and snapshot belong to different pipelines")
+        if findings.principal != snapshot.principal_id:
+            raise PolicyContextError("findings and snapshot belong to different principals")
         for found in findings.items:
             held = found.kind == "open_hold"
             _record(

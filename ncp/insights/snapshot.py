@@ -1313,7 +1313,8 @@ class AccessCheckedCache:
 def _unchanged(guard: ReadGuard, revisions: Mapping[str, str]) -> bool:
     readable = guard.resolve(revisions)
     return all(
-        source_id in readable and readable.records[source_id].revision == revision
+        source_id in readable and not readable.records[source_id].stale
+        and readable.records[source_id].revision == revision
         for source_id, revision in revisions.items()
     )
 

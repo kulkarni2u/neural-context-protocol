@@ -5,7 +5,7 @@ Implements the normative 7-step assembly sequence from NCP spec §6.1.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -58,6 +58,9 @@ class AssemblyResult:
     fanin_dropped_malformed_count: int = 0
     # chunk_id -> EvidenceSource for every chunk in ``chunks`` (post-trim).
     evidence_sources: dict[str, str] = field(default_factory=dict)
+    # Only with a read guard: ``{chunk_id: revision}`` of everything the context
+    # rests on, sources of earlier turns included. Pass it on to ``post_turn``.
+    sources: dict[str, str] | None = None
     # Opt-in ontology enrichment (``None`` unless an enricher ran). Graph path
     # statements cite evidence chunk ids but are not stored chunks, so they
     # never enter ``chunks`` / ``stored_evidence_ids`` (no false outcome credit).
@@ -597,7 +600,10 @@ class Assembler:
             return once()
         for _ in range(2):
             result = once()
-            if self._protected.still_readable(result):
+            result.sources = self._protected.sources_of(result)
+            if result.sources is not None:
+                named = self._protected.readable_ids(chunk_id for chunk_id, _ in result.evicted_high_relevance)
+                result.evicted_high_relevance = [e for e in result.evicted_high_relevance if e[0] in named]
                 return result
         from ncp.integration.reads import ReadInterrupted
 
@@ -909,6 +915,7 @@ class Assembler:
             conscious_tokens=result.conscious_tokens,
             conscious_truncated=result.conscious_truncated,
             delivered_hashes=delivered_hashes_for(chunks),
+            sources=result.sources,
         )
 
     def apply_post_middleware(self, text: str) -> str:
@@ -928,7 +935,14 @@ class Assembler:
         memory_chunks: list[SubconsciousChunk] | None = None,
         ack_whisper_ids: list[str] | None = None,
         retrieved_chunk_ids: list[str] | None = None,
+        sources: Mapping[str, str] | None = None,
     ) -> TurnRecord:
+        """Record a finished turn.
+
+        With a read guard, ``sources`` is ``AssemblyResult.sources`` of the
+        context the turn was given. Without it the turn is stored, but no
+        guarded read shows it, because what it rests on is not known.
+        """
         record = TurnRecord(
             turn_id=response.turn_id,
             agent_id=conscious.agent_id,
@@ -970,6 +984,9 @@ class Assembler:
                 link(record.turn_id, written_chunk_ids, relation="wrote")
             if retrieved_chunk_ids:
                 link(record.turn_id, retrieved_chunk_ids, relation="retrieved")
+        if self._protected is not None and sources is not None:
+            self._protected.record_sources(
+                record.turn_id, sources, [*written_chunk_ids, *(retrieved_chunk_ids or ())])
 
         return record
 

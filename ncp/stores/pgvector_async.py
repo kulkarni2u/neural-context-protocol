@@ -19,7 +19,7 @@ import logging
 import math
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator
@@ -36,8 +36,10 @@ from ncp.stores.base import (
     NCPStoreError,
     NCPStoreUnavailableError,
     _validate_turn_chunk_relation,
+    complete_turn_sources,
     merge_outcome_chunk_rows,
     resolve_gc_limits,
+    turn_source_rows,
 )
 from ncp.stores import overview_sql, task_sql
 from ncp.stores.overview_facts import INBOX_MIN_CONFIDENCE, inbox_counts, live_whispers, newest_results, whisper_activity
@@ -52,6 +54,7 @@ from ncp.stores.graph import (
 )
 from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
 from ncp.stores.pgvector import (
+    _DROP_TURN_SOURCES,
     DEFAULT_RETRIEVAL_POLICY,
     PGVECTOR_SCHEMA_TEMPLATE,
     PgvectorStore,
@@ -1381,6 +1384,8 @@ class AsyncPgvectorStore(BaseStore):
         """Persist a turn record using native async DB I/O."""
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
+                # They belong to the text this replaces.
+                await cur.execute(self._sql(_DROP_TURN_SOURCES), (record.turn_id,))
                 await cur.execute(
                     self._sql(
                         """
@@ -2428,21 +2433,32 @@ class AsyncPgvectorStore(BaseStore):
                     created += max(0, cur.rowcount)
         return created
 
-    async def async_get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+    async def async_link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        now = time.time()
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(self._sql(_DROP_TURN_SOURCES), (turn_id,))
+                for chunk_id, relation in turn_source_rows(revisions):
+                    await cur.execute(
+                        self._sql(
+                            "INSERT INTO {schema}.{prefix}turn_chunks (turn_id, chunk_id, relation, created_at)"
+                            " VALUES (%s, %s, %s, %s)"
+                        ),
+                        (turn_id, chunk_id, relation, now),
+                    )
+
+    async def async_get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     self._sql(
-                        "SELECT DISTINCT turn_id, chunk_id FROM {schema}.{prefix}turn_chunks"
-                        " WHERE turn_id = ANY(%s) ORDER BY turn_id, chunk_id"
+                        "SELECT turn_id, chunk_id, relation FROM {schema}.{prefix}turn_chunks"
+                        " WHERE turn_id = ANY(%s) AND relation LIKE %s ORDER BY turn_id, chunk_id"
                     ),
-                    (list(turn_ids),),
+                    (list(turn_ids), "source:%"),
                 )
                 rows = await self._afetchall(cur)
-        found: dict[str, list[str]] = {}
-        for row in rows:
-            found.setdefault(str(row["turn_id"]), []).append(str(row["chunk_id"]))
-        return found
+        return complete_turn_sources((row["turn_id"], row["chunk_id"], row["relation"]) for row in rows)
 
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Persist a task outcome via native async DB I/O."""
@@ -2452,7 +2468,8 @@ class AsyncPgvectorStore(BaseStore):
                 async with conn.cursor() as cur:
                     await cur.execute(
                         self._sql(
-                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks WHERE turn_id = %s"
+                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks"
+                            " WHERE turn_id = %s AND relation IN ('wrote', 'retrieved')"
                             " ORDER BY CASE relation WHEN 'wrote' THEN 0 ELSE 1 END, created_at, chunk_id"
                         ),
                         (outcome.turn_id,),

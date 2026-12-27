@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from dataclasses import dataclass
 from functools import partial
@@ -740,6 +741,7 @@ def stream(
     if started.memo is not None:
         # Memo hit: synthesize a single-chunk "stream" from the cached content
         # instead of calling the provider.
+        started.finish()
         content = str(started.memo["result_summary"])
         yield content
         response = started.memo_response()
@@ -793,16 +795,16 @@ class _Turn:
         return _finish_turn(
             assembler=self.assembler, assembly=self.assembly, agent=self.agent, turn=self.turn, content=content,
             response=response, memo=self.memo, memo_signature=self.memo_signature, policy_block=self.policy_block,
-            protected=self.protected,
+            guarded=self.protected is not None,
         )
 
     def log_interrupted(self, exc: Exception, content: str) -> None:
         """The provider was called, so its cost counts even though the answer is thrown away."""
         if self.protected is None:
             return
-        from ncp.integration.reads import ReadInterrupted
+        from ncp.consistency.errors import ConsistencyError
 
-        if isinstance(exc, ReadInterrupted):
+        if isinstance(exc, ConsistencyError):  # also if access or the sidecar is gone
             self.assembler.store.log_cost(agent_id=self.agent.agent_id, response=self.response(content))
 
 
@@ -847,7 +849,7 @@ def _begin_turn(
     )
     memo_signature = _memo_signature(
         resolved_config, agent, turn, adapter, assembly, policy,
-        boundary=None if guard is None else guard.boundary().identity,
+        boundary=None if guard is None else _guarded_boundary(guard, assembly),
     )
     memo = _usable_memo(
         assembler.store,
@@ -862,7 +864,7 @@ def _begin_turn(
 
         protected = guard.store()
         agent = protected.check_agent(agent)
-        emission = Emission(protected, assembly)
+        emission = Emission(protected, assembly, assembly.sources)
         check = emission.check
 
         def finish() -> None:
@@ -877,12 +879,19 @@ def _begin_turn(
     )
 
 
+def _guarded_boundary(guard: ReadGuard, assembly: AssemblyResult) -> str:
+    """Whose memo it is, and every source in its revision, those of earlier turns included."""
+    sources = json.dumps(sorted((assembly.sources or {}).items()))
+    return f"{guard.boundary().identity}:{sha256(sources.encode('utf-8')).hexdigest()}"
+
+
 def _nothing() -> None:
     """Nothing to check without a guard."""
 
 
 def _run_turn(started: _Turn) -> NCPResponse:
     if started.memo is not None:
+        started.finish()
         return started.record(str(started.memo["result_summary"]), started.memo_response())
     _reset_usage(started.adapter)
     content = started.adapter.call(started.assembly.context, started.turn)
@@ -952,18 +961,16 @@ def _finish_turn(
     memo: dict[str, object] | None,
     memo_signature: str | None,
     policy_block: dict[str, object] | None = None,
-    protected: ProtectedStore | None = None,
+    guarded: bool = False,
 ) -> NCPResponse:
     """Shared run/stream tail: attribute evidence, memoize, and post the turn."""
     evidence = _attribute_evidence(assembly, memo, memo_signature)
     response = response.model_copy(update={"evidence": evidence, "context_policy": policy_block})
-    sources: list[str] = evidence.chunk_ids
-    if protected is not None:
-        # A later protected read of this answer checks everything it rests on,
-        # the sources of earlier turns in the context included. One without
-        # sources could not be checked, so it is not kept for reuse.
-        sources = (protected.sources_of(assembly) if memo is None else evidence.memo_chunk_ids) or []
-    if memo is None and memo_signature and (protected is None or sources):
+    # A later protected read of this answer checks everything it rests on, the
+    # sources of earlier turns in the context included. One without sources
+    # could not be checked, so it is not kept for reuse.
+    sources = list(assembly.sources or ()) if guarded else evidence.chunk_ids
+    if memo is None and memo_signature and (sources or not guarded):
         assembler.store.record_memo(
             signature=memo_signature,
             task=turn,
@@ -976,7 +983,8 @@ def _finish_turn(
         response=response,
         result_summary=content.splitlines()[0] if content else "",
         result_full=content,
-        retrieved_chunk_ids=sources or None,
+        retrieved_chunk_ids=evidence.chunk_ids or None,
+        sources=assembly.sources,
         # Reached only after the adapter returned (or the stream completed),
         # so a failed or abandoned request leaves its whispers pending.
         ack_whisper_ids=evidence.whisper_ids or None,

@@ -433,9 +433,9 @@ class ReadGuard:
     def boundary(self) -> Boundary:
         return self.visibility.boundary(self.scope, access_filter=self.access_filter)
 
-    def agent_id(self) -> str | None:
-        """The agent this principal acts as; None if it is not tied to one."""
-        return authorize(self.visibility.directory, self.scope).principal.agent_id
+    def agent_id(self) -> str:
+        """The agent this principal acts as: its own name if it is not tied to one."""
+        return authorize(self.visibility.directory, self.scope).agent_id
 
     def held_ids(self) -> set[str]:
         """Internal: every id that is held in this scope."""
@@ -463,7 +463,7 @@ class ReadGuard:
         """Open holds and unresolved impacts this principal may know of, for ``rank_issues``."""
         from ncp.integration.findings import load_findings
 
-        return load_findings(self.visibility, self.scope)
+        return load_findings(self)
 
     def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
         return self.visibility.validate(self.scope, task_id, revision)

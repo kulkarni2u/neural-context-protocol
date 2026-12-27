@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from functools import partial
 import time
 from typing import Any
@@ -39,6 +39,27 @@ def _validate_turn_chunk_relation(relation: str) -> str:
             f"invalid turn-chunk relation {relation!r}; expected one of {sorted(TURN_CHUNK_RELATIONS)}"
         )
     return relation
+
+
+# A turn's complete sources are kept next to its links, one row each, with relation
+# "source:<how many>:<revision>". If one is deleted later, the others no longer add up.
+SOURCE_RELATION = "source:"
+
+
+def turn_source_rows(revisions: Mapping[str, str]) -> list[tuple[str, str]]:
+    """``(chunk_id, relation)`` rows for all sources of one turn."""
+    return [(chunk_id, f"{SOURCE_RELATION}{len(revisions)}:{revision}") for chunk_id, revision in revisions.items()]
+
+
+def complete_turn_sources(rows: Iterable[tuple[str, str, str]]) -> dict[str, dict[str, str]]:
+    """``{turn_id: {chunk_id: revision}}`` from ``(turn_id, chunk_id, relation)``, only where no row is missing."""
+    found: dict[str, dict[str, str]] = {}
+    counts: dict[str, set[str]] = {}
+    for turn_id, chunk_id, relation in rows:
+        count, _, revision = relation.removeprefix(SOURCE_RELATION).partition(":")
+        found.setdefault(turn_id, {})[chunk_id] = revision
+        counts.setdefault(turn_id, set()).add(count)
+    return {turn_id: sources for turn_id, sources in found.items() if counts[turn_id] == {str(len(sources))}}
 
 
 def merge_outcome_chunk_rows(*row_groups: Sequence[object]) -> list[str]:
@@ -333,17 +354,29 @@ class BaseStore(ABC):
         """Asynchronously link chunks to a turn."""
         return await anyio.to_thread.run_sync(partial(self.link_turn_chunks, turn_id, chunk_ids, relation=relation))
 
-    def get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
-        """Chunks linked to each turn, in either relation. A turn without links is not in the result.
+    def link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        """Record everything a turn's text rests on: ``{chunk_id: revision}``, complete, in one step.
 
-        Backends that do not implement this return nothing, which callers must
-        read as "unknown", never as "this turn used no chunk".
+        It replaces what was recorded before, and so does ``log_turn_record``
+        with nothing. Outcomes do not credit these rows; that is what
+        ``link_turn_chunks`` is for.
+        """
+
+    async def async_link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        """Asynchronously record the sources of a turn."""
+        await anyio.to_thread.run_sync(self.link_turn_sources, turn_id, revisions)
+
+    def get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        """What ``link_turn_sources`` recorded, per turn.
+
+        A turn is missing if nothing was recorded, or if one of its sources
+        was deleted since. Read that as "unknown", never as "no source".
         """
         return {}
 
-    async def async_get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
-        """Asynchronously read the chunks linked to each turn."""
-        return await anyio.to_thread.run_sync(self.get_turn_chunks, turn_ids)
+    async def async_get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        """Asynchronously read the recorded sources of turns."""
+        return await anyio.to_thread.run_sync(self.get_turn_sources, turn_ids)
 
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Asynchronously record a task outcome."""

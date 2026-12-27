@@ -11,7 +11,7 @@ Writes go to the store unchanged. They follow NCP's own rules.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -32,7 +32,7 @@ _MAX_WHISPERS = 200
 _TURN_REF = "r:sub/"
 
 _WRITES = frozenset({
-    "acknowledge_whispers", "link_turn_chunks", "log_conscious", "log_cost", "log_drift_history", "log_turn_record",
+    "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost", "log_drift_history", "log_turn_record",
     "record_memo", "record_memo_hit", "record_memo_miss", "write",
 })
 # Reads that name no chunk.
@@ -111,13 +111,20 @@ def chunk_references(chunk: SubconsciousChunk) -> list[str]:
     return [reference_head(ref) for ref in refs if ref]
 
 
-def whisper_references(whisper: Whisper) -> list[str]:
-    """Chunk ids a whisper names in a field meant for them. Its text is not searched."""
-    payload = whisper.payload
-    results = payload.get("result_chunk_ids") if isinstance(payload, dict) else getattr(
-        payload, "result_chunk_ids", None)
-    refs = [whisper.ref, whisper.dissent_target, *(results if isinstance(results, list) else ())]
-    return [reference_head(ref) for ref in refs if isinstance(ref, str) and ref and not ref.startswith(_TURN_REF)]
+def whisper_references(whisper: Whisper) -> tuple[list[str], list[str]]:
+    """Ids of the chunks and of the turns a whisper names in a field meant for them. Its text is not searched."""
+    payload: Any = whisper.payload  # always text; a result is a JSON object
+    try:
+        payload = json.loads(payload) if isinstance(payload, str) and payload.lstrip().startswith("{") else {}
+    except ValueError:
+        payload = {}
+    results, turn_id = payload.get("result_chunk_ids"), payload.get("turn_id")
+    refs = [r for r in (whisper.ref, whisper.dissent_target, *(results if isinstance(results, list) else ()))
+            if isinstance(r, str) and r]
+    turns = [r.removeprefix(_TURN_REF) for r in refs if r.startswith(_TURN_REF)]
+    if isinstance(turn_id, str) and turn_id:
+        turns.append(turn_id.removeprefix(_TURN_REF))
+    return [reference_head(r) for r in refs if not r.startswith(_TURN_REF)], turns
 
 
 class Shown(Protocol):
@@ -191,34 +198,53 @@ class ProtectedStore:
     def resolve_recent_ref(self, ref: str) -> TurnRecord | None:
         """An earlier turn's result, if it is from this pipeline and everything it rests on may be read.
 
-        Its text may repeat its sources. A turn that names no source cannot be
-        checked and is left out too.
+        Its text may repeat its sources. So each has to be readable in the
+        revision the turn saw: a corrected chunk does not bring back a turn
+        made from the old text. A turn without a complete list of sources
+        cannot be checked and is left out too.
         """
         record: TurnRecord | None = self._store.resolve_recent_ref(ref)
         if record is None or record.pipeline_id != self.guard.scope.pipeline_id:
             return None
-        return record if self._turns_readable([record.turn_id]) else None
+        return None if self._turn_sources([record.turn_id]) is None else record
 
-    def turn_sources(self, turn_ids: Iterable[str]) -> list[str] | None:
-        """Ids of the chunks these turns read or wrote, or None if one of them names none."""
+    def record_sources(self, turn_id: str, sources: Mapping[str, str], also: Iterable[str] = ()) -> None:
+        """Record what a turn rests on: ``sources`` and the ids in ``also``.
+
+        If one of these cannot be read any more nothing is recorded, and the
+        turn stays unreadable.
+        """
+        revisions = dict(sources)
+        added = [chunk_id for chunk_id in also if chunk_id not in revisions]
+        try:
+            readable = self.guard.resolve(added)
+        except ConsistencyError:
+            return  # The answer has been checked and is delivered. Later turns cannot use it.
+        if all(chunk_id in readable for chunk_id in added):
+            revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in added)
+            self._store.link_turn_sources(turn_id, revisions)
+
+    def _turn_sources(self, turn_ids: Iterable[str]) -> dict[str, str] | None:
+        """``{chunk_id: revision}`` of all chunks these turns rest on; None if one is unknown, changed or hidden."""
         wanted = list(dict.fromkeys(turn_ids))
-        linked = self._store.get_turn_chunks(wanted) if wanted else {}
-        if any(not linked.get(turn_id) for turn_id in wanted):
+        if not wanted:
+            return {}
+        recorded: dict[str, dict[str, str]] = self._store.get_turn_sources(wanted)
+        if any(not recorded.get(turn_id) for turn_id in wanted):
             return None
-        return list(dict.fromkeys(chunk_id for turn_id in wanted for chunk_id in linked[turn_id]))
-
-    def _turns_readable(self, turn_ids: Iterable[str]) -> bool:
-        sources = self.turn_sources(turn_ids)
-        if sources is None:
-            return False
+        sources = {chunk_id: revision for turn_id in wanted for chunk_id, revision in recorded[turn_id].items()}
         readable = self.guard.resolve(sources)
-        return all(source in readable for source in sources)
+        for turn_id in wanted:
+            for chunk_id, revision in recorded[turn_id].items():
+                if chunk_id not in readable or _revision(readable, chunk_id) != revision:
+                    return None
+        return sources
 
     # -- whispers --------------------------------------------------------
 
     def peek_whispers(self, *, agent_id: str, pipeline_id: str | None = None, max_items: int = 3,
                       **options: Any) -> list[Whisper]:
-        """Pending whispers, without those that name a chunk the caller may not read. They stay queued."""
+        """Pending whispers, without those that name a chunk or turn the caller may not read. They stay queued."""
         self._require_agent(agent_id)
         self._require_pipeline(pipeline_id)
         wanted = max_items
@@ -231,10 +257,9 @@ class ProtectedStore:
             wanted = min(_MAX_WHISPERS, wanted * 4)
 
     def _whisper_readable(self, whisper: Whisper) -> bool:
-        if whisper.ref and whisper.ref.startswith(_TURN_REF):
-            if self.resolve_recent_ref(whisper.ref) is None:
-                return False
-        named = whisper_references(whisper)
+        named, turns = whisper_references(whisper)
+        if any(self.resolve_recent_ref(_TURN_REF + turn_id) is None for turn_id in turns):
+            return False
         readable = self.guard.resolve(named)
         return all(readable.may_name(reference) for reference in named)
 
@@ -270,32 +295,32 @@ class ProtectedStore:
         self._require_pipeline(agent.pipeline_id)
         return agent
 
-    def sources_of(self, shown: Shown) -> list[str] | None:
-        """Every stored chunk an answer to this context can rest on; None if that is not known."""
-        turns = [c.chunk_id.removeprefix("recent_") for c in shown.chunks
-                 if shown.evidence_sources.get(c.chunk_id) == "recent_ref"]
-        earlier = self.turn_sources(turns)
-        if earlier is None:
-            return None
+    def sources_of(self, shown: Shown) -> dict[str, str] | None:
+        """``{chunk_id: revision}`` of every stored chunk an answer to this context can rest on.
+
+        None if anything the context shows may not be read any more.
+        """
         from ncp.assembler import stored_evidence_ids
 
-        named = [ref for whisper in shown.whispers for ref in whisper_references(whisper)]
-        known = self.guard.resolve(named)
+        turns = [c.chunk_id.removeprefix("recent_") for c in shown.chunks
+                 if shown.evidence_sources.get(c.chunk_id) == "recent_ref"]
+        named: list[str] = []
+        for whisper in shown.whispers:
+            chunk_ids, turn_ids = whisper_references(whisper)
+            named += chunk_ids
+            turns += turn_ids
+        earlier = self._turn_sources(turns)
         stored = stored_evidence_ids(shown.chunks, shown.evidence_sources)
-        return list(dict.fromkeys([*stored, *earlier, *(i for i in named if i in known)]))
+        readable = self.guard.resolve([*stored, *named])
+        if earlier is None or any(i not in readable for i in stored) or any(not readable.may_name(i) for i in named):
+            return None
+        return {**{i: _revision(readable, i) for i in (*stored, *named) if i in readable}, **earlier}
 
-    def still_readable(self, shown: Shown) -> bool:
-        """Whether everything in an assembled context may still be read."""
-        sources = self.sources_of(shown)
-        if sources is None:
-            return False
-        readable = self.guard.resolve(sources)
-        return all(source in readable for source in sources) and all(
-            self._whisper_readable(whisper) for whisper in shown.whispers)
+    def readable_ids(self, chunk_ids: Iterable[str]) -> set[str]:
+        return set(self.guard.resolve(chunk_ids).records)
 
     def _require_agent(self, agent_id: str) -> None:
-        own = self.guard.agent_id()
-        if own is not None and agent_id != own:
+        if agent_id != self.guard.agent_id():
             raise AccessDenied("agent_id does not match the guard")
 
     def _require_pipeline(self, pipeline_id: str | None) -> None:
@@ -303,18 +328,24 @@ class ProtectedStore:
             raise PolicyContextError("pipeline_id does not match the guard")
 
 
+def _revision(readable: Resolution, chunk_id: str) -> str:
+    return readable.records[chunk_id].revision.rpartition("@")[2]
+
+
 class Emission:
     """Whether an answer may go on being delivered.
 
     ``check`` is cheap and runs before each piece: it compares the principal's
     grant and the set of held ids. Only if one of them changed are the sources
-    of the answer resolved again. ``finish`` always does.
+    of the answer resolved again. ``finish`` always does, and also notices a
+    source that was rewritten.
     """
 
-    def __init__(self, store: ProtectedStore, shown: Shown) -> None:
+    def __init__(self, store: ProtectedStore, shown: Shown, sources: Mapping[str, str] | None = None) -> None:
         self._store = store
         self._shown = shown
         self._seen = store.guard.state()
+        self._sources = store.sources_of(shown) if sources is None else sources
         self.finish()
 
     def check(self) -> None:
@@ -324,5 +355,5 @@ class Emission:
             self._seen = now
 
     def finish(self) -> None:
-        if not self._store.still_readable(self._shown):
+        if self._sources is None or self._store.sources_of(self._shown) != self._sources:
             raise ReadInterrupted()
