@@ -71,7 +71,8 @@ In a guarded snapshot:
 - the same marker is added to a chunk with an unreadable ancestor at any
   distance, and replaces metadata (`claim_id`, `source_event`, `key`,
   `provider`, `revision`, `value_digest`) that is the id of an unreadable chunk;
-- `limit` and `search_complete` count readable chunks only;
+- `limit` and `search_complete` count readable chunks and outcomes only.
+  Outcomes are looked for among the newest 2,000 of the store;
 - arguments that narrow the request (`access_filter`, `visible_pipelines`) count
   the same way: what they leave out is unreadable for this snapshot, so it is not
   named as a source, an objection, a task result or in an outcome either;

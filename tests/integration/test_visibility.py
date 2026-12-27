@@ -28,7 +28,7 @@ from ncp.insights.models import PolicyContextError, Snapshot
 from ncp.insights.snapshot import UNRESOLVED_REFERENCE, capture_snapshot_async, capture_snapshot_sync
 from ncp.integration import AsyncVisibility, Visibility, VisibilityUnavailable, bind_sidecar, store_identity
 from ncp.integration.visibility import MAX_LINKS, Facts, Reason, decide, intersect_filters
-from ncp.types import OutcomeRecord, SubconsciousChunk, TaskRecord
+from ncp.types import ChunkEdge, OutcomeRecord, SubconsciousChunk, TaskRecord
 
 PIPE = "pipe"
 
@@ -447,6 +447,114 @@ def test_a_stricter_request_leaves_no_trace_of_what_it_excludes(deployment, kind
             assert full["strong"].parent_ids == ("weak",) and full["disputed"].contradicted_by == ("weak",)
             assert [t.affected_ids for t in (await _snapshot(d)).tasks] == [("disputed", "weak")]
             assert '"weak"' in report(await _snapshot(d))
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("hide", ["filter", "hold"])
+def test_hidden_items_do_not_push_out_readable_ones(deployment, kind, hide) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            for n, name in enumerate(("claim", "other", "objector")):
+                await d.write(name, f"text of {name}", conditions=[f"source_event:e{n}"])
+            await d.edge("objector", "claim", "contradicts")
+            await _outcome(d, "good", "claim")
+            await d.write("hidden", "hidden", base_trust=0.1)
+            copies = [await d.write(f"copy{n}", f"hidden {n}", base_trust=0.1, raw_ref="hidden") for n in range(8)]
+            # More, and newer, than any bounded read of a snapshot takes.
+            await d.raw("add_chunk_edges", [
+                ChunkEdge(src_chunk_id=c, dst_chunk_id="claim", edge_type="contradicts", edge_id=f"{c}_{n}")
+                for n in range(30) for c in copies])
+            for n in range(5):
+                await _outcome(d, f"bad{n}", "hidden")
+            if hide == "hold":
+                await d.quarantine("hidden")
+            strict = AccessFilter(min_trust=0.5) if hide == "filter" else None
+            seen = await _snapshot(d, access_filter=strict, limit=3)
+            assert {o.id: o for o in seen.observations}["claim"].contradicted_by == ("objector",)
+            assert assess_support("c", ["claim", "other"], seen).status == "CONTESTED"
+            assert [o.outcome_id for o in seen.outcomes] == ["good"] and seen.search_complete
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("change", ["delete", "touch", "always"])
+def test_a_listing_that_shifts_between_two_pages_is_started_again(deployment, monkeypatch, change) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            await d.write("last", "on the second page")
+            for n in range(205):
+                await d.write(f"n{n:03d}", f"fact {n}")
+            real, pages = d.store.list_chunks, []
+
+            def listing(**kwargs: Any) -> Any:
+                page = real(**kwargs)
+                pages.append(kwargs["offset"])
+                if change == "touch" and len(pages) == 1:
+                    page["chunks"][0] = {"chunk_id": "n004"}  # stands for: moved to the front since
+                elif change != "touch" and kwargs["offset"] == 0 and (change == "always" or len(pages) == 1):
+                    d.store.tombstone(page["chunks"][0]["chunk_id"])
+                return page
+
+            monkeypatch.setattr(d.store, "list_chunks", listing)
+            seen = await _snapshot(d)
+            if change == "always":
+                assert not seen.search_complete and seen.search_reasons == ("bounded_chunk_scan",)
+            else:
+                assert "last" in _ids(seen) and seen.search_complete and pages.count(0) == 2
+
+    anyio.run(main)
+
+
+def test_a_chunk_left_out_for_its_long_chain_makes_the_snapshot_incomplete(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("claim", "claim")
+            await d.write("c0", "x", pipeline_id="elsewhere")
+            for n in range(1, MAX_LINKS + 2):
+                await d.write(f"c{n}", f"x{n}", raw_ref=f"c{n - 1}", pipeline_id="elsewhere")
+            await d.write("objector", "I object", raw_ref=f"c{MAX_LINKS + 1}")
+            seen = await _snapshot(d)
+            assert _ids(seen) == ["claim"]
+            assert not seen.search_complete and seen.search_reasons == ("unresolved_references",)
+
+    anyio.run(main)
+
+
+def test_a_held_seed_looks_like_a_missing_one_whatever_is_behind_it(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("p0", "x")
+            for n in range(1, 70):
+                await d.write(f"p{n}", f"x{n}", source_refs=[f"p{n - 1}"])
+            await d.write("top", "secret", source_refs=["p69"])
+            await d.write("child", "cites it", source_refs=["top"])
+            await d.write("orphan", "cites nothing real", source_refs=["never-there"])
+            await d.quarantine("top")
+            for held, missing in (("top", "never-there"), ("child", "orphan")):
+                one, two = [await _snapshot(d, seed_ids=[seed]) for seed in (held, missing)]
+                assert (one.search_complete, one.search_reasons) == (two.search_complete, two.search_reasons)
+                assert [o.parent_ids for o in one.observations] == [o.parent_ids for o in two.observations]
+
+    anyio.run(main)
+
+
+def test_the_marker_reaches_a_child_through_a_merged_id(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("source", "the source")
+            await d.write("keeper", "same text", source_refs=["source"])
+            await d.write("old", "same text")
+            await d.write("child", "cites old", source_refs=["old"])
+            await _merge(d, "old", "keeper")
+            await d.quarantine("source")
+            seen = {o.id: o for o in (await _snapshot(d)).observations}
+            assert UNRESOLVED_REFERENCE in seen["keeper"].parent_ids and UNRESOLVED_REFERENCE in seen["child"].parent_ids
 
     anyio.run(main)
 

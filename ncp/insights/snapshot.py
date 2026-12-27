@@ -48,6 +48,9 @@ UNRESOLVED_REFERENCE = "ncp:unresolved-reference"
 _FREE_TEXT_IDS = ("source_event", "claim_id", "key", "provider", "revision", "value_digest")
 _LINEAGE_EDGES = ["caused_by", "derived_from", "refines", "supersedes", "supports"]
 _PAGE = 200
+_LISTING_ATTEMPTS = 3  # if chunks are added or deleted between two pages
+_BOUNDED = {True: "bounded_chunk_scan", False: "bounded_async_graph_scan"}
+_MAX_OUTCOMES = 2000  # the most list_outcomes returns
 # How far, and to how many chunks, a guarded snapshot follows what its items were derived from.
 _MAX_ANCESTRY_HOPS = 64
 _MAX_ANCESTRY = 20_000
@@ -581,62 +584,96 @@ async def _drive_async(steps: _Steps, store: Any, guard: AsyncReadGuard, scope: 
 
 
 def _list_readable(pipeline_id: str, limit: int, *, paged: bool) -> _Steps:
-    """``(ids, complete)``: the newest ``limit`` readable chunks and whether there are no more.
+    """``(ids, reasons why this is not everything)``: the newest ``limit`` readable chunks.
 
     Both count readable chunks only. Otherwise the limit at which a listing
     becomes complete would tell how many chunks were left out.
     """
-    kept: dict[str, None] = {}
-    looked_at = 0
-    size = _PAGE if paged else limit + 1
+    for _ in range(_LISTING_ATTEMPTS):
+        kept: dict[str, None] = {}
+        seen: set[str] = set()
+        total: int | None = None
+        looked_at = 0
+        size = _PAGE if paged else limit + 1
+        reasons: set[str] = set()
+        moved = False
+        while True:
+            if paged:
+                page = yield "list_chunks", (), {"pipeline_id": pipeline_id, "limit": size, "offset": looked_at}
+                rows = [str(row["chunk_id"]) for row in page.get("chunks", [])]
+                # Rows that came or went, or moved to the front, shift the next page past others.
+                moved = moved or not seen.isdisjoint(rows) or page.get("total") != (total if seen else page.get("total"))
+                total = page.get("total")
+            else:
+                # No as_of: that would drop rows after the limit was applied.
+                page = yield "graph_data", (), {"pipeline_id": pipeline_id, "limit": size}
+                rows = [str(row["chunk_id"]) for row in page.get("nodes", [])]
+            found = [chunk_id for chunk_id in rows if chunk_id not in seen]
+            seen.update(found)
+            readable: Resolution = yield "resolve", (found,), {}
+            if not readable.complete:
+                reasons.add("unresolved_references")
+            kept.update((chunk_id, None) for chunk_id in found if chunk_id in readable)
+            if len(kept) > limit:
+                return list(kept)[:limit], reasons | {_BOUNDED[paged]}
+            if len(rows) < size:
+                break
+            looked_at += len(rows)
+            size = size if paged else size * 2
+        if not moved:
+            return list(kept), reasons
+    return list(kept), reasons | {_BOUNDED[paged]}
+
+
+def _list_authorized_outcomes(scope: InsightScope, pipeline_id: str, limit: int) -> _Steps:
+    """The newest ``limit`` outcomes that rest on readable chunks only.
+
+    Others do not count towards ``limit``. Outcomes are looked for among the
+    newest ``_MAX_OUTCOMES`` of the store, which is as many as it lists.
+    """
+    size = min(limit, _MAX_OUTCOMES)
     while True:
-        if paged:
-            page = yield "list_chunks", (), {"pipeline_id": pipeline_id, "limit": size, "offset": looked_at}
-            rows = page.get("chunks", [])
-            found = [str(row["chunk_id"]) for row in rows]
-        else:
-            # No as_of: that would drop rows after the limit was applied.
-            page = yield "graph_data", (), {"pipeline_id": pipeline_id, "limit": size}
-            rows = page.get("nodes", [])
-            found = [str(row["chunk_id"]) for row in rows][looked_at:]
-        readable = yield "resolve", (found,), {}
-        kept.update((chunk_id, None) for chunk_id in found if chunk_id in readable)
-        if len(kept) > limit:
-            return list(kept)[:limit], False
-        if len(rows) < size:
-            return list(kept), True
-        looked_at += len(found)
-        size = size if paged else size * 2
+        rows = yield "list_outcomes", (), {"limit": size}
+        readable: Resolution = yield "resolve", ({str(c) for o in rows for c in o.chunk_ids if c},), {}
+        records = {chunk_id: {"chunk": record.chunk} for chunk_id, record in readable.records.items()}
+        allowed = {o.outcome_id for o in _filter_authorized_outcomes(rows, records, scope, pipeline_id, readable)}
+        found = [o for o in rows if o.outcome_id in allowed]
+        if len(found) >= limit or len(rows) < size or size >= _MAX_OUTCOMES:
+            return found[:limit]
+        size = min(size * 4, _MAX_OUTCOMES)
 
 
-def _walk_ancestry(ids: Sequence[str], records: Mapping[str, Mapping[str, Any]]) -> _Steps:
-    """``(ancestors by id, complete)`` for everything ``ids`` were derived from.
+def _walk_ancestry(ids: Sequence[str], as_of: float) -> _Steps:
+    """``(ancestors by id, complete)`` for everything readable that ``ids`` were derived from.
 
     A snapshot does not follow typed edges, so a chunk that is linked to a held
-    one only through them would look like independent evidence.
+    one only through them would look like independent evidence. The walk stops
+    at what cannot be read: nothing behind it matters, and how far that goes
+    must not show.
     """
     ancestors: dict[str, set[str]] = {}
-    known = dict(records)
+    complete = True
     seen = set(ids)
     frontier = list(ids)
     for _ in range(_MAX_ANCESTRY_HOPS):
         if not frontier or len(seen) > _MAX_ANCESTRY:
             break
-        missing = [cid for cid in frontier if cid not in known]
-        if missing:
-            known.update((yield "get_chunk_records_by_ids", (missing,), {}))
+        readable: Resolution = yield "resolve", (frontier, as_of), {}
+        complete = complete and readable.complete
+        frontier = [cid for cid in frontier if cid in readable]
         edges = yield "get_chunk_edges", (frontier,), {
             "edge_types": _LINEAGE_EDGES, "direction": "out", "limit": None,
         }
         for edge in edges:
             ancestors.setdefault(edge.src_chunk_id, set()).add(edge.dst_chunk_id)
         for cid in frontier:
-            chunk = known.get(cid, {}).get("chunk")
-            if chunk is not None:
-                ancestors.setdefault(cid, set()).update(_lineage_references(chunk))
+            chunk = readable.records[cid].chunk
+            # An id that was merged away leads to the chunk that replaced it.
+            behind = _lineage_references(chunk) if chunk.chunk_id == cid else {chunk.chunk_id}
+            ancestors.setdefault(cid, set()).update(behind)
         frontier = sorted({a for cid in frontier for a in ancestors.get(cid, ())} - seen)
         seen.update(frontier)
-    return ancestors, not frontier
+    return ancestors, complete and not frontier
 
 
 def _lineage_references(chunk: SubconsciousChunk) -> set[str]:
@@ -654,15 +691,18 @@ def _guarded_facts(
     as_of: float,
 ) -> _Steps:
     """``(resolution of every id the snapshot could name, ids with an unreadable ancestor, complete)``."""
-    ancestors, complete = yield from _walk_ancestry(ids, records)
-    named: dict[str, None] = dict.fromkeys([*records, *ancestors])
+    ancestors, complete = yield from _walk_ancestry(ids, as_of)
+    # Not the references of a chunk that cannot be read: its own chains must not show in ``complete``.
+    records = {cid: record for cid, record in records.items() if cid in ancestors}
+    named: dict[str, None] = dict.fromkeys([*ids, *ancestors])
     for parents in ancestors.values():
         named.update(dict.fromkeys(parents))
     for record in records.values():
         if record.get("chunk") is not None:
             named.update(dict.fromkeys(_chunk_references(record["chunk"])))
     for edge in contradictions:
-        named.update({edge.src_chunk_id: None, edge.dst_chunk_id: None})
+        if edge.dst_chunk_id in records:
+            named.update({edge.src_chunk_id: None, edge.dst_chunk_id: None})
     for outcome in raw_outcomes:
         named.update((str(cid), None) for cid in (getattr(outcome, "chunk_ids", ()) or ()) if cid)
     for task in raw_tasks:
@@ -925,9 +965,9 @@ def capture_snapshot_sync(
         search_complete = False
         search_reasons.append("seed_only_capture")
     elif guard is not None and hasattr(store, "list_chunks"):
-        ids, search_complete = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard, scope)
-        if not search_complete:
-            search_reasons.append("bounded_chunk_scan")
+        ids, unlisted = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard, scope)
+        search_complete = not unlisted
+        search_reasons.extend(unlisted)
     elif hasattr(store, "list_chunks"):
         offset = 0
         total_reported: int | None = None
@@ -964,15 +1004,20 @@ def capture_snapshot_sync(
 
     records = store.get_chunk_records_by_ids(ids) if ids else {}
     aliases = store.get_chunk_aliases_for(ids) if ids else {}
+    # A bounded list would let objections the caller cannot read push out one they can.
+    edge_limit = max(200, len(ids) * 10) if guard is None else None
     edges = (
         store.get_chunk_edges(
-            ids, edge_types=["contradicts"], direction="in", limit=max(200, len(ids) * 10)
+            ids, edge_types=["contradicts"], direction="in", limit=edge_limit
         )
         if ids
         else []
     )
 
-    raw_outcomes = store.list_outcomes(limit=limit) if hasattr(store, "list_outcomes") else []
+    raw_outcomes: list[Any] = []
+    if hasattr(store, "list_outcomes"):
+        raw_outcomes = store.list_outcomes(limit=limit) if guard is None else _drive(
+            _list_authorized_outcomes(scope, str(pipeline_id), limit), store, guard, scope)
     raw_tasks: list[Any] = []
     task_list_complete = True
     task_list_error: str | None = None
@@ -1094,11 +1139,11 @@ async def capture_snapshot_async(
         search_complete = False
         search_reasons.append("seed_only_capture")
     elif guard is not None and hasattr(store, "async_graph_data"):
-        ids, search_complete = await _drive_async(
+        ids, unlisted = await _drive_async(
             _list_readable(str(pipeline_id), limit, paged=False), store, guard, scope
         )
-        if not search_complete:
-            search_reasons.append("bounded_async_graph_scan")
+        search_complete = not unlisted
+        search_reasons.extend(unlisted)
     elif hasattr(store, "async_graph_data"):
         # Request limit + 1 to detect whether results were truncated by the cap.
         gdata = await store.async_graph_data(
@@ -1122,15 +1167,19 @@ async def capture_snapshot_async(
 
     records = await store.async_get_chunk_records_by_ids(ids) if ids else {}
     aliases = await store.async_get_chunk_aliases_for(ids) if ids else {}
+    edge_limit = max(200, len(ids) * 10) if guard is None else None
     edges = (
         await store.async_get_chunk_edges(
-            ids, edge_types=["contradicts"], direction="in", limit=max(200, len(ids) * 10)
+            ids, edge_types=["contradicts"], direction="in", limit=edge_limit
         )
         if ids
         else []
     )
 
-    raw_outcomes = await store.async_list_outcomes(limit=limit) if hasattr(store, "async_list_outcomes") else []
+    raw_outcomes: list[Any] = []
+    if hasattr(store, "async_list_outcomes"):
+        raw_outcomes = await store.async_list_outcomes(limit=limit) if guard is None else await _drive_async(
+            _list_authorized_outcomes(scope, str(pipeline_id), limit), store, guard, scope)
     raw_tasks: list[Any] = []
     task_list_complete = True
     task_list_error: str | None = None
