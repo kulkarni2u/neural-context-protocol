@@ -591,6 +591,23 @@ def test_what_is_hidden_takes_no_place(deployment, kind) -> None:
     anyio.run(main)
 
 
+def test_marked_chunks_of_one_author_are_left_out_in_a_few_queries(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            for n in range(200):
+                await d.write(f"m{n}", f"kafka partitions kafka partitions {n}", conditions=["status:quarantined"],
+                              base_trust=1.0)
+            asked: list[int] = []
+            real = d.store.query
+            monkeypatch.setattr(d.store, "query", lambda text, **o: asked.append(o["k"]) or real(text, **o))
+            found = await _store(d, "query", "kafka partitions", k=2)
+            assert {c.chunk_id for c in found} == {"open", "secret"}
+            assert len(asked) < 9 and asked[-1] == 2
+
+    anyio.run(main)
+
+
 def test_a_memo_is_checked_by_itself(deployment, kind) -> None:
     """The key of a memo changes with its evidence; this looks only at what ``peek_memo`` does."""
     async def main() -> None:
@@ -1202,6 +1219,9 @@ def test_cached_reports_are_checked_when_they_are_read(deployment) -> None:
                 export(["secret"], of_both)
             await d.quarantine("secret")
             assert cache.get("k", scope, guard=alice) is None
+            for ids in (["secret"], ["secret", "newer"]):  # nothing readable, not all readable
+                with pytest.raises(PolicyContextError):
+                    export([], alice.resolve(ids))
             with pytest.raises(PolicyContextError) as blocked:
                 export(["secret"], of_secret)
             assert "secret" not in str(blocked.value)

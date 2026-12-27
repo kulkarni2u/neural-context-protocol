@@ -136,7 +136,7 @@ against holds.
 
 - `analyze(guard, function)` captures a guarded snapshot, runs the function and
   captures again. If the snapshots differ, or an item expired meanwhile, it
-  starts over, at most once.
+  starts over, at most once. With `as_of=` items are judged at that time instead.
 - `AccessCheckedCache.get` and `put`, and `recheck_access_before_export`, take
   `guard=`. A result is reused or exported only while every source has the same
   revision, can be read and is current. `put` and the export need these

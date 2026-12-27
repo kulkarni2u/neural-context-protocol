@@ -203,7 +203,8 @@ class ProtectedStore:
             found = self._store.query(
                 text, k=asked, pipeline_id=boundary.pipeline_id, access_filter=_Excluding(
                     allowed.pipelines, allowed.min_trust, allowed.require_verified, allowed.allowed_src, excluded),
-                **options,
+                # A step that only looks for what to leave out must not stop at a few chunks of one author.
+                **(options if asked == k else {**options, "diversity_limit": asked}),
             )
             readable = self.guard.resolve(
                 {i for c in found for i in (c.chunk_id, *chunk_references(c))}, options.get("as_of"))

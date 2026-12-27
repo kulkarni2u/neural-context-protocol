@@ -1294,9 +1294,9 @@ class AccessCheckedCache:
         self._entries.pop(key, None)
         revisions: dict[str, str] = {}
         if guard is not None:
-            if sources is None or not sources.complete or not sources.records or sources.internal_reasons:
+            if (known := _complete_sources(sources)) is None:
                 return
-            revisions = {source_id: record.revision for source_id, record in sources.records.items()}
+            revisions = known
         self._entries[key] = (self._boundary(scope, guard), value, revisions)
 
     @staticmethod
@@ -1308,6 +1308,13 @@ class AccessCheckedCache:
 
     def clear(self) -> None:
         self._entries.clear()
+
+
+def _complete_sources(sources: Resolution | None) -> dict[str, str] | None:
+    """The revision of each source, or None if they are not known completely."""
+    if sources is None or not sources.complete or not sources.records or sources.internal_reasons:
+        return None
+    return {source_id: record.revision for source_id, record in sources.records.items()}
 
 
 def _unchanged(guard: ReadGuard, revisions: Mapping[str, str]) -> bool:
@@ -1337,10 +1344,10 @@ def recheck_access_before_export(
     """
     exported_ids = list(exported_ids)
     if guard is not None:
-        if sources is None:
-            raise PolicyContextError("a guarded export needs its sources")
-        if any(cid not in sources for cid in exported_ids) or not _unchanged(
-                guard, {cid: record.revision for cid, record in sources.records.items()}):
+        revisions = _complete_sources(sources)
+        if revisions is None:
+            raise PolicyContextError("a guarded export needs its complete sources")
+        if any(cid not in revisions for cid in exported_ids) or not _unchanged(guard, revisions):
             raise PolicyContextError("Export blocked: an item changed or is outside the current access boundary")
     effective = current_scope or scope
     if effective.scope_id != scope.scope_id or effective.principal_id != scope.principal_id:
