@@ -22,11 +22,15 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `guard`; with it, a chunk quarantined through the sidecar, its merged and
   filtered copies, and outcomes that rest on it no longer count as evidence.
   `docs/integration/README.md` lists the guarded reads and the limits.
+- A quarantine now covers every stored copy of the text: all originals along
+  `raw_ref` and all copies of them, not only the direct original.
 - `Sidecar(path, create=False)` opens an existing sidecar and never creates or
   migrates one.
 
 ### Fixed
 
+- Snapshots from the async pgvector store take `observed_at` from the row's
+  creation time, as the sync ones do, instead of from the clock.
 - pgvector: the dashboard's chunk, turn and whisper listings, the
   `ncp refine` procedure lookup and the skill cache no longer come back empty
   (`list_chunks`, `list_turns` and `list_whispers` were not implemented).

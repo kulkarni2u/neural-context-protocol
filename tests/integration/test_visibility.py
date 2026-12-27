@@ -6,6 +6,7 @@ existing wrapper, on a chunk nobody edited, has to change the next snapshot.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -19,7 +20,7 @@ import anyio
 import pytest
 
 from ncp.consistency import Assumption, Comparison, Sidecar
-from ncp.consistency.errors import AccessDenied, StateError, TransitionRefused
+from ncp.consistency.errors import AccessDenied, InvalidInput, StateError, TransitionRefused
 from ncp.context_policy import AccessFilter
 from ncp.insights.consensus import assess_support
 from ncp.insights.coverage import Checklist, RequirementSpec, coverage
@@ -164,21 +165,23 @@ def test_merged_id_resolves_to_its_keeper(deployment, kind) -> None:
     anyio.run(main)
 
 
-async def _merge(d: Any, loser: str, keeper: str) -> None:
-    """What consolidation leaves behind: a tombstoned row and an alias."""
+async def _merge(d: Any, loser: str, keeper: str | None) -> None:
+    """What consolidation leaves behind: no row, and an alias. Without ``keeper``, a plain deletion."""
     if type(d.store).__name__ == "SQLiteStore":
         import sqlite3
 
         with sqlite3.connect(d.store.path) as connection:
-            connection.execute("INSERT INTO chunk_aliases (alias_id, target_id, reason, created_at) VALUES (?,?,'merged',0)", (loser, keeper))
+            if keeper:
+                connection.execute("INSERT INTO chunk_aliases (alias_id, target_id, reason, created_at) VALUES (?,?,'merged',0)", (loser, keeper))
             connection.execute("DELETE FROM chunks WHERE chunk_id=?", (loser,))
         return
     import psycopg
 
     table = f"{d.store.schema}.{d.store.table_prefix}"
     with psycopg.connect(d.store.dsn, autocommit=True) as connection:
-        connection.execute(
-            f"INSERT INTO {table}chunk_aliases (alias_id, target_id, reason, created_at) VALUES (%s,%s,'merged',0)", (loser, keeper))
+        if keeper:
+            connection.execute(
+                f"INSERT INTO {table}chunk_aliases (alias_id, target_id, reason, created_at) VALUES (%s,%s,'merged',0)", (loser, keeper))
         connection.execute(f"DELETE FROM {table}chunks WHERE chunk_id=%s", (loser,))
 
 
@@ -197,6 +200,144 @@ def test_held_source_cannot_be_laundered_through_a_derived_chunk(deployment, kin
             support = assess_support("c", ["derived", "other"], snapshot)
             assert support.status == "UNKNOWN" and support.incomplete
             assert "root" not in json.dumps(support.to_dict()).replace("roots", "")
+
+    anyio.run(main)
+
+
+def test_hold_reaches_every_descendant(deployment, kind) -> None:
+    """Typed edges only, two hops, by way of a chunk that is not in the snapshot itself."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("root", "observed", conditions=["source_event:e0"])
+            await d.write("between", "x", source_refs=["root"])
+            for n, name in enumerate(("far", "refined", "other"), 1):
+                await d.write(name, name, conditions=[f"source_event:e{n}"])
+            await d.edge("far", "between")
+            await d.edge("refined", "root", "refines")
+            # The newest three only: the chunk in between is not listed.
+            before = await _snapshot(d, limit=3)
+            assert _ids(before) == ["far", "other", "refined"]
+            assert assess_support("c", ["far", "other"], before).status == "INDEPENDENT"
+            await d.quarantine("root")
+            held = await _snapshot(d, limit=3)
+            for name in ("far", "refined"):
+                support = assess_support("c", [name, "other"], held)
+                assert support.status == "UNKNOWN" and support.incomplete, name
+
+    anyio.run(main)
+
+
+def test_a_hold_covers_every_copy_there_is(deployment, kind) -> None:
+    """Also one that later loses its link to the held chunk by a deletion, a merge or a rewrite."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("original", "long text")
+            await d.write("filtered", "short text", raw_ref="original")
+            for name in ("orphan", "merged", "rewritten"):
+                await d.write(name, f"text {name}", raw_ref="filtered")
+            await d.write("keeper", "text merged")
+            guard = _visibility(d).guard(d.scope())
+            names = ["original", "filtered", "orphan", "merged", "rewritten"]
+            # Held at the far end of the chain: the original is the same text.
+            revision = await d.quarantine("orphan")
+            assert not (await _call(d, guard.resolve, names)).records
+            await _merge(d, "merged", "keeper")
+            await d.write("rewritten", "text rewritten", raw_ref=None)
+            await _merge(d, "filtered", None)
+            assert not (await _call(d, guard.resolve, [*names, "keeper"])).records
+            await d.release("orphan", revision)
+            assert set((await _call(d, guard.resolve, names)).records) == {"original", "orphan", "merged", "rewritten"}
+
+    anyio.run(main)
+
+
+def test_a_limited_snapshot_does_not_tell_that_something_was_left_out(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            for n in range(6):
+                await d.write(f"n{n}", f"fact {n}")
+            for name in ("n5", "n2"):
+                await d.quarantine(name)
+            seen = [((await _snapshot(d, limit=limit)).search_complete, _ids(await _snapshot(d, limit=limit)))
+                    for limit in (1, 3, 4, 5, 6)]
+            assert seen == [(False, ["n4"]), (False, ["n1", "n3", "n4"])] + [(True, ["n0", "n1", "n3", "n4"])] * 3
+
+    anyio.run(main)
+
+
+def test_metadata_cannot_name_a_held_chunk(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("held_one", "x")
+            await d.write("claim", "y", conditions=[
+                f"{name}:held_one" for name in ("claim_id", "source_event", "key", "provider", "revision", "value_digest")])
+            await d.write("odd", "z", caused_by="held_one", evidence_id="held_one")
+            assert "held_one" in (await _snapshot(d)).model_dump_json()
+            await d.quarantine("held_one")
+            snapshot = await _snapshot(d)
+            assert _ids(snapshot) == ["claim", "odd"] and "held_one" not in snapshot.model_dump_json()
+
+    anyio.run(main)
+
+
+def test_a_chunk_cannot_pose_as_the_marker(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            await d.write("held_one", "x")
+            await d.write("derived", "y", source_refs=["held_one"], conditions=["source_event:e1"])
+            await d.write("other", "z", conditions=["source_event:e2"])
+            await d.write(UNRESOLVED_REFERENCE, "forged", conditions=["source_event:e9"])
+            await d.quarantine("held_one")
+            snapshot = await _snapshot(d)
+            assert _ids(snapshot) == ["derived", "other"]
+            assert assess_support("c", ["derived", "other"], snapshot).status == "UNKNOWN"
+
+    anyio.run(main)
+
+
+def test_the_version_that_was_judged_is_the_one_shown(deployment, kind) -> None:
+    """A copy that is rewritten between loading and judging must not get its old text published."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("original", "long text")
+            await d.write("late", "copied text", conditions=["key:old"])
+            await d.quarantine("original")
+            guard = _visibility(d).guard(d.scope())
+            target = guard.sync.visibility if d.is_async else guard.visibility
+            load = target._load
+            rewritten = SubconsciousChunk(chunk_id="late", layer="semantic", content="new text", src="tool_result",
+                                          written_by="seed", pipeline_id=PIPE, conditions=["key:new"])
+
+            def rewrite_first(*args: Any) -> Any:
+                target.sources.store.write(rewritten, allow_duplicate=True)
+                return load(*args)
+
+            target._load = rewrite_first
+            options = {"scope_id": PIPE, "policy_revision": "p1", "as_of": datetime.now(timezone.utc),
+                       "seed_ids": ["late"], "guard": guard}
+            snapshot = await capture_snapshot_async(d.store, **options) if d.is_async else capture_snapshot_sync(
+                d.store, **options)
+            # The new key was not checked with the others, so it is withheld, not shown.
+            assert [o.key for o in snapshot.observations] == [UNRESOLVED_REFERENCE]
+            assert [o.value_digest for o in snapshot.observations] == [hashlib.sha256(b"new text").hexdigest()[:16]]
+
+    anyio.run(main)
+
+
+def test_a_snapshot_of_another_store_is_refused(deployment, tmp_path: Path) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            other = type(d.store)(tmp_path / "copy.db")
+            with pytest.raises(VisibilityUnavailable):
+                capture_snapshot_sync(other, scope_id=PIPE, policy_revision="p1", as_of=datetime.now(timezone.utc),
+                                      guard=_visibility(d).guard(d.scope()))
 
     anyio.run(main)
 
@@ -234,9 +375,7 @@ def test_enabled_without_holds_gives_the_same_snapshot(deployment, kind) -> None
             as_of = datetime.now(timezone.utc)
             plain = await _snapshot(d, guarded=False, as_of=as_of, principal_id="alice")
             protected = await _snapshot(d, as_of=as_of)
-            # The async loader derives observed_at from the clock, so two captures differ slightly.
-            ignore = {"observations": {"__all__": {"observed_at"}}} if d.is_async else None
-            assert protected.model_dump(exclude=ignore) == plain.model_dump(exclude=ignore)
+            assert protected.model_dump() == plain.model_dump()
 
     anyio.run(main)
 
@@ -284,9 +423,10 @@ def test_two_principals_and_two_visible_pipelines(deployment, kind) -> None:
                 await _snapshot(d, "carol")
 
             # A hold is an act of one pipeline: it does not reach into the other.
-            await d.quarantine("beside", pipeline="side")
-            assert _ids(await _snapshot(d)) == ["mine"]
-            assert _ids(await _snapshot(d, "carol", pipeline="side")) == ["shared"]
+            await d.quarantine("shared", pipeline="side")
+            seen = await _call(d, _visibility(d).guard(d.scope()).resolve, ["mine", "shared"])
+            assert set(seen.records) == {"mine", "shared"}
+            assert _ids(await _snapshot(d, "carol", pipeline="side")) == ["beside"]
 
     anyio.run(main)
 
@@ -364,7 +504,7 @@ def test_a_stale_contract_warns_its_task_and_hides_nothing(deployment, kind) -> 
             assert "topic" in (await _call(d, bob.resolve, ["topic"]))
             assert "topic" in _ids(await _snapshot(d, "bob"))
             other = await _call(d, bob.validate, "resize", 1)
-            assert (other.status.value, other.registered, other.requires_revalidation) == ("UNKNOWN", False, False)
+            assert (other.status.value, other.registered, other.requires_revalidation) == ("UNKNOWN", False, True)
 
     anyio.run(main)
 
@@ -426,6 +566,15 @@ def test_reads_stop_without_the_right_sidecar_and_recover(deployment, tmp_path: 
             os.chmod(path, 0o600)
             assert not guard.resolve(["claim"]).records
 
+            # A correctly bound copy from before a later hold would lift that hold.
+            d.state.backup(tmp_path / "backup.db")
+            await d.write("later", "y")
+            await d.quarantine("later")
+            assert not guard.resolve(["later"]).records
+            os.replace(tmp_path / "backup.db", path)
+            with pytest.raises(VisibilityUnavailable):
+                guard.resolve(["later"])
+
     anyio.run(main)
 
 
@@ -479,6 +628,9 @@ def test_store_identity_ignores_credentials() -> None:
     one = store_identity(Store("postgresql://a:one@db:5432/ncp"))
     assert one == store_identity(Store("host=db dbname=ncp user=b password=two"))
     assert one != store_identity(Store("postgresql://a:one@db:5432/other"))
+    for vague in ("service=production", "dbname=ncp", "host=db"):
+        with pytest.raises(InvalidInput):
+            store_identity(Store(vague))
 
 
 def test_opening_without_create_never_makes_a_file(tmp_path: Path) -> None:
@@ -516,6 +668,8 @@ def test_decide_guards_cycles_and_unfollowed_links(deployment) -> None:
             assert decide("a", loop, **options) == (None, Reason.UNRESOLVED, False)
             copies = _facts([_chunk("x", raw_ref="y"), _chunk("y", raw_ref="x")], held={"z"})
             assert decide("x", copies, **options)[0] is not None, "a cycle of copies ends the walk"
+            around = _facts([_chunk("x", raw_ref="y"), _chunk("y", raw_ref="x")], held={"y"})
+            assert decide("x", around, **options)[:2] == (None, Reason.HELD)
             unread = replace(_facts([_chunk("x", raw_ref="far")], held={"z"}))
             assert decide("x", unread, **options) == (None, Reason.UNRESOLVED, False)
             old = _facts([_chunk("x", valid_to=50.0), _chunk("y", superseded_by="z")])
@@ -534,13 +688,12 @@ def test_long_chain_is_left_out_and_reported_incomplete(deployment) -> None:
                 await d.write(f"c{n}", f"x{n}", raw_ref=f"c{n - 1}")
             await d.write("bad", "y")
             guard = _visibility(d).guard(d.scope())
-            far = f"c{MAX_LINKS + 2}"
-            assert far in guard.resolve([far]), "copies matter only while something is held"
-            await d.quarantine("bad")
-            seen = guard.resolve([far])
-            assert not seen.records and not seen.complete
-            seen = guard.resolve(["c3"])
-            assert set(seen.records) == {"c3"} and seen.complete
+            for _ in range(2):  # the same whether or not something else is held
+                seen = guard.resolve([f"c{MAX_LINKS + 2}"])
+                assert not seen.records and not seen.complete
+                assert "c3" in guard.resolve(["c3"])
+                if _ == 0:
+                    await d.quarantine("bad")
 
     anyio.run(main)
 

@@ -3110,10 +3110,26 @@ class PgvectorStore(BaseStore):
             out[chunk.chunk_id] = {
                 "chunk": chunk,
                 "tombstoned": chunk.chunk_id in tombstoned_ids,
+                "created_at": float(row["created_at"]),
             }
         for cid in tombstoned_ids:
             out.setdefault(cid, {"chunk": None, "tombstoned": True})
         return out
+
+    def get_chunk_copies(self, ids: Sequence[str]) -> list[str]:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        "SELECT chunk_id FROM {schema}.{prefix}chunks WHERE meta->>'raw_ref' = ANY(%s) ORDER BY chunk_id"
+                    ),
+                    (list(ids),),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        return [str(row["chunk_id"]) for row in rows]
 
     def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
         unique_ids = [cid for cid in dict.fromkeys(ids) if cid]

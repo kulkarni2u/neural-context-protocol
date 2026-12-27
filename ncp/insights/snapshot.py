@@ -15,7 +15,7 @@ Follows NCP integration rules:
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -44,6 +44,13 @@ QUARANTINE_MARKERS: frozenset[str] = frozenset({"quarantined", "quarantined:true
 # held ones alike, however many there are. It keeps a derived chunk from
 # passing as a root of its own without saying what it was derived from.
 UNRESOLVED_REFERENCE = "ncp:unresolved-reference"
+# Snapshot fields copied from free-form metadata. Any of them could name a chunk.
+_FREE_TEXT_IDS = ("source_event", "claim_id", "key", "provider", "revision", "value_digest")
+_LINEAGE_EDGES = ["caused_by", "derived_from", "refines", "supersedes", "supports"]
+_PAGE = 200
+# How far, and to how many chunks, a guarded snapshot follows what its items were derived from.
+_MAX_ANCESTRY_HOPS = 64
+_MAX_ANCESTRY = 20_000
 _FORBIDDEN_RAW_TEXT_KEYS: frozenset[str] = frozenset(
     {"content", "raw_text", "raw_prompt", "prompt_text", "chunk_text"}
 )
@@ -520,57 +527,176 @@ def _reference_head(reference: str) -> str:
     return reference
 
 
-def _referenced_ids(
+def _chunk_references(chunk: SubconsciousChunk) -> list[str]:
+    """Every id a chunk names, in reference fields and in metadata that a snapshot copies."""
+    meta = _parse_chunk_metadata(chunk)
+    refs = [chunk.caused_by, chunk.evidence_id, chunk.raw_ref, chunk.superseded_by, *chunk.source_refs]
+    refs.extend(parse_supersedes_ids(chunk.supersedes))
+    refs.extend(meta.get(name) for name in ("dissent_from", *_FREE_TEXT_IDS))
+    return [_reference_head(str(ref)) for ref in refs if ref]
+
+
+# A guarded snapshot is captured by steps that are the same for sync and async
+# stores: each yields a method name and its arguments and is sent the result.
+_Steps = Generator[tuple[str, tuple[Any, ...], dict[str, Any]], Any, Any]
+
+
+def _drive(steps: _Steps, store: Any, guard: ReadGuard) -> Any:
+    result = None
+    while True:
+        try:
+            name, args, kwargs = steps.send(result)
+        except StopIteration as done:
+            return done.value
+        result = guard.resolve(*args) if name == "resolve" else getattr(store, name)(*args, **kwargs)
+
+
+async def _drive_async(steps: _Steps, store: Any, guard: AsyncReadGuard) -> Any:
+    result = None
+    while True:
+        try:
+            name, args, kwargs = steps.send(result)
+        except StopIteration as done:
+            return done.value
+        if name == "resolve":
+            result = await guard.resolve(*args)
+        else:
+            result = await getattr(store, f"async_{name}")(*args, **kwargs)
+
+
+def _list_readable(pipeline_id: str, limit: int, *, paged: bool) -> _Steps:
+    """``(ids, complete)``: the newest ``limit`` readable chunks and whether there are no more.
+
+    Both count readable chunks only. Otherwise the limit at which a listing
+    becomes complete would tell how many chunks were left out.
+    """
+    kept: dict[str, None] = {}
+    looked_at = 0
+    size = _PAGE if paged else limit + 1
+    while True:
+        if paged:
+            page = yield "list_chunks", (), {"pipeline_id": pipeline_id, "limit": size, "offset": looked_at}
+            rows = page.get("chunks", [])
+            found = [str(row["chunk_id"]) for row in rows]
+        else:
+            # No as_of: that would drop rows after the limit was applied.
+            page = yield "graph_data", (), {"pipeline_id": pipeline_id, "limit": size}
+            rows = page.get("nodes", [])
+            found = [str(row["chunk_id"]) for row in rows][looked_at:]
+        readable = yield "resolve", (found,), {}
+        kept.update((chunk_id, None) for chunk_id in found if chunk_id in readable)
+        if len(kept) > limit:
+            return list(kept)[:limit], False
+        if len(rows) < size:
+            return list(kept), True
+        looked_at += len(found)
+        size = size if paged else size * 2
+
+
+def _walk_ancestry(ids: Sequence[str], records: Mapping[str, Mapping[str, Any]]) -> _Steps:
+    """``(ancestors by id, complete)`` for everything ``ids`` were derived from.
+
+    A snapshot does not follow typed edges, so a chunk that is linked to a held
+    one only through them would look like independent evidence.
+    """
+    ancestors: dict[str, set[str]] = {}
+    known = dict(records)
+    seen = set(ids)
+    frontier = list(ids)
+    for _ in range(_MAX_ANCESTRY_HOPS):
+        if not frontier or len(seen) > _MAX_ANCESTRY:
+            break
+        missing = [cid for cid in frontier if cid not in known]
+        if missing:
+            known.update((yield "get_chunk_records_by_ids", (missing,), {}))
+        edges = yield "get_chunk_edges", (frontier,), {
+            "edge_types": _LINEAGE_EDGES, "direction": "out", "limit": None,
+        }
+        for edge in edges:
+            ancestors.setdefault(edge.src_chunk_id, set()).add(edge.dst_chunk_id)
+        for cid in frontier:
+            chunk = known.get(cid, {}).get("chunk")
+            if chunk is not None:
+                ancestors.setdefault(cid, set()).update(_lineage_references(chunk))
+        frontier = sorted({a for cid in frontier for a in ancestors.get(cid, ())} - seen)
+        seen.update(frontier)
+    return ancestors, not frontier
+
+
+def _lineage_references(chunk: SubconsciousChunk) -> set[str]:
+    refs = [chunk.caused_by, chunk.evidence_id, chunk.raw_ref, *chunk.source_refs]
+    refs.extend(parse_supersedes_ids(chunk.supersedes))
+    return {_reference_head(ref) for ref in refs if ref} - {chunk.chunk_id}
+
+
+def _guarded_facts(
+    ids: Sequence[str],
     records: Mapping[str, Mapping[str, Any]],
-    edges: Sequence[ChunkEdge],
+    contradictions: Sequence[ChunkEdge],
     raw_outcomes: Sequence[Any],
     raw_tasks: Sequence[Any],
-) -> list[str]:
-    """Every chunk id a snapshot of these rows could name."""
-    found: dict[str, None] = dict.fromkeys(records)
+    as_of: float,
+) -> _Steps:
+    """``(resolution of every id the snapshot could name, ids with an unreadable ancestor, complete)``."""
+    ancestors, complete = yield from _walk_ancestry(ids, records)
+    named: dict[str, None] = dict.fromkeys([*records, *ancestors])
+    for parents in ancestors.values():
+        named.update(dict.fromkeys(parents))
     for record in records.values():
-        chunk: SubconsciousChunk | None = record.get("chunk")
-        if chunk is None:
-            continue
-        refs = [chunk.caused_by, chunk.evidence_id, chunk.raw_ref, chunk.superseded_by, *chunk.source_refs]
-        refs.extend(parse_supersedes_ids(chunk.supersedes))
-        refs.append(_parse_chunk_metadata(chunk).get("dissent_from"))
-        found.update((_reference_head(ref), None) for ref in refs if ref)
-    for edge in edges:
-        found.update({edge.src_chunk_id: None, edge.dst_chunk_id: None})
+        if record.get("chunk") is not None:
+            named.update(dict.fromkeys(_chunk_references(record["chunk"])))
+    for edge in contradictions:
+        named.update({edge.src_chunk_id: None, edge.dst_chunk_id: None})
     for outcome in raw_outcomes:
-        found.update((str(cid), None) for cid in (getattr(outcome, "chunk_ids", ()) or ()) if cid)
+        named.update((str(cid), None) for cid in (getattr(outcome, "chunk_ids", ()) or ()) if cid)
     for task in raw_tasks:
-        found.update((str(cid), None) for cid in task.result_chunk_ids if cid)
-    return list(found)
+        named.update((str(cid), None) for cid in task.result_chunk_ids if cid)
+    readable: Resolution = yield "resolve", (list(named), as_of), {}
+
+    descendants: dict[str, list[str]] = {}
+    for child, parents in ancestors.items():
+        for parent in parents:
+            descendants.setdefault(parent, []).append(child)
+    queue = [cid for cid in named if cid in descendants and cid not in readable]
+    tainted: set[str] = set()
+    while queue:
+        for child in descendants.get(queue.pop(), ()):
+            if child not in tainted:
+                tainted.add(child)
+                queue.append(child)
+    return readable, tainted, complete and readable.complete
 
 
-def _hide_unreadable(
-    observation: Observation, readable: Resolution, lineage: Sequence[ChunkEdge]
+def _readable_observation(
+    observation: Observation, metadata: Mapping[str, Any], readable: Resolution, tainted: bool
 ) -> Observation:
     """Drop every trace of what ``readable`` does not contain.
 
     An objection by, or to, something the caller cannot read is no objection.
     An unreadable source or successor stays as :data:`UNRESOLVED_REFERENCE`, so
-    the item is neither independent nor current by mistake.
+    the item is neither independent nor current by mistake. ``tainted`` says
+    that some ancestor, however far away, is unreadable.
     """
 
     def known(reference: str) -> bool:
         return _reference_head(reference) in readable
 
     parents = [ref if known(ref) else UNRESOLVED_REFERENCE for ref in observation.parent_ids]
-    if any(edge.src_chunk_id == observation.id and edge.dst_chunk_id not in readable for edge in lineage):
+    if tainted:
         parents.append(UNRESOLVED_REFERENCE)
     successor = observation.superseded_by
     dissent = observation.dissent_from
-    return observation.model_copy(
-        update={
-            "parent_ids": tuple(dict.fromkeys(parents)),
-            "contradicted_by": tuple(ref for ref in observation.contradicted_by if known(ref)),
-            "superseded_by": successor if successor is None or known(successor) else UNRESOLVED_REFERENCE,
-            "dissent_from": dissent if dissent is None or known(dissent) else None,
-        }
-    )
+    update: dict[str, Any] = {
+        "parent_ids": tuple(dict.fromkeys(parents)),
+        "contradicted_by": tuple(ref for ref in observation.contradicted_by if known(ref)),
+        "superseded_by": successor if successor is None or known(successor) else UNRESOLVED_REFERENCE,
+        "dissent_from": dissent if dissent is None or known(dissent) else None,
+    }
+    for name in _FREE_TEXT_IDS:
+        value = metadata.get(name)  # a computed revision or digest is no reference
+        if value and not readable.may_name(_reference_head(str(value))):
+            update[name] = UNRESOLVED_REFERENCE
+    return observation.model_copy(update=update)
 
 
 def _build_observations(
@@ -581,9 +707,8 @@ def _build_observations(
     scope: InsightScope,
     *,
     captured_at: datetime,
-    created_at_by_id: Mapping[str, float],
     readable: Resolution | None,
-    lineage: Sequence[ChunkEdge],
+    tainted: Collection[str] = (),
 ) -> tuple[Observation, ...]:
     contra_map: dict[str, list[str]] = {}
     for edge in contradictions:
@@ -594,6 +719,11 @@ def _build_observations(
         if not rec or rec.get("chunk") is None or (readable is not None and cid not in readable):
             continue
         chunk: SubconsciousChunk = rec["chunk"]
+        if readable is not None:
+            # The version that was judged, not one that was loaded before it.
+            chunk = readable.records[cid].chunk
+            if chunk.chunk_id != cid:
+                continue  # merged away meanwhile
         if not scope.allows(
             pipeline_id=chunk.pipeline_id,
             scope=chunk.scope,
@@ -603,24 +733,32 @@ def _build_observations(
         ):
             continue
         if readable is not None:
-            # References are free text; one that is not an id would fail validation.
-            chunk = chunk.model_copy(
-                update={
-                    "source_refs": [
-                        ref if _reference_head(ref) in readable else UNRESOLVED_REFERENCE for ref in chunk.source_refs
-                    ]
-                }
+            # References are free text. One that is no id would fail validation, with others in the message.
+            update: dict[str, Any] = {
+                name: UNRESOLVED_REFERENCE
+                for name in ("caused_by", "evidence_id", "raw_ref", "superseded_by")
+                if getattr(chunk, name) and _reference_head(getattr(chunk, name)) not in readable
+            }
+            update["source_refs"] = [
+                ref if _reference_head(ref) in readable else UNRESOLVED_REFERENCE for ref in chunk.source_refs
+            ]
+            chunk = chunk.model_copy(update=update)
+        try:
+            observation = chunk_to_observation(
+                chunk,
+                tombstoned=bool(rec.get("tombstoned", False)),
+                aliased_to=aliases.get(cid),
+                contradicted_by=contra_map.get(cid, ()),
+                created_at=rec.get("created_at"),
+                captured_at=captured_at,
             )
-        observation = chunk_to_observation(
-            chunk,
-            tombstoned=bool(rec.get("tombstoned", False)),
-            aliased_to=aliases.get(cid),
-            contradicted_by=contra_map.get(cid, ()),
-            created_at=created_at_by_id.get(cid),
-            captured_at=captured_at,
-        )
+        except ValueError:
+            if readable is None:
+                raise
+            raise SnapshotValidationError("a chunk has metadata that cannot be used in a snapshot") from None
         observations.append(
-            observation if readable is None else _hide_unreadable(observation, readable, lineage)
+            observation if readable is None
+            else _readable_observation(observation, _parse_chunk_metadata(chunk), readable, cid in tainted)
         )
     return tuple(observations)
 
@@ -744,6 +882,7 @@ def capture_snapshot_sync(
     principal may not read now. Quarantined chunks look exactly like missing ones.
     """
     if guard is not None:
+        guard.require_store(store)
         principal_id, pipeline_id, access_filter, visible_pipelines = _guarded_scope(
             guard.boundary(),
             principal_id=principal_id,
@@ -763,13 +902,16 @@ def capture_snapshot_sync(
 
     search_complete = True
     search_reasons: list[str] = []
-    created_at_by_id: dict[str, float] = {}
     ids: list[str] = list(dict.fromkeys(str(cid) for cid in seed_ids if cid))
 
     if ids:
         # Seed-only captures do not scan the full store.
         search_complete = False
         search_reasons.append("seed_only_capture")
+    elif guard is not None and hasattr(store, "list_chunks"):
+        ids, search_complete = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard)
+        if not search_complete:
+            search_reasons.append("bounded_chunk_scan")
     elif hasattr(store, "list_chunks"):
         offset = 0
         total_reported: int | None = None
@@ -790,8 +932,6 @@ def capture_snapshot_sync(
                 if isinstance(item, Mapping) and item.get("chunk_id"):
                     cid = str(item["chunk_id"])
                     page_ids.append(cid)
-                    if item.get("created_at") is not None:
-                        created_at_by_id[cid] = float(item["created_at"])
             ids.extend(page_ids)
             offset += len(chunk_dicts)
             if total_reported is not None and offset >= total_reported:
@@ -832,16 +972,12 @@ def capture_snapshot_sync(
             task_list_error = type(exc).__name__ if guard is not None else f"{type(exc).__name__}: {exc}"
 
     readable: Resolution | None = None
-    lineage: list[ChunkEdge] = []
+    tainted: Collection[str] = ()
     if guard is not None:
-        if ids:
-            lineage = store.get_chunk_edges(
-                ids, edge_types=["derived_from", "caused_by"], direction="out", limit=None
-            )
-        readable = guard.resolve(
-            _referenced_ids(records, [*edges, *lineage], raw_outcomes, raw_tasks), as_of_dt.timestamp()
+        readable, tainted, followed = _drive(
+            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard
         )
-        if not readable.complete:
+        if not followed:
             search_complete = False
             search_reasons.append("unresolved_references")
 
@@ -852,16 +988,15 @@ def capture_snapshot_sync(
         edges,
         scope,
         captured_at=as_of_dt,
-        created_at_by_id=created_at_by_id,
         readable=readable,
-        lineage=lineage,
+        tainted=tainted,
     )
     outcome_records = dict(records)
     missing_outcome_cids = sorted(
         {str(cid) for o in raw_outcomes for cid in (getattr(o, "chunk_ids", ()) or ()) if cid}
         - outcome_records.keys()
     )
-    if missing_outcome_cids:
+    if missing_outcome_cids and hasattr(store, "get_chunk_records_by_ids"):
         outcome_records.update(store.get_chunk_records_by_ids(missing_outcome_cids))
     outcomes = _filter_authorized_outcomes(
         raw_outcomes,
@@ -917,6 +1052,7 @@ async def capture_snapshot_async(
     DB driver. ``guard`` works as in :func:`capture_snapshot_sync`.
     """
     if guard is not None:
+        guard.require_store(store)
         principal_id, pipeline_id, access_filter, visible_pipelines = _guarded_scope(
             await guard.boundary(),
             principal_id=principal_id,
@@ -940,6 +1076,10 @@ async def capture_snapshot_async(
     if ids:
         search_complete = False
         search_reasons.append("seed_only_capture")
+    elif guard is not None and hasattr(store, "async_graph_data"):
+        ids, search_complete = await _drive_async(_list_readable(str(pipeline_id), limit, paged=False), store, guard)
+        if not search_complete:
+            search_reasons.append("bounded_async_graph_scan")
     elif hasattr(store, "async_graph_data"):
         # Request limit + 1 to detect whether results were truncated by the cap.
         gdata = await store.async_graph_data(
@@ -987,16 +1127,12 @@ async def capture_snapshot_async(
             task_list_error = type(exc).__name__ if guard is not None else f"{type(exc).__name__}: {exc}"
 
     readable: Resolution | None = None
-    lineage: list[ChunkEdge] = []
+    tainted: Collection[str] = ()
     if guard is not None:
-        if ids:
-            lineage = await store.async_get_chunk_edges(
-                ids, edge_types=["derived_from", "caused_by"], direction="out", limit=None
-            )
-        readable = await guard.resolve(
-            _referenced_ids(records, [*edges, *lineage], raw_outcomes, raw_tasks), as_of_dt.timestamp()
+        readable, tainted, followed = await _drive_async(
+            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard
         )
-        if not readable.complete:
+        if not followed:
             search_complete = False
             search_reasons.append("unresolved_references")
 
@@ -1007,16 +1143,15 @@ async def capture_snapshot_async(
         edges,
         scope,
         captured_at=as_of_dt,
-        created_at_by_id={},
         readable=readable,
-        lineage=lineage,
+        tainted=tainted,
     )
     outcome_records = dict(records)
     missing_outcome_cids = sorted(
         {str(cid) for o in raw_outcomes for cid in (getattr(o, "chunk_ids", ()) or ()) if cid}
         - outcome_records.keys()
     )
-    if missing_outcome_cids:
+    if missing_outcome_cids and hasattr(store, "async_get_chunk_records_by_ids"):
         outcome_records.update(await store.async_get_chunk_records_by_ids(missing_outcome_cids))
     outcomes = _filter_authorized_outcomes(
         raw_outcomes,

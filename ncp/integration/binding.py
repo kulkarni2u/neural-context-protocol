@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -30,16 +31,20 @@ def store_identity(store: Any) -> str:
 
     It is built from the location only: no credentials, and nothing that can
     be read back. The same database under another host name or path is a
-    different identity, which fails closed.
+    different identity, which fails closed. A DSN that leaves the host or the
+    database to the environment is refused: two of those would look alike.
     """
     dsn = getattr(store, "dsn", None)
     if isinstance(dsn, str):
         from psycopg.conninfo import conninfo_to_dict
 
         info = conninfo_to_dict(dsn)
+        host = [str(info[name]) for name in ("host", "hostaddr") if info.get(name)]
+        if not host or not info.get("dbname"):
+            raise InvalidInput("protected reads need a PostgreSQL DSN that names host and dbname")
         return digest(
-            "pgvector", str(info.get("host") or info.get("hostaddr") or ""), str(info.get("port") or "5432"),
-            str(info.get("dbname") or info.get("user") or ""), str(store.schema), str(store.table_prefix),
+            "pgvector", *host, str(info.get("port") or "5432"), str(info["dbname"]), str(store.schema),
+            str(store.table_prefix),
         )
     path = getattr(store, "path", None)
     if isinstance(path, (str, Path)):
@@ -51,14 +56,13 @@ def expected_binding(store: Any, project: str | Path) -> dict[str, str]:
     return {"project": digest("project", os.path.realpath(project)), "store": store_identity(store)}
 
 
-def read_binding(state: Sidecar, principal_scope: str) -> dict[str, str] | None:
+def read_binding(connection: sqlite3.Connection, principal_scope: str) -> dict[str, str] | None:
     """The latest binding recorded for this principal scope."""
-    with state.read() as connection:
-        row = connection.execute(
-            "SELECT detail_json FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=?"
-            " AND entity_id=? ORDER BY seq DESC LIMIT 1",
-            (principal_scope, _NAMESPACE, _KIND, _ENTITY),
-        ).fetchone()
+    row = connection.execute(
+        "SELECT detail_json FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=?"
+        " AND entity_id=? ORDER BY seq DESC LIMIT 1",
+        (principal_scope, _NAMESPACE, _KIND, _ENTITY),
+    ).fetchone()
     return None if row is None else json.loads(row["detail_json"])
 
 
@@ -74,7 +78,8 @@ def bind_sidecar(
     """
     authorize(directory, scope, reviewer=True)
     wanted = expected_binding(store, project)
-    current = read_binding(state, scope.principal_scope)
+    with state.read() as connection:
+        current = read_binding(connection, scope.principal_scope)
     if current == wanted:
         return False
     if current is not None and not replace:

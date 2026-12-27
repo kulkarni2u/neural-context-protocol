@@ -218,10 +218,19 @@ class BaseStore(ABC):
         """
         return []
 
+    def get_chunk_copies(self, ids: Sequence[str]) -> list[str]:
+        """Ids of the chunks whose ``raw_ref`` is one of ``ids``. Scans; not for hot paths."""
+        return []
+
+    async def async_get_chunk_copies(self, ids: Sequence[str]) -> list[str]:
+        """Asynchronously find the chunks whose ``raw_ref`` is one of ``ids``."""
+        return await anyio.to_thread.run_sync(self.get_chunk_copies, ids)
+
     def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         """Fetch raw chunk records by id without filtering expired/superseded/tombstoned.
 
-        Returns ``{chunk_id: {"chunk": SubconsciousChunk | None, "tombstoned": bool}}``.
+        Returns ``{chunk_id: {"chunk": SubconsciousChunk | None, "tombstoned": bool}}``;
+        the built-in stores add ``created_at`` for a chunk that exists.
         Used by read-only provenance walks (``explain_chunk``).
         """
         return {

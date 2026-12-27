@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -272,10 +272,10 @@ class Sidecar:
 
     # -- overlay ---------------------------------------------------------
 
-    def held_ids(self, scope: Scope) -> set[str]:
+    def held_ids(self, scope: Scope, connection: sqlite3.Connection | None = None) -> set[str]:
         """Chunk ids under quarantine or retired in this scope."""
-        with self.read() as connection:
-            rows = connection.execute(
+        with nullcontext(connection) if connection is not None else self.read() as reader:
+            rows = reader.execute(
                 "SELECT covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=?"
                 " AND state IN ('quarantined', 'retired')",
                 scope.key,

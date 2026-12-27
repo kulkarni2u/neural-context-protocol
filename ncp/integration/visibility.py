@@ -24,6 +24,7 @@ in a response, a report or a log a caller can read.
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -43,12 +44,12 @@ from ncp.consistency.errors import ConsistencyError, StateError
 from ncp.consistency.sources import AsyncStoreBridge, Sources, revision_token
 from ncp.consistency.state import Sidecar
 from ncp.context_policy import AccessFilter
-from ncp.insights.snapshot import QUARANTINE_MARKERS
-from ncp.integration.binding import expected_binding, read_binding
+from ncp.insights.snapshot import QUARANTINE_MARKERS, UNRESOLVED_REFERENCE
+from ncp.integration.binding import expected_binding, read_binding, store_identity
 from ncp.types import SubconsciousChunk
 
-# Longest alias or raw_ref chain that is followed. A longer one is not returned.
-MAX_LINKS = 32
+# Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
+MAX_LINKS = 64
 
 
 class VisibilityUnavailable(ConsistencyError):
@@ -103,6 +104,12 @@ class Resolution:
     def __contains__(self, source_id: object) -> bool:
         return source_id in self.records
 
+    def may_name(self, reference: str) -> bool:
+        """Whether a reference may be shown: to something readable, or to no chunk of this store at all."""
+        if reference in self.records:
+            return True
+        return self.complete and self.internal_reasons.get(reference) is Reason.UNRESOLVED
+
 
 @dataclass(frozen=True, slots=True)
 class Boundary:
@@ -130,7 +137,7 @@ class TaskValidation:
 
     @property
     def requires_revalidation(self) -> bool:
-        return self.registered and self.status is not ContractStatus.VALID
+        return self.status is not ContractStatus.VALID
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -166,6 +173,8 @@ def decide(
     source_id: str, facts: Facts, *, grant: Grant, pipeline_id: str, access_filter: AccessFilter | None, as_of: float,
 ) -> tuple[VisibleRecord | None, Reason | None, bool]:
     """``(record or None, internal reason, whether every link could be followed)``. Reads nothing."""
+    if source_id == UNRESOLVED_REFERENCE:
+        return None, Reason.UNRESOLVED, True  # reserved; a chunk of that name would fill in for hidden ones
     chunk_id = source_id
     seen = {chunk_id}
     while chunk_id in facts.aliases:
@@ -177,25 +186,25 @@ def decide(
         return None, Reason.UNRESOLVED, False
     chunk = _live_chunk(facts, chunk_id)
     if chunk is None:
-        return None, Reason.UNRESOLVED, True
+        return None, Reason.HELD if seen & facts.held else Reason.UNRESOLVED, True
     if not grant.can_see(chunk, pipeline_id) or not (access_filter is None or access_filter.allows_chunk(chunk)):
         return None, Reason.RESTRICTED, True
     if QUARANTINE_MARKERS & set(chunk.conditions):
         return None, Reason.HELD, True
-    if facts.held:
-        if seen & facts.held:
+    if seen & facts.held:
+        return None, Reason.HELD, True
+    # The originals this text was copied from. Only holds matter here, not who may read them.
+    # The chain is followed even if nothing is held, so its length does not tell whether something is.
+    link = chunk.raw_ref
+    copies = {chunk_id}
+    while link and link not in copies:
+        if link in facts.held:
             return None, Reason.HELD, True
-        # The originals this text was copied from. Only holds matter here, not who may read them.
-        link = chunk.raw_ref
-        copies = {chunk_id}
-        while link and link not in copies:
-            if link in facts.held:
-                return None, Reason.HELD, True
-            if link not in facts.loaded:
-                return None, Reason.UNRESOLVED, False
-            copies.add(link)
-            original = _live_chunk(facts, link)
-            link = facts.aliases.get(link) or (None if original is None else original.raw_ref)
+        if link not in facts.loaded:
+            return None, Reason.UNRESOLVED, False
+        copies.add(link)
+        original = _live_chunk(facts, link)
+        link = facts.aliases.get(link) or (None if original is None else original.raw_ref)
     stale = chunk.superseded_by is not None or not _valid_at(chunk, as_of)
     return VisibleRecord(source_id, chunk, revision_token(chunk), stale), Reason.STALE if stale else None, True
 
@@ -226,7 +235,9 @@ class Visibility:
     each one, so reads recover by themselves once a missing sidecar is back.
     A missing, unsafe, unreadable, outdated or wrongly bound sidecar raises
     :class:`VisibilityUnavailable`. It is never created or migrated here, and
-    there is no fallback to the bare store.
+    there is no fallback to the bare store. A file that is older than one this
+    object has already read is refused too; after restoring a backup, compare
+    its holds with what happened since and start again.
     """
 
     def __init__(
@@ -237,8 +248,10 @@ class Visibility:
         self.directory = directory
         self.clock = clock or SystemClock()
         self.sources = Sources(store, config=config)
+        self._store = store
         self._binding = expected_binding(store, project)
         self._opened: tuple[tuple[int, ...], Sidecar] | None = None
+        self._newest = 0
 
     def guard(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> ReadGuard:
         """This policy for one scope. ``access_filter`` narrows the principal's own; it cannot widen it."""
@@ -260,8 +273,8 @@ class Visibility:
         One batch of store reads per link followed, whatever the number of ids.
         """
         grant = authorize(self.directory, scope)
-        with _unavailable():
-            held = frozenset(self.sources.held(self._sidecar(scope), scope))
+        held = self._holds(scope)
+        held |= frozenset(self.sources.aliases(held).values())
         ids = [i for i in dict.fromkeys(chunk_ids) if i]
         facts = self._load(ids, held)
         at = self.clock.now() if as_of is None else as_of
@@ -293,9 +306,8 @@ class Visibility:
             aliases.update(self.sources.aliases(batch))
             loaded |= frontier
             frontier = {aliases[i] for i in batch if i in aliases}
-            if held:  # copies matter only if some original could be held
-                frontier |= {r["chunk"].raw_ref for r in found.values() if r.get("chunk") is not None
-                             and r["chunk"].raw_ref}
+            frontier |= {r["chunk"].raw_ref for r in found.values() if r.get("chunk") is not None
+                         and r["chunk"].raw_ref}
             frontier -= loaded
         return Facts(records, aliases, frozenset(loaded), held)
 
@@ -329,17 +341,41 @@ class Visibility:
             tuple(sorted(found, key=lambda item: (item[0], item[1] or ""))),
         )
 
+    def require_store(self, store: Any) -> None:
+        """Refuse to judge the rows of another store than the one the sidecar is bound to."""
+        with _unavailable():
+            if store is not self._store and store_identity(store) != self._binding["store"]:
+                raise StateError("the guard belongs to another store")
+
+    def _holds(self, scope: Scope) -> frozenset[str]:
+        with _unavailable():
+            state = self._open()
+            with state.read() as connection:  # binding and holds from the same moment
+                self._check(connection, scope)
+                return frozenset(state.held_ids(scope, connection))
+
     def _sidecar(self, scope: Scope) -> Sidecar:
         """The checked and correctly bound sidecar."""
+        state = self._open()
+        with state.read() as connection:
+            self._check(connection, scope)
+        return state
+
+    def _open(self) -> Sidecar:
         info = os.lstat(self.path)
         seen = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_uid)
-        if self._opened is None or self._opened[0] != seen:
-            self._opened = None
-            self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False))
-        state = self._opened[1]
-        if read_binding(state, scope.principal_scope) != self._binding:
+        opened = self._opened  # one read: other threads may replace it
+        if opened is None or opened[0] != seen:
+            opened = self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False))
+        return opened[1]
+
+    def _check(self, connection: sqlite3.Connection, scope: Scope) -> None:
+        if read_binding(connection, scope.principal_scope) != self._binding:
             raise StateError("the sidecar is not bound to this project and store")
-        return state
+        newest = int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0])
+        if newest < self._newest:
+            raise StateError("the sidecar was replaced by an older copy")
+        self._newest = newest
 
 
 _SEVERITY = [ContractStatus.VALID, ContractStatus.UNKNOWN, ContractStatus.STALE, ContractStatus.EXPIRED]
@@ -361,6 +397,9 @@ class ReadGuard:
     visibility: Visibility
     scope: Scope
     access_filter: AccessFilter | None = None
+
+    def require_store(self, store: Any) -> None:
+        self.visibility.require_store(store)
 
     def boundary(self) -> Boundary:
         return self.visibility.boundary(self.scope, access_filter=self.access_filter)
@@ -402,6 +441,9 @@ class AsyncReadGuard:
     @property
     def scope(self) -> Scope:
         return self.sync.scope
+
+    def require_store(self, store: Any) -> None:
+        self.sync.visibility.require_store(store)
 
     async def boundary(self) -> Boundary:
         return await anyio.to_thread.run_sync(self.sync.boundary)

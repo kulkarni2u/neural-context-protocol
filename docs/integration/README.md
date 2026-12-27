@@ -22,6 +22,10 @@ A chunk may be read when all of this is true **now**:
    of (`raw_ref`). A `status:quarantined` marker in its conditions adds a hold;
    removing the marker does not lift one.
 
+A hold is placed on every stored version of the text: the item, the originals
+it was filtered from, and all their copies. That list is kept with the hold, so
+a copy that is merged, rewritten or loses its original later stays held.
+
 Everything else looks missing. Responses, reports and exceptions do not say
 that something was left out, how many, or why.
 
@@ -64,9 +68,13 @@ In a guarded snapshot:
   `ncp:unresolved-reference`. It stands for missing, hidden and held references
   alike, and keeps a chunk derived from a held one from counting as independent
   evidence;
-- if a chain of aliases or copies is cyclic or longer than 32 links, the chunk
-  is left out and the snapshot is marked incomplete, so consensus and coverage
-  answer `unknown`.
+- the same marker is added to a chunk with an unreadable ancestor at any
+  distance, and replaces metadata (`claim_id`, `source_event`, `key`,
+  `provider`, `revision`, `value_digest`) that is the id of an unreadable chunk;
+- `limit` and `search_complete` count readable chunks only;
+- if a chain of aliases is cyclic, or a chain of aliases or copies is longer
+  than 64 links, the chunk is left out and the snapshot is marked incomplete,
+  so consensus and coverage answer `unknown`.
 
 ## When the sidecar is not there
 
@@ -76,7 +84,12 @@ unsafe permissions, raises `VisibilityUnavailable`
 and no empty sidecar is created. The file is checked on each read, so reads
 work again once it is back.
 
-The binding is a row in the sidecar's audit trail, not a new schema version. An
+A sidecar that is older than one the process has already read is refused, since
+it would lift the holds placed in between. A new process cannot tell: after you
+restore a backup, place the later holds again before protected work resumes.
+
+The binding names the store by its connection target, so the DSN must contain
+the host and the database name. It is a row in the sidecar's audit trail, not a new schema version. An
 older NCP version can still open the file.
 
 ## Supported reads and limits
@@ -89,6 +102,10 @@ older NCP version can still open the file.
 
 - A hold belongs to one principal scope and pipeline. A global chunk held in one
   pipeline can still be read in another.
+- `assess_support` and `coverage` called with `store=` read the bare store, also
+  when they are given a guarded snapshot.
+- A paraphrase or summary is a new chunk, not a copy. It stays readable when its
+  source is held, but does not count as independent evidence.
 - Whoever has the bare store, or its database, is not restricted by this.
 - A snapshot is a reading, not a lock: a hold placed after it was captured shows
   in the next one.
