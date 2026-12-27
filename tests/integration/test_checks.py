@@ -254,10 +254,12 @@ def test_both_paths_stop_at_the_same_boundary(deployment, kind, name, at) -> Non
     anyio.run(main)
 
 
+@pytest.mark.parametrize("kind", ["sqlite", "pgvector-sync"], indirect=True)
 def test_without_a_guard_the_stale_marker_does_come_out(deployment, kind) -> None:
-    """The control: the same events really do put stale text into later pieces."""
-    if kind == "pgvector-async":
-        pytest.skip("the async store has no context assembly of its own, so nothing unguarded to compare with")
+    """The control: the same events really do put stale text into later pieces.
+
+    Not on the async store: it assembles no context of its own, so there is nothing unguarded.
+    """
 
     async def main() -> None:
         async with deployment(kind) as d:
