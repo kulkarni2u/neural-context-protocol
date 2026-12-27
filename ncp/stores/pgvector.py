@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 import hashlib
@@ -27,8 +27,10 @@ from ncp.stores.base import (
     _forget_selector,
     _validate_turn_chunk_relation,
     _vacuum_cutoff,
+    complete_turn_sources,
     merge_outcome_chunk_rows,
     resolve_gc_limits,
+    turn_source_rows,
 )
 from ncp.stores.bitemporal import collect_successor_ids, filter_bitemporal
 from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
@@ -79,6 +81,7 @@ from ncp.types import CalibrationReport, ChunkEdge, ConsolidationReport, Conscio
 logger = logging.getLogger("ncp")
 
 _IN_BATCH = 500  # ids per IN (...) query
+_DROP_TURN_SOURCES = "DELETE FROM {schema}.{prefix}turn_chunks WHERE turn_id = %s AND relation LIKE 'source:%%'"
 _FORGET_BATCH = 200  # forget's per-table queries bind each id up to twice
 
 
@@ -1887,6 +1890,40 @@ class PgvectorStore(BaseStore):
                 self._close_cursor(cursor)
         return created
 
+    def link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        now = time.time()
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(self._sql(_DROP_TURN_SOURCES), (turn_id,))
+                for chunk_id, relation in turn_source_rows(revisions):
+                    cursor.execute(
+                        self._sql(
+                            "INSERT INTO {schema}.{prefix}turn_chunks (turn_id, chunk_id, relation, created_at)"
+                            " VALUES (%s, %s, %s, %s)"
+                        ),
+                        (turn_id, chunk_id, relation, now),
+                    )
+                connection.commit()
+            finally:
+                self._close_cursor(cursor)
+
+    def get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        "SELECT turn_id, chunk_id, relation FROM {schema}.{prefix}turn_chunks"
+                        " WHERE turn_id = ANY(%s) AND relation LIKE %s ORDER BY turn_id, chunk_id"
+                    ),
+                    (list(turn_ids), "source:%"),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        return complete_turn_sources((row["turn_id"], row["chunk_id"], row["relation"]) for row in rows)
+
     def record_outcome(self, outcome: OutcomeRecord) -> bool:
         chunk_ids = outcome.chunk_ids
         with self._connect() as connection:
@@ -1896,7 +1933,8 @@ class PgvectorStore(BaseStore):
                 if outcome.turn_id and not chunk_ids:
                     cursor.execute(
                         self._sql(
-                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks WHERE turn_id = %s"
+                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks"
+                            " WHERE turn_id = %s AND relation IN ('wrote', 'retrieved')"
                             " ORDER BY CASE relation WHEN 'wrote' THEN 0 ELSE 1 END, created_at, chunk_id"
                         ),
                         (outcome.turn_id,),
@@ -3190,6 +3228,8 @@ class PgvectorStore(BaseStore):
         with self._connect() as connection:
             cursor = connection.cursor()
             try:
+                # They belong to the text this replaces.
+                cursor.execute(self._sql(_DROP_TURN_SOURCES), (record.turn_id,))
                 cursor.execute(
                     self._sql(
                         """

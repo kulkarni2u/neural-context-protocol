@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from functools import partial
 import time
 from typing import Any
@@ -39,6 +39,27 @@ def _validate_turn_chunk_relation(relation: str) -> str:
             f"invalid turn-chunk relation {relation!r}; expected one of {sorted(TURN_CHUNK_RELATIONS)}"
         )
     return relation
+
+
+# A turn's complete sources are kept next to its links, one row each, with relation
+# "source:<how many>:<revision>". If one is deleted later, the others no longer add up.
+SOURCE_RELATION = "source:"
+
+
+def turn_source_rows(revisions: Mapping[str, str]) -> list[tuple[str, str]]:
+    """``(chunk_id, relation)`` rows for all sources of one turn."""
+    return [(chunk_id, f"{SOURCE_RELATION}{len(revisions)}:{revision}") for chunk_id, revision in revisions.items()]
+
+
+def complete_turn_sources(rows: Iterable[tuple[str, str, str]]) -> dict[str, dict[str, str]]:
+    """``{turn_id: {chunk_id: revision}}`` from ``(turn_id, chunk_id, relation)``, only where no row is missing."""
+    found: dict[str, dict[str, str]] = {}
+    counts: dict[str, set[str]] = {}
+    for turn_id, chunk_id, relation in rows:
+        count, _, revision = relation.removeprefix(SOURCE_RELATION).partition(":")
+        found.setdefault(turn_id, {})[chunk_id] = revision
+        counts.setdefault(turn_id, set()).add(count)
+    return {turn_id: sources for turn_id, sources in found.items() if counts[turn_id] == {str(len(sources))}}
 
 
 def merge_outcome_chunk_rows(*row_groups: Sequence[object]) -> list[str]:
@@ -332,6 +353,30 @@ class BaseStore(ABC):
     async def async_link_turn_chunks(self, turn_id: str, chunk_ids: Sequence[str], *, relation: str) -> int:
         """Asynchronously link chunks to a turn."""
         return await anyio.to_thread.run_sync(partial(self.link_turn_chunks, turn_id, chunk_ids, relation=relation))
+
+    def link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        """Record everything a turn's text rests on: ``{chunk_id: revision}``, complete, in one step.
+
+        It replaces what was recorded before, and so does ``log_turn_record``
+        with nothing. Outcomes do not credit these rows; that is what
+        ``link_turn_chunks`` is for.
+        """
+
+    async def async_link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        """Asynchronously record the sources of a turn."""
+        await anyio.to_thread.run_sync(self.link_turn_sources, turn_id, revisions)
+
+    def get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        """What ``link_turn_sources`` recorded, per turn.
+
+        A turn is missing if nothing was recorded, or if one of its sources
+        was deleted since. Read that as "unknown", never as "no source".
+        """
+        return {}
+
+    async def async_get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        """Asynchronously read the recorded sources of turns."""
+        return await anyio.to_thread.run_sync(self.get_turn_sources, turn_ids)
 
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Asynchronously record a task outcome."""
@@ -1468,6 +1513,35 @@ class BaseStore(ABC):
             max_items=max_items,
             min_confidence=min_confidence,
         )
+        return await anyio.to_thread.run_sync(fn)
+
+    async def async_peek_whispers(
+        self,
+        *,
+        agent_id: str,
+        pipeline_id: str | None = None,
+        max_items: int = 3,
+        min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
+    ) -> list[Whisper]:
+        """Asynchronously return eligible whispers without consuming them."""
+        fn = partial(
+            self.peek_whispers,
+            agent_id=agent_id,
+            pipeline_id=pipeline_id,
+            max_items=max_items,
+            min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
+        )
+        return await anyio.to_thread.run_sync(fn)
+
+    async def async_get_pipeline_goal_versions(
+        self, *, pipeline_id: str, current_agent: str | None = None
+    ) -> dict[str, int]:
+        """Asynchronously return the latest goal_version for each agent in a pipeline."""
+        fn = partial(self.get_pipeline_goal_versions, pipeline_id=pipeline_id, current_agent=current_agent)
         return await anyio.to_thread.run_sync(fn)
 
     async def async_acknowledge_whispers(

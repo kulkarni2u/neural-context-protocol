@@ -5,12 +5,12 @@ Implements the normative 7-step assembly sequence from NCP spec §6.1.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 
@@ -27,6 +27,8 @@ from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
 if TYPE_CHECKING:
+    from ncp.integration.reads import Basis, ProtectedStore
+    from ncp.integration.visibility import ReadGuard
     from ncp.ontology.enrichment import GraphContext, OntologyEnricher
 
 
@@ -56,6 +58,9 @@ class AssemblyResult:
     fanin_dropped_malformed_count: int = 0
     # chunk_id -> EvidenceSource for every chunk in ``chunks`` (post-trim).
     evidence_sources: dict[str, str] = field(default_factory=dict)
+    # Only with a read guard: every chunk the context rests on, in its revision,
+    # those of earlier turns included.
+    basis: Basis | None = None
     # Opt-in ontology enrichment (``None`` unless an enricher ran). Graph path
     # statements cite evidence chunk ids but are not stored chunks, so they
     # never enter ``chunks`` / ``stored_evidence_ids`` (no false outcome credit).
@@ -75,6 +80,11 @@ class AssemblyResult:
     # distilled ones: the reader holds only the shortened text). A server uses
     # it as the session's delivered-state update for cross-turn delta.
     delivered_hashes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def sources(self) -> dict[str, str] | None:
+        """``{chunk_id: revision}`` of what a guarded context rests on. Pass it on to ``post_turn``."""
+        return None if self.basis is None else self.basis.revisions
 
     @property
     def ontology(self) -> dict[str, object] | None:
@@ -145,6 +155,10 @@ def stored_evidence_ids(
     return list(ids)
 
 
+def _no_check() -> None:
+    """Nothing to check without a guard."""
+
+
 class Assembler:
     """Full V1 assembler implementing the normative 7-step sequence (§6.1).
 
@@ -163,13 +177,31 @@ class Assembler:
     def __init__(
         self,
         *,
-        store: BaseStore,
+        store: BaseStore | None = None,
         encoder: PidginEncoder | None = None,
         middleware: MiddlewarePipeline | None = None,
         config: NCPConfig | None = None,
         ontology: OntologyEnricher | None = None,
         access_filter: Any | None = None,
+        guard: ReadGuard | None = None,
     ) -> None:
+        """``guard`` limits every read to what its principal may read now.
+
+        It brings its own store and does not allow ``ontology``: graph
+        statements are not checked against holds. ``access_filter`` narrows it
+        for everything the context shows: chunks, references, whispers and
+        earlier turns.
+        """
+        self._protected: ProtectedStore | None = None
+        if guard is not None:
+            if ontology is not None:
+                raise ValueError("ontology enrichment is not available with a read guard")
+            guard = guard.narrowed(access_filter)
+            self._protected = guard.store()
+            access_filter = guard.boundary().access_filter
+            store = cast(BaseStore, self._protected)
+        if store is None:
+            raise ValueError("Assembler needs a store or a guard")
         self.store = store
         # Opt-in graph enrichment hook. ``None`` (the default, and whenever the
         # ontology is disabled or resolves to off) keeps every step below
@@ -247,6 +279,8 @@ class Assembler:
         GraphContext | None,
     ]:
         conscious, budget = self.middleware.pre_assemble(conscious, budget)
+        if self._protected is not None:
+            conscious = self._protected.check_agent(conscious)
         coherence_report = self.coherence.check(conscious)
         coherence_alerts = coherence_report.alerts
         hydrated = conscious if ctx_window is None else conscious.model_copy(update={"ctx_window": ctx_window})
@@ -556,6 +590,45 @@ class Assembler:
         as_of: float | None = None,
         delta: DeltaContext | None = None,
     ) -> AssemblyResult:
+        """Assemble the context. With a guard it is checked again before it is returned.
+
+        A context that rests on something withdrawn meanwhile is thrown away
+        and assembled once more; if that happens twice, ``ReadInterrupted``
+        is raised.
+        """
+        def once() -> AssemblyResult:
+            return self._assemble(
+                conscious=conscious, budget=budget, query_text=query_text, ctx_window=ctx_window, k=k,
+                diversity_limit=diversity_limit, max_tokens=max_tokens, as_of=as_of, delta=delta,
+            )
+
+        if self._protected is None:
+            return once()
+        for _ in range(2):
+            self._protected.start_context()
+            result = once()
+            result.basis = self._protected.basis_of(result, as_of)
+            if result.basis is not None:
+                named = self._protected.readable_ids(chunk_id for chunk_id, _ in result.evicted_high_relevance)
+                result.evicted_high_relevance = [e for e in result.evicted_high_relevance if e[0] in named]
+                return result
+        from ncp.integration.reads import ReadInterrupted
+
+        raise ReadInterrupted()
+
+    def _assemble(
+        self,
+        *,
+        conscious: ConsciousBlock,
+        budget: BudgetContext,
+        query_text: str | None,
+        ctx_window: int | None,
+        k: int | None,
+        diversity_limit: int | None,
+        max_tokens: int | None,
+        as_of: float | None,
+        delta: DeltaContext | None,
+    ) -> AssemblyResult:
         encode_now = time.time()
         (
             hydrated,
@@ -701,8 +774,14 @@ class Assembler:
         Note: ``middleware.post_assemble`` is NOT called on yielded sections.
         Callers that use post_assemble middleware should apply it to the
         concatenated result: ``mw.post_assemble("\\n\\n".join(t for _, t in sections))``.
+
+        With a guard, holds and access are checked before each section, and
+        ``ReadInterrupted`` ends the iteration if something shown in it was
+        withdrawn or changed. A section that was already yielded cannot be taken back.
         """
         encode_now = time.time()
+        if self._protected is not None:
+            self._protected.start_context()
         prepared = self._prepare_assembly(
             conscious=conscious,
             budget=budget,
@@ -717,17 +796,25 @@ class Assembler:
         )
         hydrated, budget, combined_chunks, combined_whispers = prepared[:4]
         graph = prepared[-1]
+        check: Callable[[], None] = _no_check
+        if self._protected is not None:
+            from ncp.integration.reads import Emission, ShownParts
+
+            shown = ShownParts(combined_chunks, combined_whispers, prepared[-2])
+            check = Emission(self._protected, shown, as_of=as_of).check
 
         conscious_text = self.encoder._encode_conscious(hydrated)
         yield "conscious", conscious_text
 
         if combined_chunks:
+            check()
             yield "subconscious", self.encoder._encode_subconscious(combined_chunks)
 
         if graph is not None and graph.text is not None:
             yield "ontology", graph.text
 
         if combined_whispers:
+            check()
             yield "whispers", self.encoder._encode_whispers(combined_whispers, now=encode_now)
 
         budget_text = self.encoder._encode_budget(budget)
@@ -838,6 +925,7 @@ class Assembler:
             conscious_tokens=result.conscious_tokens,
             conscious_truncated=result.conscious_truncated,
             delivered_hashes=delivered_hashes_for(chunks),
+            basis=result.basis,
         )
 
     def apply_post_middleware(self, text: str) -> str:
@@ -857,7 +945,14 @@ class Assembler:
         memory_chunks: list[SubconsciousChunk] | None = None,
         ack_whisper_ids: list[str] | None = None,
         retrieved_chunk_ids: list[str] | None = None,
+        sources: Mapping[str, str] | None = None,
     ) -> TurnRecord:
+        """Record a finished turn.
+
+        With a read guard, ``sources`` is ``AssemblyResult.sources`` of the
+        context the turn was given. Without it the turn is stored, but no
+        guarded read shows it, because what it rests on is not known.
+        """
         record = TurnRecord(
             turn_id=response.turn_id,
             agent_id=conscious.agent_id,
@@ -899,6 +994,9 @@ class Assembler:
                 link(record.turn_id, written_chunk_ids, relation="wrote")
             if retrieved_chunk_ids:
                 link(record.turn_id, retrieved_chunk_ids, relation="retrieved")
+        if self._protected is not None and sources is not None:
+            self._protected.record_sources(
+                record.turn_id, sources, retrieved=retrieved_chunk_ids or (), wrote=written_chunk_ids)
 
         return record
 

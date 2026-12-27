@@ -22,6 +22,16 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `guard`; with it, a chunk quarantined through the sidecar, its merged and
   filtered copies, and outcomes that rest on it no longer count as evidence.
   `docs/integration/README.md` lists the guarded reads and the limits.
+- `get_context`, `run`, `stream` and `Assembler` accept a `guard`. Context,
+  recent turns, whispers, linked chunks and memos then contain only what the
+  principal may read now. `run` starts over once and `stream` stops if that
+  changes meanwhile; `task_id` requires a valid task contract. The same guard
+  works in regret replay, cached reports and the debt report, which now also
+  ranks open holds and unresolved impacts.
+- `AsyncPgvectorStore` gained `async_peek_whispers` and
+  `async_get_pipeline_goal_versions`; every store records what a turn rests on:
+  `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as
+  `async_link_turn_sources` and `async_get_turn_sources`.
 - A quarantine now covers every stored copy of the text: all originals along
   `raw_ref` and all copies of them, not only the direct original.
 - `Sidecar(path, create=False)` opens an existing sidecar and never creates or

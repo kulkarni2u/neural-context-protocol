@@ -1267,28 +1267,63 @@ def assert_no_raw_text(payload: Any, *, path: str = "report") -> None:
 
 @dataclass
 class AccessCheckedCache:
-    """Boundary-aware cache that invalidates entries when scope, principal, or access rules change."""
+    """Boundary-aware cache that invalidates entries when scope, principal, or access rules change.
 
-    _entries: dict[str, tuple[str, Any]] = field(default_factory=dict)
+    With ``guard``, an entry also needs ``sources``: the resolution it was
+    computed from. It is reused only by the same principal in the same
+    pipeline, and only while each source can still be read at the same
+    revision. Without complete sources it is not kept.
+    """
 
-    def get(self, key: str, scope: InsightScope) -> Any | None:
+    _entries: dict[str, tuple[str, Any, dict[str, str]]] = field(default_factory=dict)
+
+    def get(self, key: str, scope: InsightScope, *, guard: ReadGuard | None = None) -> Any | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
-        boundary, value = entry
-        if boundary != scope.boundary_hash:
+        boundary, value, revisions = entry
+        if boundary != self._boundary(scope, guard) or (guard is not None and not _unchanged(guard, revisions)):
             self._entries.pop(key, None)
             return None
         return value
 
-    def put(self, key: str, scope: InsightScope, value: Any) -> None:
-        self._entries[key] = (scope.boundary_hash, value)
+    def put(
+        self, key: str, scope: InsightScope, value: Any, *, guard: ReadGuard | None = None,
+        sources: Resolution | None = None,
+    ) -> None:
+        self._entries.pop(key, None)
+        revisions: dict[str, str] = {}
+        if guard is not None:
+            if (known := _complete_sources(sources)) is None:
+                return
+            revisions = known
+        self._entries[key] = (self._boundary(scope, guard), value, revisions)
+
+    @staticmethod
+    def _boundary(scope: InsightScope, guard: ReadGuard | None) -> str:
+        return scope.boundary_hash if guard is None else f"{scope.boundary_hash}:{guard.boundary().identity}"
 
     def invalidate_for_key(self, key: str) -> None:
         self._entries.pop(key, None)
 
     def clear(self) -> None:
         self._entries.clear()
+
+
+def _complete_sources(sources: Resolution | None) -> dict[str, str] | None:
+    """The revision of each source, or None if they are not known completely."""
+    if sources is None or not sources.complete or not sources.records or sources.internal_reasons:
+        return None
+    return {source_id: record.revision for source_id, record in sources.records.items()}
+
+
+def _unchanged(guard: ReadGuard, revisions: Mapping[str, str]) -> bool:
+    readable = guard.resolve(revisions)
+    return all(
+        source_id in readable and not readable.records[source_id].stale
+        and readable.records[source_id].revision == revision
+        for source_id, revision in revisions.items()
+    )
 
 
 def recheck_access_before_export(
@@ -1298,8 +1333,22 @@ def recheck_access_before_export(
     exported_ids: Iterable[str] = (),
     records: Mapping[str, Observation] | None = None,
     payload: Mapping[str, Any] | None = None,
+    guard: ReadGuard | None = None,
+    sources: Resolution | None = None,
 ) -> None:
-    """Recheck scope/principal identity, access boundary, and raw-text exclusion before exporting."""
+    """Recheck scope/principal identity, access boundary, and raw-text exclusion before exporting.
+
+    ``guard`` needs ``sources``, the resolution the result was made from, as
+    :class:`AccessCheckedCache` does. It has to contain ``exported_ids``, and
+    each of its items must be readable, current and unchanged now.
+    """
+    exported_ids = list(exported_ids)
+    if guard is not None:
+        revisions = _complete_sources(sources)
+        if revisions is None:
+            raise PolicyContextError("a guarded export needs its complete sources")
+        if any(cid not in revisions for cid in exported_ids) or not _unchanged(guard, revisions):
+            raise PolicyContextError("Export blocked: an item changed or is outside the current access boundary")
     effective = current_scope or scope
     if effective.scope_id != scope.scope_id or effective.principal_id != scope.principal_id:
         raise PolicyContextError(

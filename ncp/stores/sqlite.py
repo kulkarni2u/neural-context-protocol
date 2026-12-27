@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 import json
@@ -23,8 +23,10 @@ from ncp.stores.base import (
     _forget_selector,
     _validate_turn_chunk_relation,
     _vacuum_cutoff,
+    complete_turn_sources,
     merge_outcome_chunk_rows,
     resolve_gc_limits,
+    turn_source_rows,
 )
 from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
 from ncp.stores.calibration import (
@@ -103,6 +105,7 @@ logger = logging.getLogger("ncp")
 # the older UPDATE-then-SELECT fallback.
 _SQLITE_HAS_RETURNING = sqlite3.sqlite_version_info >= (3, 35)
 
+_DROP_TURN_SOURCES = "DELETE FROM turn_chunks WHERE turn_id = ? AND relation LIKE 'source:%'"
 _IN_BATCH = 500  # ids per IN (...) query; stays under SQLite's variable limit
 _FORGET_BATCH = 200  # forget's per-table queries bind each id up to twice
 
@@ -1386,6 +1389,25 @@ class SQLiteStore(BaseStore):
                 created += max(0, cursor.rowcount)
         return created
 
+    def link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(_DROP_TURN_SOURCES, (turn_id,))
+            connection.executemany(
+                "INSERT INTO turn_chunks (turn_id, chunk_id, relation, created_at) VALUES (?, ?, ?, ?)",
+                [(turn_id, chunk_id, relation, now) for chunk_id, relation in turn_source_rows(revisions)],
+            )
+
+    def get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT turn_id, chunk_id, relation FROM turn_chunks WHERE relation LIKE 'source:%'"
+                " AND turn_id IN (SELECT value FROM json_each(?)) ORDER BY turn_id, chunk_id",
+                (json.dumps(list(turn_ids)),),
+            ).fetchall()
+        return complete_turn_sources((row["turn_id"], row["chunk_id"], row["relation"]) for row in rows)
+
     def record_outcome(self, outcome: OutcomeRecord) -> bool:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1393,7 +1415,7 @@ class SQLiteStore(BaseStore):
             # Resolve turn_id to chunk_ids if turn_id is provided and chunk_ids is empty
             if outcome.turn_id and not chunk_ids:
                 linked = connection.execute(
-                    "SELECT chunk_id FROM turn_chunks WHERE turn_id = ?"
+                    "SELECT chunk_id FROM turn_chunks WHERE turn_id = ? AND relation NOT LIKE 'source:%'"
                     " ORDER BY CASE relation WHEN 'wrote' THEN 0 ELSE 1 END, created_at, chunk_id",
                     (outcome.turn_id,),
                 ).fetchall()
@@ -2688,6 +2710,8 @@ class SQLiteStore(BaseStore):
 
     def log_turn_record(self, record: TurnRecord) -> None:
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(_DROP_TURN_SOURCES, (record.turn_id,))  # they belong to the text this replaces
             connection.execute(
                 """
                 INSERT OR REPLACE INTO turn_records (

@@ -124,6 +124,8 @@ class _FakeCursor:
             elif "turn_records" in normalized:
                 self._delete_expired(self._db.turn_records, expires_at)
             return
+        if "DELETE FROM" in normalized and "turn_chunks WHERE turn_id = %s AND relation LIKE" in normalized:
+            return  # this fake keeps no turn links
         if "INSERT INTO" in normalized and "turn_records (" in normalized:
             self._db.turn_records[str(params[0])] = {
                 "turn_id": params[0],

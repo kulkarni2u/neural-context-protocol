@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ncp.insights.ablation import AblationResult
 from ncp.insights.consensus import ConsensusResult
@@ -29,12 +29,17 @@ from ncp.insights.models import (
 )
 from ncp.insights.snapshot import recheck_access_before_export
 
+if TYPE_CHECKING:
+    from ncp.integration.findings import Findings
+
 DebtCategory = Literal[
     "contradiction",
     "stale_dependency",
     "weak_evidence",
     "deep_derivation",
     "repeated_low_utility",
+    "open_hold",
+    "unresolved_impact",
 ]
 
 DEFAULT_WEIGHTS: dict[str, float] = {
@@ -43,6 +48,8 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "weak_evidence": 1.0,
     "deep_derivation": 1.0,
     "repeated_low_utility": 1.0,
+    "open_hold": 1.0,
+    "unresolved_impact": 1.0,
 }
 
 
@@ -200,8 +207,14 @@ def rank_issues(
     max_derivation_depth: int = 3,
     max_age_seconds: float | None = None,
     min_low_utility_trials: int = 2,
+    findings: Findings | None = None,
 ) -> DebtReport:
-    """Detect, deduplicate, and rank context debt issues for a scoped snapshot."""
+    """Detect, deduplicate, and rank context debt issues for a scoped snapshot.
+
+    ``findings`` adds the open holds and unresolved impacts of the consistency
+    sidecar. They come from ``ReadGuard.findings()``, which has already left
+    out what the principal may not know.
+    """
     if not isinstance(snapshot, Snapshot):
         raise PolicyContextError("rank_issues requires a validated Snapshot with policy context")
     as_of_dt = ensure_utc_datetime(as_of, "as_of") if as_of is not None else snapshot.as_of
@@ -244,12 +257,13 @@ def rank_issues(
         severity: int,
         task_ids: set[str],
         next_check: AdvisoryCheck,
+        authorized_tasks: bool = False,
     ) -> None:
         if severity not in (1, 2, 3):
             raise SnapshotValidationError(f"severity must be 1, 2, or 3, got {severity}")
         key = (scope_id, cause_id, category)
         stable_id = f"{category}:{scope_id}:{cause_id}"
-        visible_only = {tid for tid in task_ids if tid in visible_active_tasks}
+        visible_only = {tid for tid in task_ids if authorized_tasks or tid in visible_active_tasks}
         existing = dedup.get(key)
         if existing is None:
             dedup[key] = _CandidateDebt(
@@ -342,6 +356,35 @@ def rank_issues(
             status="incomplete_search",
             reason=",".join(snapshot.search_reasons) or "bounded_search",
         )
+
+    if findings is not None:
+        if findings.pipeline_id != snapshot.scope_id and findings.pipeline_id not in (snapshot.visible_pipelines or ()):
+            raise PolicyContextError("findings and snapshot belong to different pipelines")
+        if findings.principal != snapshot.principal_id:
+            raise PolicyContextError("findings and snapshot belong to different principals")
+        for found in findings.items:
+            held = found.kind == "open_hold"
+            _record(
+                category=found.kind,
+                cause_id=found.cause_id,
+                scope_id=findings.pipeline_id,
+                severity=3,
+                task_ids=set(found.task_ids) | tasks_by_obs.get(found.cause_id, set()),
+                next_check=AdvisoryCheck(
+                    action="review_hold" if held else "revalidate_task",
+                    target_id=found.cause_id,
+                    reason="Release with fresh evidence, or retire the item."
+                    if held else "A dependency changed; revalidate the tasks with fresh evidence.",
+                ),
+                authorized_tasks=True,
+            )
+        if not findings.walks_complete:
+            incomplete_items[(findings.pipeline_id, "impact_walk")] = IncompleteCoverageItem(
+                item_id="impact_walk",
+                scope_id=findings.pipeline_id,
+                status="incomplete_walk",
+                reason="impact_walk_unfinished",
+            )
 
     # 2. Inspect outcomes on snapshot for repeated low utility vs unknown utility
     outcomes_by_chunk: dict[str, list[float]] = {}

@@ -19,7 +19,7 @@ import logging
 import math
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator
@@ -36,8 +36,10 @@ from ncp.stores.base import (
     NCPStoreError,
     NCPStoreUnavailableError,
     _validate_turn_chunk_relation,
+    complete_turn_sources,
     merge_outcome_chunk_rows,
     resolve_gc_limits,
+    turn_source_rows,
 )
 from ncp.stores import overview_sql, task_sql
 from ncp.stores.overview_facts import INBOX_MIN_CONFIDENCE, inbox_counts, live_whispers, newest_results, whisper_activity
@@ -52,6 +54,7 @@ from ncp.stores.graph import (
 )
 from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
 from ncp.stores.pgvector import (
+    _DROP_TURN_SOURCES,
     DEFAULT_RETRIEVAL_POLICY,
     PGVECTOR_SCHEMA_TEMPLATE,
     PgvectorStore,
@@ -1381,6 +1384,8 @@ class AsyncPgvectorStore(BaseStore):
         """Persist a turn record using native async DB I/O."""
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
+                # They belong to the text this replaces.
+                await cur.execute(self._sql(_DROP_TURN_SOURCES), (record.turn_id,))
                 await cur.execute(
                     self._sql(
                         """
@@ -2428,6 +2433,33 @@ class AsyncPgvectorStore(BaseStore):
                     created += max(0, cur.rowcount)
         return created
 
+    async def async_link_turn_sources(self, turn_id: str, revisions: Mapping[str, str]) -> None:
+        now = time.time()
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(self._sql(_DROP_TURN_SOURCES), (turn_id,))
+                for chunk_id, relation in turn_source_rows(revisions):
+                    await cur.execute(
+                        self._sql(
+                            "INSERT INTO {schema}.{prefix}turn_chunks (turn_id, chunk_id, relation, created_at)"
+                            " VALUES (%s, %s, %s, %s)"
+                        ),
+                        (turn_id, chunk_id, relation, now),
+                    )
+
+    async def async_get_turn_sources(self, turn_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "SELECT turn_id, chunk_id, relation FROM {schema}.{prefix}turn_chunks"
+                        " WHERE turn_id = ANY(%s) AND relation LIKE %s ORDER BY turn_id, chunk_id"
+                    ),
+                    (list(turn_ids), "source:%"),
+                )
+                rows = await self._afetchall(cur)
+        return complete_turn_sources((row["turn_id"], row["chunk_id"], row["relation"]) for row in rows)
+
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Persist a task outcome via native async DB I/O."""
         chunk_ids = outcome.chunk_ids
@@ -2436,7 +2468,8 @@ class AsyncPgvectorStore(BaseStore):
                 async with conn.cursor() as cur:
                     await cur.execute(
                         self._sql(
-                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks WHERE turn_id = %s"
+                            "SELECT chunk_id FROM {schema}.{prefix}turn_chunks"
+                            " WHERE turn_id = %s AND relation IN ('wrote', 'retrieved')"
                             " ORDER BY CASE relation WHEN 'wrote' THEN 0 ELSE 1 END, created_at, chunk_id"
                         ),
                         (outcome.turn_id,),
@@ -3477,6 +3510,57 @@ class AsyncPgvectorStore(BaseStore):
             max_items=max_items,
             min_confidence=min_confidence,
         )
+
+    async def async_peek_whispers(
+        self,
+        *,
+        agent_id: str,
+        pipeline_id: str | None = None,
+        max_items: int = 3,
+        min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
+    ) -> list[Whisper]:
+        """Return eligible whispers without consuming them, via native async Redis coordination."""
+        if self._acoordination is None:
+            raise NCPStoreUnavailableError(
+                "AsyncPgvectorStore whisper coordination requires Redis. "
+                "Pass redis_url= or coordination= to enable whispers."
+            )
+        return await self._acoordination.peek_whispers(
+            agent_id=agent_id,
+            pipeline_id=pipeline_id,
+            max_items=max_items,
+            min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
+        )
+
+    async def async_get_pipeline_goal_versions(
+        self, *, pipeline_id: str, current_agent: str | None = None
+    ) -> dict[str, int]:
+        """Latest goal_version of each agent in a pipeline, without ``current_agent``."""
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "SELECT DISTINCT ON (agent_id) agent_id, snapshot_json FROM {schema}.{prefix}conscious_log"
+                        " WHERE pipeline_id = %s ORDER BY agent_id, logged_at DESC"
+                    ),
+                    (pipeline_id,),
+                )
+                rows = await self._afetchall(cur)
+        versions: dict[str, int] = {}
+        for row in rows:
+            snapshot = row["snapshot_json"]
+            try:
+                if isinstance(snapshot, str):
+                    snapshot = json.loads(snapshot)
+                if isinstance(snapshot, dict) and row["agent_id"] != current_agent:
+                    versions[str(row["agent_id"])] = int(snapshot.get("goal_version", 1))
+            except (TypeError, ValueError):
+                continue
+        return versions
 
     async def async_acknowledge_whispers(
         self,

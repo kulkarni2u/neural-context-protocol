@@ -16,9 +16,12 @@ Security and statistical boundaries:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
-from typing import Any, Literal
+from functools import partial
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,6 +41,9 @@ from ncp.insights.models import (
 from ncp.insights.snapshot import recheck_access_before_export
 from ncp.tokens import estimate_tokens
 from ncp.types import ChunkSource, SubconsciousChunk
+
+if TYPE_CHECKING:
+    from ncp.integration.visibility import ReadGuard, Resolution
 
 
 class TurnSnapshot(BaseModel):
@@ -65,6 +71,8 @@ class TurnSnapshot(BaseModel):
     selections: tuple[Selection, ...] = ()
     available: bool = True
     allow_live_provider: bool = False
+    # ``{candidate_id: revision}`` as retrieved. A guarded replay needs it.
+    revisions: dict[str, str] | None = None
 
     @field_validator("turn_id", "scope_id", "policy_revision", "task_id", "task_class", "model_family", "grader_id")
     @classmethod
@@ -87,6 +95,16 @@ class TurnSnapshot(BaseModel):
     @classmethod
     def _validate_budget(cls, value: object) -> int:
         return ensure_nonnegative_int(value, "budget_tokens")
+
+    def trace_digest(self) -> str:
+        """Fingerprint of the whole recorded turn. Keep it apart from the snapshot to detect a later change."""
+        data = self.model_dump(mode="json")
+        if self.access_filter is not None:  # sets have no stable order
+            data["access_filter"] = {
+                item.name: sorted(value) if isinstance(value, frozenset) else value
+                for item in fields(self.access_filter) for value in (getattr(self.access_filter, item.name),)
+            }
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
     def insight_scope(self) -> InsightScope:
         return InsightScope(
@@ -213,8 +231,15 @@ class RetrievalTraceWrapper:
         selected_ids: Sequence[str],
         stage_reasons: Mapping[str, tuple[SelectionStage, str | None]] | None = None,
         grader_id: str = "deterministic-v1",
+        with_revisions: bool = False,
     ) -> TurnSnapshot:
-        """Capture authorized selection stages at retrieval time."""
+        """Capture authorized selection stages at retrieval time.
+
+        ``with_revisions`` also records which version of each candidate the
+        turn saw. That needs candidates that are chunks, and a guarded replay
+        needs it.
+        """
+        revisions: dict[str, str] = {}
         selected_set = set(selected_ids)
         reasons_map = stage_reasons or {}
         authorized_selections: list[Selection] = []
@@ -253,6 +278,12 @@ class RetrievalTraceWrapper:
             ):
                 continue
 
+            if with_revisions:
+                if not isinstance(item, SubconsciousChunk):
+                    raise SnapshotValidationError("with_revisions needs candidates that are chunks")
+                from ncp.consistency.sources import revision_token
+
+                revisions[cid] = revision_token(item)
             is_sel = cid in selected_set
             if cid in reasons_map:
                 stage, freason = reasons_map[cid]
@@ -299,6 +330,7 @@ class RetrievalTraceWrapper:
             access_filter=self.scope.access_filter,
             principal_id=self.scope.principal_id,
             selections=tuple(authorized_selections),
+            revisions=revisions if with_revisions else None,
         )
 
 
@@ -395,6 +427,87 @@ def _run_pair(
     )
 
 
+class _Withdrawn(Exception):
+    """Something the replay rests on may not be used any more. Never leaves this module."""
+
+
+def _guarded_missed(
+    turn: TurnSnapshot | None,
+    later_solution: LaterSolution | Mapping[str, Any],
+    runner: RunnerFn,
+    *,
+    seed: int | Sequence[int],
+    guard: ReadGuard,
+    digest: str | None,
+) -> RegretResult:
+    boundary = guard.boundary()
+
+    def refused() -> RegretResult:
+        return _no_saving(stage="unknown", reason="replay_not_authorized", scope_id=boundary.pipeline_id)
+
+    if (
+        not isinstance(turn, TurnSnapshot)
+        or digest is None
+        or turn.trace_digest() != digest
+        or turn.principal_id != boundary.principal
+        or (turn.visible_pipelines is not None and boundary.pipeline_id not in turn.visible_pipelines)
+    ):
+        return refused()
+    solution = (
+        later_solution if isinstance(later_solution, LaterSolution) else LaterSolution.model_validate(later_solution)
+    )
+    recorded = {selection.candidate_id: selection for selection in turn.selections}
+    if solution.candidate_id not in recorded:
+        return refused()
+    needed = {solution.candidate_id, *(cid for cid, selection in recorded.items() if selection.selected)}
+    readable = guard.resolve(recorded)
+    revisions = turn.revisions or {}
+
+    def unchanged(now: Resolution) -> bool:
+        """What the replay rests on is still readable, current, and the text the turn saw."""
+        return all(cid in now and not now.records[cid].stale and now.records[cid].revision == revisions.get(cid)
+                   for cid in needed)
+
+    if not unchanged(readable):
+        return refused()
+    current = {
+        cid: selection.model_copy(update={
+            "revoked": False, "pipeline_id": chunk.pipeline_id, "scope": chunk.scope, "src": chunk.src,
+            "base_trust": float(chunk.base_trust), "verified": bool(chunk.verified),
+        })
+        for cid, selection in recorded.items()
+        if cid in readable and (chunk := readable.records[cid].chunk).chunk_id == cid
+    }
+    candidate = current[solution.candidate_id]
+
+    def checked(*args: Any, **kwargs: Any) -> TrialOutcome | Mapping[str, Any]:
+        if guard.boundary() != boundary or not unchanged(guard.resolve(needed)):
+            raise _Withdrawn
+        return runner(*args, **kwargs)
+
+    checked.is_live_provider = getattr(runner, "is_live_provider", False)  # type: ignore[attr-defined]
+    replay = partial(
+        missed, turn,
+        # What is known about the candidate now comes from the store, not from the caller.
+        solution.model_copy(update={
+            name: getattr(candidate, name) for name in ("pipeline_id", "scope", "src", "base_trust", "verified")
+        }),
+        checked,
+        current_scope=turn.insight_scope().model_copy(update={
+            "visible_pipelines": (boundary.pipeline_id,), "access_filter": boundary.access_filter,
+        }),
+        reauthorized_selections=list(current.values()),
+        seed=seed,
+    )
+    try:
+        result = replay()
+    except _Withdrawn:
+        return refused()
+    if guard.boundary() != boundary or not unchanged(guard.resolve(needed)):
+        return refused()
+    return result
+
+
 def missed(
     turn_snapshot: TurnSnapshot | None,
     later_solution: LaterSolution | Mapping[str, Any],
@@ -403,8 +516,23 @@ def missed(
     current_scope: InsightScope | None = None,
     reauthorized_selections: Sequence[Selection] | None = None,
     seed: int | Sequence[int] = 42,
+    guard: ReadGuard | None = None,
+    trace_digest: str | None = None,
 ) -> RegretResult:
-    """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget."""
+    """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget.
+
+    With ``guard``, NCP authorizes the recorded ids itself, before each call of
+    the runner and before a saving is claimed; callers cannot pass their
+    own ``current_scope`` or ``reauthorized_selections``. ``trace_digest`` is
+    :meth:`TurnSnapshot.trace_digest` as stored when the turn was captured,
+    and is required then, and the turn has to be captured ``with_revisions``.
+    Whatever is missing, held, changed or somebody else's gives the same
+    answer, without a runner call.
+    """
+    if guard is not None:
+        if current_scope is not None or reauthorized_selections is not None:
+            raise ValueError("a guard authorizes the replay itself; do not pass current_scope or selections")
+        return _guarded_missed(turn_snapshot, later_solution, runner, seed=seed, guard=guard, digest=trace_digest)
     if turn_snapshot is None or not turn_snapshot.available:
         return _no_saving(stage="unknown", reason="unavailable_snapshot")
 
