@@ -249,7 +249,10 @@ later hold or correction withdraws the turns made from it.
   context this server process does not know: after a restart, after 6 hours, or
   after 64 newer ones.
 - `ncp_record_memo` needs the `turn_id` of the posted turn it is about. Otherwise
-  nothing is recorded (`"reason": "sources_unknown"`). Memos belong to one
+  nothing is recorded (`"reason": "sources_unknown"`). The same if `chunk_ids`
+  names one that the turn does not rest on. The answer, its sources and their
+  revisions are one row: a replacement is stored as a whole or not at all, and
+  it needs a new verification if any of them differs. Memos belong to one
   principal, so only a principal with `verify` can verify its own; others reuse
   theirs only with `[memoization] allow_unverified = true`.
 
