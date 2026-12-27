@@ -727,7 +727,9 @@ def test_a_memo_needs_all_its_sources_and_passes_them_on(deployment, kind) -> No
             only_open = {"k": 1, "task": "brokers", "recent": []}
             await mcp.context()
             await mcp.post("t1")
-            assert (await mcp("ncp_record_memo", **key, result_summary="MEMO", turn_id="t1"))["recorded"]
+            refused = await mcp("ncp_record_memo", **key, result_summary="MEMO", turn_id="t1", chunk_ids=["newer"])
+            assert refused["reason"] == "sources_unknown", "readable, but the turn does not rest on it"
+            assert (await mcp("ncp_record_memo", **key, result_summary="MEMO", turn_id="t1", chunk_ids=["open"]))["recorded"]
             await mcp.context(**only_open)
             assert (await mcp("ncp_lookup_memo", **key))["found"]
             await mcp.post("t2")
