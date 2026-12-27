@@ -25,6 +25,7 @@ from ncp.config import load_config
 from ncp.consistency.errors import InvalidInput
 from ncp.consistency import Assumption
 from ncp.consistency.impact import WalkLimits
+from ncp.consistency.sources import revision_token
 from ncp.integration import AsyncVisibility, KnowledgeService, service
 from ncp.integration.service import MAX_BYTES, knowledge_directory
 from ncp.principals import AuthorizationError, hash_token
@@ -32,6 +33,7 @@ from ncp.stores.factory import create_store
 from ncp.types import TaskRecord
 
 from conftest import DSN, PIPE, REDIS_URL
+from test_reads import _store
 from test_visibility import _bind, _merge
 
 ASK = {"agent_id": "alice", "role": "engineer", "task": "partitions", "slot": "s1", "intent": "size_topic",
@@ -542,8 +544,6 @@ def test_memos_over_mcp(deployment, kind) -> None:
             by_signature = await mcp("ncp_lookup_memo", signature=recorded["signature"], pipeline_id=PIPE)
             assert by_signature["found"] and by_signature["memo"]["signature"] == recorded["signature"]
             assert (await mcp("ncp_lookup_memo", **key))["found"]
-            with pytest.raises(ValueError, match="must not start"):
-                await mcp.post("memo:" + recorded["signature"])
             with pytest.raises(AuthorizationError, match="verify"):
                 await mcp("ncp_verify_memo", **key, outcome=1.0)
 
@@ -560,6 +560,178 @@ def test_memos_over_mcp(deployment, kind) -> None:
 
             await d.write("secret", "kafka partitions are CORRECTED 500", conditions=["key:kafka.partitions"])
             assert not (await mcp("ncp_lookup_memo", **key))["found"], "made from the old text"
+
+    anyio.run(main)
+
+
+CORRECTED = {"content": "kafka partitions are CORRECTED 500", "conditions": ["key:kafka.partitions"]}
+
+
+@pytest.mark.parametrize("unverified", [True, False])
+def test_a_memo_is_replaced_as_a_whole_or_not_at_all(deployment, kind, monkeypatch, unverified) -> None:
+    """The old answer never passes with the sources of the new one (review finding P3C-01)."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            mcp.config.values["memoization"]["allow_unverified"] = unverified
+            rita = {"agent_id": "rita"}
+            key = {"task": "t", "context": "c", "pipeline_id": PIPE}
+            real_write, real_read = mcp.store.record_memo, mcp.store.peek_memo
+
+            async def look() -> str | None:
+                found = await mcp("ncp_lookup_memo", **key)
+                assert "@" not in json.dumps(found), "sources are plain ids for the caller"
+                return found["memo"]["result_summary"] if found["found"] else None
+
+            async def record(text: str, turn_id: str) -> None:
+                assert (await mcp("ncp_record_memo", **key, result_summary=text, turn_id=turn_id))["recorded"]
+
+            async def reviewed() -> None:
+                if not unverified:
+                    assert await look() is None, "not before it was verified"
+                    assert (await mcp("ncp_verify_memo", **key, outcome=1.0))["verified"]
+
+            token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, "rita"))  # she may verify her own
+            try:
+                await mcp.context(**rita)
+                await mcp.post("v1", **rita)
+                await record("ANSWER 250", "v1")
+                await reviewed()
+                assert await look() == "ANSWER 250"
+                await mcp.context(**rita)
+                await mcp.post("read_it", **rita)  # what a lookup showed belongs to the next turn
+                await d.write("secret", **CORRECTED)
+                assert await look() is None
+                await mcp.context(**rita)
+                await mcp.post("v2", **rita)
+
+                def lost(*args: Any, **kwargs: Any) -> Any:
+                    raise RuntimeError("the store went away")
+
+                monkeypatch.setattr(mcp.store, "record_memo", lost)
+                with pytest.raises(RuntimeError):
+                    await record("ANSWER 500", "v2")
+                monkeypatch.setattr(mcp.store, "record_memo", real_write)
+                assert await look() is None, "the failed write changed nothing for the old answer"
+
+                # A lookup that has read the old memo when the new one is stored.
+                def slow(signature: str) -> Any:
+                    memo = real_read(signature)
+                    monkeypatch.setattr(mcp.store, "peek_memo", real_read)
+                    anyio.from_thread.run(record, "ANSWER 500", "v2")
+                    return memo
+
+                monkeypatch.setattr(mcp.store, "peek_memo", slow)
+                assert await look() is None, "the old answer, read before, with the new sources, read after"
+                await reviewed()
+                assert await look() == "ANSWER 500"
+                # The same answer again keeps its review; the same words from another revision do not.
+                await record("ANSWER 500", "v2")
+                assert await look() == "ANSWER 500"
+                await mcp.context(**rita)
+                await mcp.post("read_that", **rita)
+                await d.write("secret", "kafka partitions are STILL 500", conditions=["key:kafka.partitions"])
+                await mcp.context(**rita)
+                await mcp.post("v3", **rita)
+                await record("ANSWER 500", "v3")
+                await reviewed()
+                assert await look() == "ANSWER 500"
+            finally:
+                server._CURRENT_PRINCIPAL.reset(token)
+
+    anyio.run(main)
+
+
+def test_every_store_keeps_a_memo_and_its_sources_together(deployment, kind, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _knowledge(d)
+            write, read = ("async_record_memo", "async_peek_memo") if d.is_async else ("record_memo", "peek_memo")
+            real_write, real_read = getattr(d.store, write), getattr(d.store, read)
+
+            async def revision() -> str:
+                return revision_token((await d.raw("get_chunk_records_by_ids", ["secret"]))["secret"]["chunk"])[-16:]
+
+            async def record(text: str) -> None:
+                assert await _store(d, "record_sourced_memo", "sig", "task", {"secret": await revision()}, text)
+
+            async def look() -> str | None:
+                found = await _store(d, "peek_sourced_memo", "sig")
+                return None if found is None else found[0]["result_summary"]
+
+            await record("ANSWER 250")
+            assert await look() == "ANSWER 250"
+            await d.write("secret", **CORRECTED)
+            assert await look() is None
+
+            def lost(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("the store went away")
+
+            monkeypatch.setattr(d.store, write, lost)
+            with pytest.raises(RuntimeError):
+                await record("ANSWER 500")
+            monkeypatch.setattr(d.store, write, real_write)
+            assert await look() is None
+
+            async def slow(signature: str) -> Any:
+                monkeypatch.setattr(d.store, read, real_read)
+                memo = await d.raw("peek_memo", signature)
+                await record("ANSWER 500")
+                return memo
+
+            monkeypatch.setattr(d.store, read, slow if d.is_async else lambda s: anyio.from_thread.run(slow, s))
+            assert await look() is None
+            assert await look() == "ANSWER 500"
+            await d.quarantine("secret")
+            assert await look() is None
+            if not d.is_async:  # which cannot delete for good
+                await d.raw("forget", chunk_ids=["secret"])
+                assert await d.raw("peek_memo", "sig") is None, "a deletion still finds the memo by the plain id"
+
+    anyio.run(main)
+
+
+def test_a_memo_needs_all_its_sources_and_passes_them_on(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            await d.write("extra", "a note about payroll")
+            await d.write("newer", "another note about payroll")
+
+            async def look(signature: str = "sig") -> Any:
+                return await _store(d, "peek_sourced_memo", signature)
+
+            opened = {"open": revision_token((await d.raw("get_chunk_records_by_ids", ["open"]))["open"]["chunk"])[-16:]}
+            assert not await _store(d, "record_sourced_memo", "sig", "task", {}, "x")
+            assert await d.raw("peek_memo", "sig") is None
+            both = {**opened, "extra": revision_token(
+                (await d.raw("get_chunk_records_by_ids", ["extra"]))["extra"]["chunk"])[-16:]}
+            assert await _store(d, "record_sourced_memo", "sig", "task", both, "x")
+            memo, sources = await look()
+            assert set(sources) == {"open", "extra"} and json.loads(memo["chunk_ids"]) == ["extra", "open"]
+            await d.raw("supersede", "extra", "newer")
+            assert await look() is None, "outdated, although nobody rewrote it"
+            token = f"open@{opened['open']}"
+            for damaged in (["open"], [token], ["open", token, "secret"], [token, "open"], ["open", token, "open", token]):
+                await d.raw("record_memo", "other", "task", damaged, "x")
+                assert await look("other") is None
+            await d.raw("record_memo", "other", "task", ["open", token], "x")
+            assert await look("other") is not None
+
+            # What a memo says belongs to the next turn, so its sources do as well.
+            mcp = Server(d)
+            key = {"task": "t", "context": "c", "pipeline_id": PIPE}
+            only_open = {"k": 1, "task": "brokers", "recent": []}
+            await mcp.context()
+            await mcp.post("t1")
+            assert (await mcp("ncp_record_memo", **key, result_summary="MEMO", turn_id="t1"))["recorded"]
+            await mcp.context(**only_open)
+            assert (await mcp("ncp_lookup_memo", **key))["found"]
+            await mcp.post("t2")
+            assert set((await d.raw("get_turn_sources", ["t2"]))["t2"]) >= {"open", "secret"}
 
     anyio.run(main)
 

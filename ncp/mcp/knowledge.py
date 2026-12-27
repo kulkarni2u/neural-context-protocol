@@ -17,7 +17,6 @@ from ncp.types import SubconsciousChunk
 
 Handler = Callable[[dict[str, object]], object]
 
-_MEMO_PREFIX = "memo:"
 # Parts of a write's answer that depend on chunks the caller named and might not be allowed to read.
 _ABOUT_OTHER_CHUNKS = frozenset({
     "dissent_recorded", "edges_inferred", "edges_written", "supersede_refused", "supersede_refused_reason",
@@ -140,8 +139,7 @@ class ProtectedReads:
         """
         def run(args: dict[str, object]) -> object:
             guard = self.guard(args.get("pipeline_id"))
-            grant, _ = guard.state()
-            principal = grant.principal
+            principal = guard.principal()
             checked = dict(args)
             # Memos are kept per caller (memo_signature), so a signature cannot reach somebody else's.
             signature = checked.pop("signature", None) if tool in _MEMO_TOOLS else None
@@ -180,11 +178,6 @@ class ProtectedReads:
 def memo_signature(guard: ReadGuard, signature: str) -> str:
     """The signature within the caller's boundary, so nobody finds or verifies somebody else's memo."""
     return digest("protected-memo/1", guard.boundary().identity, signature)
-
-
-def memo_sources_id(signature: str) -> str:
-    """Where the sources of a memo are recorded, with their revisions: next to those of turns."""
-    return f"{_MEMO_PREFIX}{signature}"
 
 
 def refusing(handler: Handler) -> Handler:
@@ -235,8 +228,6 @@ def _check_references(tool: str, guard: ReadGuard, principal: Principal, args: M
         items = args.get("memory_chunks")
         ids = [item.get("chunk_id") for item in (items if isinstance(items, list) else ()) if isinstance(item, dict)]
         turn_id = str(args.get("turn_id") or "")
-        if turn_id.startswith(_MEMO_PREFIX):
-            raise ValueError(f"turn_id must not start with {_MEMO_PREFIX!r}")
         earlier = store.resolve_recent_ref(f"r:sub/{turn_id}") if turn_id else None
         if earlier is not None and (earlier.agent_id, earlier.pipeline_id) != (
                 principal.agent_id, guard.scope.pipeline_id):

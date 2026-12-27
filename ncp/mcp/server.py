@@ -1402,7 +1402,7 @@ def make_handlers(
     if config is not None and config.knowledge.enabled:
         from ncp.integration import KnowledgeService
         from ncp.mcp.knowledge import (
-            ProtectedReads, memo_signature, memo_sources_id, refusing, without_other_chunks,
+            ProtectedReads, memo_signature, refusing, without_other_chunks,
         )
 
         protected = ProtectedReads(KnowledgeService(config, store), current_principal)
@@ -1712,7 +1712,7 @@ def make_handlers(
         )
         if guard is not None:
             readable = guard.store()
-            recent_records = [r for r in recent_records if readable.recorded_sources(r.turn_id) is not None]
+            recent_records = [r for r in recent_records if readable.resolve_recent_ref(f"r:sub/{r.turn_id}") == r]
         recent_turn_texts = [f"{record.task} {record.slot} {record.result}" for record in recent_records]
         reading = compute_drift(
             recent_turn_texts,
@@ -3811,11 +3811,11 @@ def make_handlers(
         # before the outcome/verified gating below runs. We only want to
         # count a hit once we know the memo will actually be returned as
         # usable; anything else (not found, stale, or gated) is a miss.
-        memo = (store if guard is None else guard.store()).peek_memo(sig)
-        # A corrected source makes the memo wrong, and only its recorded revision shows that.
-        memo_sources = None if guard is None or memo is None else guard.store().recorded_sources(memo_sources_id(sig))
-        if guard is not None and memo_sources is None:
-            memo = None
+        memo_sources: dict[str, str] = {}
+        if guard is None:
+            memo = store.peek_memo(sig)
+        else:
+            memo, memo_sources = guard.store().peek_sourced_memo(sig) or (None, {})
         result: dict[str, object] = {"found": False, "memo": None}
         cfg = config
         usable = False
@@ -3839,7 +3839,7 @@ def make_handlers(
         else:
             store.record_memo_miss()
         if guard is not None and protected is not None:
-            if usable and memo_sources is not None:
+            if usable:
                 protected.show(guard, memo_sources)
             return result
         counters = _memo_counters()
@@ -3887,9 +3887,11 @@ def make_handlers(
             sources = None
             if turn is not None and turn.agent_id == guard.agent_id():
                 sources = guard.store().recorded_sources(turn.turn_id)
-            if sources is None or not guard.store().record_sources(memo_sources_id(key), sources, chunk_ids):
+            # An id the turn does not list: nobody knows which version of it the answer was made from.
+            if sources is None or not sources.keys() >= set(chunk_ids) or not guard.store().record_sourced_memo(
+                    key, task, sources, result_summary, output_tokens_est):
                 return {"recorded": False, "signature": sig, "reason": "sources_unknown"}
-            chunk_ids = list(dict.fromkeys([*sources, *chunk_ids]))
+            return {"recorded": True, "signature": sig}
         recorded = store.record_memo(
             key, task, chunk_ids, result_summary, output_tokens_est
         )

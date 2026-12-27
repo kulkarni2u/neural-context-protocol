@@ -11,8 +11,9 @@ builds the store and the guard anew for each request. The model is a local
 function that repeats its context; nothing is sent to a provider.
 
 Timings depend on the machine and are reported, not gated. The exit status is
-1 if held text reached an output, a stale memo was used, a readable chunk was
-left out, or a change was not reported. ``--backend pgvector`` needs NCP_PGVECTOR_DSN and NCP_REDIS_URL.
+1 if held text reached an output, a stale memo was used, a stream went on after
+its source was corrected, a readable chunk was left out, or a change was not
+reported. ``--backend pgvector`` needs NCP_PGVECTOR_DSN and NCP_REDIS_URL.
 """
 
 from __future__ import annotations
@@ -25,10 +26,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from itertools import count as count_from
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -37,7 +40,7 @@ import ncp.api as api
 from ncp.adapters.base import BaseAdapter
 from ncp.config import NCPConfig
 from ncp.consistency import Assumption, Consistency, Scope, Sidecar, StaticDirectory, WalkLimits
-from ncp.integration import Visibility, bind_sidecar, service
+from ncp.integration import ReadInterrupted, Visibility, bind_sidecar, service
 from ncp.principals import CAP_VERIFY, Principal
 from ncp.stores.sqlite import SQLiteStore
 from ncp.tokens import estimate_tokens
@@ -48,6 +51,7 @@ PER_SOURCE = 10  # dependent chunks per source
 HELD_EVERY = 10
 PIPE = "bench"
 TEAM = "bench"
+PIECES = 21  # of one streamed answer
 
 
 class Statements:
@@ -99,6 +103,24 @@ class Statements:
         with self.installed():
             action()
         return {"store": self.store, "sidecar": self.sidecar}
+
+
+class Pieces(BaseAdapter):
+    """Streams its pieces without a pause, so what is measured is NCP. ``between(n)`` runs before piece ``n``."""
+
+    ctx_window = 200_000
+
+    def __init__(self, count: int = PIECES, between: Callable[[int], None] | None = None) -> None:
+        self.count, self.between = count, between
+
+    def call(self, ncp_context: str, user_turn: str) -> str:
+        raise NotImplementedError
+
+    def stream(self, ncp_context: str, user_turn: str) -> Iterator[str]:
+        for number in range(self.count):
+            if self.between is not None:
+                self.between(number)
+            yield f"piece {number} "
 
 
 class Echo(BaseAdapter):
@@ -189,8 +211,8 @@ class World:
         bind_sidecar(self.state, store=self.store, project=folder, directory=self.directory,
                      scope=Scope(TEAM, PIPE, "ops"))
 
-    def write(self, chunk_id: str, content: str, **fields: Any) -> None:
-        self.store.write(SubconsciousChunk(
+    def write(self, chunk_id: str, content: str, *, store: Any = None, **fields: Any) -> None:
+        (store or self.store).write(SubconsciousChunk(
             chunk_id=chunk_id, layer="semantic", content=content, src="tool_result", pipeline_id=PIPE,
             written_by="seed", base_trust=0.8, verified=True, **fields), allow_duplicate=True)
 
@@ -264,6 +286,72 @@ def _answers(world: World, arm: str, questions: list[int]) -> dict[str, Any]:
         again.append(took)
         hits += response.cost_source == "memoized"
     return {"first": _percentiles(first), "repeated": _percentiles(again), "memo_hits": hits}
+
+
+def _streams(world: World, arm: str, questions: list[int]) -> dict[str, Any]:
+    """Time and statements for each further piece of a stream, alone and while others write."""
+    read = world.reader(arm, cold=False)
+    task = {}
+    if arm != "disabled":
+        world.as_("agent").register(f"stream-{arm}", [Assumption("origin", "src0")], time.time() + 3600)
+        task = {"task_id": f"stream-{arm}"}
+    asked = count_from()
+
+    def stream(question: int, adapter: Pieces, **options: Any) -> list[float]:
+        arrived = []
+        # Never the same turn twice: a memo would be delivered as one piece.
+        for _ in read(api.stream, turn=f"{arm} question {next(asked)}", adapter=adapter, **world.ask(question), **options):
+            arrived.append(time.perf_counter())
+        return arrived
+
+    def gaps(**options: Any) -> dict[str, Any]:
+        runs = [stream(question, Pieces(), **options) for question in questions]
+        return {**_percentiles([b - a for run in runs for a, b in zip(run, run[1:])]),
+                "finished": sum(len(run) == PIECES for run in runs), "streams": len(runs)}
+
+    def statements(**options: Any) -> dict[str, float]:
+        few, many = (Statements().of(lambda: stream(questions[0], Pieces(n), **options)) for n in (1, 11))  # noqa: B023
+        return {where: (many[where] - few[where]) / 10 for where in few}
+
+    out = {"alone": gaps(), "statements_per_piece": statements()}
+    if task:
+        out |= {"with_task": gaps(**task), "statements_per_piece_with_task": statements(**task)}
+    stop, written = threading.Event(), count_from()
+
+    def others() -> None:
+        store = world.new_store()
+        while not stop.wait(0.005):
+            world.write("unrelated", f"nobody asked for revision {next(written)}", store=store)
+
+    writer = threading.Thread(target=others)
+    writer.start()
+    try:
+        out["while_others_write"] = gaps()
+    finally:
+        stop.set()
+        writer.join()
+    out["writes_meanwhile"] = next(written)
+
+    # The chunk the answer rests on is corrected before piece 5 is made.
+    after, stopped = 0, 0
+    question = questions[0]
+    text = world.store.get_chunk_records_by_ids([f"dep{question}"])[f"dep{question}"]["chunk"].content
+    for number in range(5):
+        def correct(piece: int) -> None:
+            if piece == 5:
+                world.write(f"dep{question}", f"{text} corrected {number}", conditions=[f"key:service.{question}"])  # noqa: B023
+
+        pieces = 0
+        try:
+            for _ in read(api.stream, turn=f"{arm} question {next(asked)}", adapter=Pieces(between=correct),
+                          **world.ask(question)):
+                pieces += 1
+        except ReadInterrupted:
+            stopped += 1
+        after += max(0, pieces - 5)
+    world.write(f"dep{question}", text, conditions=[f"key:service.{question}"])
+    out["source_corrected"] = {"streams": 5, "stopped": stopped, "pieces_after_the_correction": after}
+    return out
 
 
 def _reports(world: World, samples: int) -> dict[str, Any]:
@@ -363,6 +451,7 @@ def run_size(backend: str, size: int, *, samples: int) -> dict[str, Any]:
                     "context_warm": _context(world, arm, questions, cold=False),
                     "context_cold": _context(world, arm, cold, cold=True),
                     "run": _answers(world, arm, [q for q in cold if q not in world.held]),
+                    "stream": _streams(world, arm, [q for q in cold if q not in world.held]),
                 }
                 if arm != "disabled":
                     arms[arm]["reports"] = _reports(world, max(3, samples // 5))
@@ -388,6 +477,16 @@ def problems(result: dict[str, Any]) -> list[str]:
                     found.append(f"{where}, {arm}, {part}: a readable chunk was left out")
                 if measured[part]["held_texts_in_output"]:
                     found.append(f"{where}, {arm}, {part}: held text in the output")
+            stream = measured["stream"]
+            for part in ("alone", "with_task", "while_others_write"):
+                if part in stream and stream[part]["finished"] < stream[part]["streams"]:
+                    found.append(f"{where}, {arm}: a stream was interrupted by something unrelated")
+            corrected = stream["source_corrected"]
+            if arm != "disabled" and (corrected["pieces_after_the_correction"]
+                                      or corrected["stopped"] < corrected["streams"]):
+                found.append(f"{where}, {arm}: a stream went on after its source was corrected")
+            if arm == "disabled" and not corrected["pieces_after_the_correction"]:
+                found.append(f"{where}: control failed, an unguarded stream stopped as well")
             for name, report in measured.get("reports", {}).items():
                 if report["held_texts_in_output"]:
                     found.append(f"{where}, {arm}, {name}: held text or id in the output")

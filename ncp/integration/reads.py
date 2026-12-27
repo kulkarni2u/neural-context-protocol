@@ -182,7 +182,7 @@ class ProtectedStore:
         """The readable ones of ``chunks``, scrubbed; their version is the one in ``chunks``, not a later one."""
         kept = [c for c in chunks if c.chunk_id in readable]
         for chunk in kept:
-            version = (revision_token(chunk).rpartition("@")[2], readable.records[chunk.chunk_id].stale)
+            version = (_digits(revision_token(chunk)), readable.records[chunk.chunk_id].stale)
             self._returned.setdefault(chunk.chunk_id, set()).add(version)
         return [scrub(c, readable) for c in kept]
 
@@ -383,6 +383,33 @@ class ProtectedStore:
                 return None
         return memo
 
+    def record_sourced_memo(self, signature: str, task: str, sources: Mapping[str, str], result_summary: str | None,
+                            output_tokens_est: int | None = None) -> bool:
+        """A memo with the revision of each source, for a signature that does not name them itself.
+
+        Answer, sources and revisions are one row. So a replacement is stored
+        as a whole or not at all, a reader gets one version of it, and a
+        verification ends when any of them changes.
+        """
+        if not sources:
+            return False
+        recorded: bool = self._store.record_memo(
+            signature, task, _encode_sources(sources), result_summary, output_tokens_est)
+        return recorded
+
+    def peek_sourced_memo(self, signature: str) -> tuple[dict[str, Any], dict[str, str]] | None:
+        """``(memo, {chunk_id: revision})`` if every source is readable, current and still in that revision."""
+        memo: dict[str, Any] | None = self._store.peek_memo(signature)
+        sources = None if memo is None else _decode_sources(memo.get("chunk_ids"))
+        if memo is None or not sources:
+            return None
+        records = self.guard.resolve(sources).records
+        for chunk_id, revision in sources.items():
+            record = records.get(chunk_id)
+            if record is None or record.stale or record.revision != f"{chunk_id}@{revision}":
+                return None
+        return {**memo, "chunk_ids": json.dumps(list(sources))}, sources
+
     # -- one answer ------------------------------------------------------
 
     def check_agent(self, agent: ConsciousBlock) -> ConsciousBlock:
@@ -424,7 +451,7 @@ class ProtectedStore:
                    for seen, was_stale in self._returned.get(chunk_id, ())):
                 return None
         records = {**readable.records, **earlier}
-        return Basis({i: r.revision.rpartition("@")[2] for i, r in records.items()},
+        return Basis({i: _digits(r.revision) for i, r in records.items()},
                      frozenset(i for i, r in records.items() if r.stale))
 
     def readable_ids(self, chunk_ids: Iterable[str]) -> set[str]:
@@ -439,8 +466,28 @@ class ProtectedStore:
             raise PolicyContextError("pipeline_id does not match the guard")
 
 
+def _encode_sources(revisions: Mapping[str, str]) -> list[str]:
+    """Each id, by which a deletion finds the memo, followed by its revision token."""
+    return [part for chunk_id in sorted(revisions) for part in (chunk_id, f"{chunk_id}@{revisions[chunk_id]}")]
+
+
+def _decode_sources(stored: object) -> dict[str, str] | None:
+    try:
+        parts = json.loads(stored) if isinstance(stored, str) else stored
+    except ValueError:
+        return None
+    if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+        return None
+    sources = {chunk_id: _digits(token) for chunk_id, token in zip(parts[::2], parts[1::2])}
+    return sources if _encode_sources(sources) == parts else None
+
+
+def _digits(revision: str) -> str:
+    return revision.rpartition("@")[2]
+
+
 def _revision(readable: Resolution, chunk_id: str) -> str:
-    return readable.records[chunk_id].revision.rpartition("@")[2]
+    return _digits(readable.records[chunk_id].revision)
 
 
 class Emission:

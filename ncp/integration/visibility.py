@@ -52,6 +52,7 @@ from ncp.types import SubconsciousChunk
 if TYPE_CHECKING:
     from ncp.integration.findings import Findings
     from ncp.integration.reads import ProtectedStore
+    from ncp.principals import Principal
 
 # Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
 MAX_LINKS = 64
@@ -449,6 +450,11 @@ class ReadGuard:
     def held_ids(self) -> set[str]:
         """Internal: every id that is held in this scope."""
         return self.visibility.held_ids(self.scope)
+
+    def principal(self) -> Principal:
+        """The authenticated caller, as the directory has it now, and only while the sidecar can be read."""
+        self.visibility.recorded_holds(self.scope)
+        return authorize(self.visibility.directory, self.scope).principal
 
     def store(self) -> ProtectedStore:
         """The store, limited to what this scope may read."""
