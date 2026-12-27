@@ -72,6 +72,9 @@ In a guarded snapshot:
   distance, and replaces metadata (`claim_id`, `source_event`, `key`,
   `provider`, `revision`, `value_digest`) that is the id of an unreadable chunk;
 - `limit` and `search_complete` count readable chunks only;
+- arguments that narrow the request (`access_filter`, `visible_pipelines`) count
+  the same way: what they leave out is unreadable for this snapshot, so it is not
+  named as a source, an objection, a task result or in an outcome either;
 - if a chain of aliases is cyclic, or a chain of aliases or copies is longer
   than 64 links, the chunk is left out and the snapshot is marked incomplete,
   so consensus and coverage answer `unknown`.

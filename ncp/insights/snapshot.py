@@ -541,17 +541,20 @@ def _chunk_references(chunk: SubconsciousChunk) -> list[str]:
 _Steps = Generator[tuple[str, tuple[Any, ...], dict[str, Any]], Any, Any]
 
 
-def _drive(steps: _Steps, store: Any, guard: ReadGuard) -> Any:
-    result = None
-    while True:
-        try:
-            name, args, kwargs = steps.send(result)
-        except StopIteration as done:
-            return done.value
-        result = guard.resolve(*args) if name == "resolve" else getattr(store, name)(*args, **kwargs)
+def _in_scope(resolution: Resolution, scope: InsightScope) -> Resolution:
+    """The guard's answer, narrowed to what this capture asked for.
+
+    Every name in a guarded snapshot is checked against this one answer. A
+    chunk that a stricter request leaves out must not appear as a parent, a
+    contradiction, a task result or in an outcome either.
+    """
+    return resolution.only(lambda chunk: scope.allows(
+        pipeline_id=chunk.pipeline_id, scope=chunk.scope, base_trust=chunk.base_trust,
+        verified=chunk.verified, src=chunk.src,
+    ))
 
 
-async def _drive_async(steps: _Steps, store: Any, guard: AsyncReadGuard) -> Any:
+def _drive(steps: _Steps, store: Any, guard: ReadGuard, scope: InsightScope) -> Any:
     result = None
     while True:
         try:
@@ -559,7 +562,20 @@ async def _drive_async(steps: _Steps, store: Any, guard: AsyncReadGuard) -> Any:
         except StopIteration as done:
             return done.value
         if name == "resolve":
-            result = await guard.resolve(*args)
+            result = _in_scope(guard.resolve(*args), scope)
+        else:
+            result = getattr(store, name)(*args, **kwargs)
+
+
+async def _drive_async(steps: _Steps, store: Any, guard: AsyncReadGuard, scope: InsightScope) -> Any:
+    result = None
+    while True:
+        try:
+            name, args, kwargs = steps.send(result)
+        except StopIteration as done:
+            return done.value
+        if name == "resolve":
+            result = _in_scope(await guard.resolve(*args), scope)
         else:
             result = await getattr(store, f"async_{name}")(*args, **kwargs)
 
@@ -909,7 +925,7 @@ def capture_snapshot_sync(
         search_complete = False
         search_reasons.append("seed_only_capture")
     elif guard is not None and hasattr(store, "list_chunks"):
-        ids, search_complete = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard)
+        ids, search_complete = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard, scope)
         if not search_complete:
             search_reasons.append("bounded_chunk_scan")
     elif hasattr(store, "list_chunks"):
@@ -975,7 +991,8 @@ def capture_snapshot_sync(
     tainted: Collection[str] = ()
     if guard is not None:
         readable, tainted, followed = _drive(
-            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard
+            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard,
+            scope,
         )
         if not followed:
             search_complete = False
@@ -1077,7 +1094,9 @@ async def capture_snapshot_async(
         search_complete = False
         search_reasons.append("seed_only_capture")
     elif guard is not None and hasattr(store, "async_graph_data"):
-        ids, search_complete = await _drive_async(_list_readable(str(pipeline_id), limit, paged=False), store, guard)
+        ids, search_complete = await _drive_async(
+            _list_readable(str(pipeline_id), limit, paged=False), store, guard, scope
+        )
         if not search_complete:
             search_reasons.append("bounded_async_graph_scan")
     elif hasattr(store, "async_graph_data"):
@@ -1130,7 +1149,8 @@ async def capture_snapshot_async(
     tainted: Collection[str] = ()
     if guard is not None:
         readable, tainted, followed = await _drive_async(
-            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard
+            _guarded_facts(ids, records, edges, raw_outcomes, raw_tasks, as_of_dt.timestamp()), store, guard,
+            scope,
         )
         if not followed:
             search_complete = False

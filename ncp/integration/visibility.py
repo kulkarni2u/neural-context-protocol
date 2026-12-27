@@ -26,9 +26,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -109,6 +109,16 @@ class Resolution:
         if reference in self.records:
             return True
         return self.complete and self.internal_reasons.get(reference) is Reason.UNRESOLVED
+
+    def only(self, allows: Callable[[SubconsciousChunk], bool]) -> Resolution:
+        """This resolution for a stricter request. What it excludes is as unreadable as anything else."""
+        excluded = {source_id for source_id, record in self.records.items() if not allows(record.chunk)}
+        if not excluded:
+            return self
+        return replace(
+            self, records={i: record for i, record in self.records.items() if i not in excluded},
+            internal_reasons={**self.internal_reasons, **dict.fromkeys(excluded, Reason.RESTRICTED)},
+        )
 
 
 @dataclass(frozen=True, slots=True)

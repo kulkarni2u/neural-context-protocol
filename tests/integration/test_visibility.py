@@ -398,6 +398,59 @@ def test_tasks_do_not_name_unreadable_results(deployment, kind) -> None:
 # -- isolation ------------------------------------------------------------
 
 
+def test_a_stricter_request_leaves_no_trace_of_what_it_excludes(deployment, kind) -> None:
+    """One decision for observations and for everything that names them (review finding P3A-01)."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("weak", "partitions=250", base_trust=0.1, conditions=["key:partitions", "source_event:e1"])
+            good = {"base_trust": 0.9, "conditions": ["key:partitions", "source_event:e2"]}
+            await d.write("strong", "partitions=250 again", source_refs=["weak"], **good)
+            await d.write("grandchild", "partitions=250 later", source_refs=["strong"], **good)
+            await d.write("linked", "partitions=250 by edge", **good)
+            await d.edge("linked", "weak", "refines")
+            await d.write("disputed", "partitions=250 disputed", **good)
+            await d.edge("weak", "disputed", "contradicts")
+            await d.write("everywhere", "partitions=250 global", scope="global", source_refs=["strong"], **good)
+            await _outcome(d, "mixed", "strong", "weak")
+            await _outcome(d, "clean", "disputed")
+            await d.raw("create_task", TaskRecord(task_id="work", pipeline_id=PIPE, slot="s", title="t", status="open",
+                                                  created_by="seed", result_chunk_ids=["disputed", "weak"]))
+            spec = Checklist(checklist_id="c", version="1", requirements=[
+                RequirementSpec(key="partitions", scope_id=PIPE, min_roots=2)])
+
+            def report(snapshot: Snapshot) -> str:
+                return json.dumps(coverage(spec, snapshot, datetime.now(timezone.utc)).to_dict())
+
+            strict = await _snapshot(d, access_filter=AccessFilter(min_trust=0.8))
+            seen = {o.id: o for o in strict.observations}
+            assert '"weak"' not in strict.model_dump_json() and '"weak"' not in report(strict)
+            for child in ("strong", "linked", "grandchild"):
+                assert UNRESOLVED_REFERENCE in seen[child].parent_ids
+                support = assess_support("c", [child], strict)
+                assert support.independent_count == 0 and support.status == "UNKNOWN", f"{child} is not independent"
+            assert seen["disputed"].contradicted_by == ()
+            assert [t.affected_ids for t in strict.tasks] == [("disputed",)]
+            assert [o.outcome_id for o in strict.outcomes] == ["clean"]
+
+            # What was excluded cannot be counted either: it takes no place in a bounded listing.
+            exact = await _snapshot(d, access_filter=AccessFilter(min_trust=0.8), limit=len(seen))
+            assert set(_ids(exact)) == set(seen) and exact.search_complete
+
+            # Leaving the pipeline out narrows in the same way.
+            elsewhere = await _snapshot(d, visible_pipelines=("other",), seed_ids=["everywhere", "strong"])
+            assert _ids(elsewhere) == ["everywhere"]
+            assert '"strong"' not in elsewhere.model_dump_json()
+
+            full = {o.id: o for o in (await _snapshot(d)).observations}
+            assert set(full) == {*seen, "weak"}
+            assert full["strong"].parent_ids == ("weak",) and full["disputed"].contradicted_by == ("weak",)
+            assert [t.affected_ids for t in (await _snapshot(d)).tasks] == [("disputed", "weak")]
+            assert '"weak"' in report(await _snapshot(d))
+
+    anyio.run(main)
+
+
 def test_two_principals_and_two_visible_pipelines(deployment, kind) -> None:
     async def main() -> None:
         async with deployment(kind) as d:
