@@ -1386,6 +1386,17 @@ class SQLiteStore(BaseStore):
                 created += max(0, cursor.rowcount)
         return created
 
+    def get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        with self._connect() as connection:
+            for row in connection.execute(
+                "SELECT DISTINCT turn_id, chunk_id FROM turn_chunks"
+                " WHERE turn_id IN (SELECT value FROM json_each(?)) ORDER BY turn_id, chunk_id",
+                (json.dumps(list(turn_ids)),),
+            ):
+                found.setdefault(str(row["turn_id"]), []).append(str(row["chunk_id"]))
+        return found
+
     def record_outcome(self, outcome: OutcomeRecord) -> bool:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

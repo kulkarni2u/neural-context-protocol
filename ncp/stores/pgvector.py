@@ -1887,6 +1887,25 @@ class PgvectorStore(BaseStore):
                 self._close_cursor(cursor)
         return created
 
+    def get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql(
+                        "SELECT DISTINCT turn_id, chunk_id FROM {schema}.{prefix}turn_chunks"
+                        " WHERE turn_id = ANY(%s) ORDER BY turn_id, chunk_id"
+                    ),
+                    (list(turn_ids),),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        found: dict[str, list[str]] = {}
+        for row in rows:
+            found.setdefault(str(row["turn_id"]), []).append(str(row["chunk_id"]))
+        return found
+
     def record_outcome(self, outcome: OutcomeRecord) -> bool:
         chunk_ids = outcome.chunk_ids
         with self._connect() as connection:

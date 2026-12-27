@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 import time
-from collections.abc import Sequence
-from typing import Any, ContextManager
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, ContextManager
 from uuid import uuid4
 
 from ncp.adapters.base import BaseAdapter
@@ -46,6 +48,10 @@ from ncp.types import (
     Whisper,
     resolve_whisper_thread,
 )
+
+if TYPE_CHECKING:
+    from ncp.integration.reads import ProtectedStore
+    from ncp.integration.visibility import ReadGuard
 
 _CONFIG: NCPConfig | None = None
 
@@ -101,19 +107,24 @@ def get_context(
     max_tokens: int | None = None,
     context_policy: str | None = None,
     ontology: object = None,
+    guard: ReadGuard | None = None,
 ) -> str:
     """Assemble raw pidgin context for one agent turn.
 
     ``ontology`` is the optional per-request extension of ``ncp_get_context``
     (``False`` opts out; ``{"mode": ...}`` needs admin). It is ignored while
     ``[ontology]`` is disabled, so the default output is the legacy context.
+
+    ``guard`` (see ``ncp.integration``) limits the context to what its
+    principal may read now. It brings its own store and turns graph
+    enrichment off, because graph statements are not checked against holds.
     """
 
     resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
-    resolved_store = store or create_store(resolved_config)
+    resolved_store = _guarded_store_argument(store, guard) or (None if guard else create_store(resolved_config))
     policy = resolve_context_policy(resolved_config, context_policy)
     enricher = None
-    if resolved_config.ontology.enabled:
+    if resolved_config.ontology.enabled and resolved_store is not None:
         from ncp.ontology.enrichment import build_enricher
         from ncp.ontology.facade import validate_config_backend
 
@@ -128,6 +139,7 @@ def get_context(
         config=policy.config,
         ontology=enricher,
         access_filter=policy.access_filter,
+        guard=guard,
     )
     return assembler.assemble(
         conscious=agent,
@@ -666,66 +678,33 @@ def run(
     diversity_limit: int | None = None,
     max_tokens: int | None = None,
     context_policy: str | None = None,
+    guard: ReadGuard | None = None,
+    task_id: str | None = None,
 ) -> NCPResponse:
-    """Run one blocking local-runtime call through an adapter."""
+    """Run one blocking local-runtime call through an adapter.
 
-    resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
-    resolved_store = store or create_store(resolved_config)
-    resolved_budget = budget or BudgetContext()
-    resolved_adapter = adapter or LocalAdapter()
-    policy = resolve_context_policy(resolved_config, context_policy)
-    assembler = Assembler(
-        store=resolved_store,
-        config=policy.config,
-        access_filter=policy.access_filter,
-    )
+    With ``guard`` (see ``ncp.integration``) the context, the memo and the
+    answer rest only on what its principal may read. If that changes while the
+    answer is made, the answer is thrown away and made once more; if it
+    changes again, ``ReadInterrupted`` is raised. ``task_id`` names a task
+    with a consistency contract: unless the contract is VALID before and
+    after the call, ``RevalidationRequired`` is raised and no memo is used.
+    """
 
-    start = time.perf_counter()
-    assembly = assembler.assemble(
-        conscious=agent,
-        budget=resolved_budget,
-        query_text=query_text or turn,
-        ctx_window=resolved_adapter.ctx_window,
-        k=k,
-        diversity_limit=diversity_limit,
-        max_tokens=policy.cap_max_tokens(max_tokens),
+    prepare = partial(
+        _begin_turn,
+        agent=agent, turn=turn, adapter=adapter or LocalAdapter(), budget=budget, query_text=query_text, store=store,
+        config=config, k=k, diversity_limit=diversity_limit, max_tokens=max_tokens, context_policy=context_policy,
+        guard=guard, task_id=task_id,
     )
+    if guard is None:
+        return _run_turn(prepare())
+    from ncp.integration.reads import ReadInterrupted
 
-    memo_signature = _memo_signature(resolved_config, agent, turn, resolved_adapter, assembly, policy)
-    memo = _usable_memo(
-        resolved_store,
-        resolved_config,
-        memo_signature,
-        access_filter=policy.access_filter,
-    )
-    if memo is not None:
-        content = str(memo["result_summary"])
-        response = _build_memo_response(agent=agent, adapter=resolved_adapter, memo=memo, start=start)
-    else:
-        _reset_usage(resolved_adapter)
-        content = resolved_adapter.call(assembly.context, turn)
-        response = _build_response(
-            agent=agent,
-            adapter=resolved_adapter,
-            context=assembly.context,
-            turn=turn,
-            content=content,
-            start=start,
-            config=resolved_config,
-        )
-
-    response = _finish_turn(
-        assembler=assembler,
-        assembly=assembly,
-        agent=agent,
-        turn=turn,
-        content=content,
-        response=response,
-        memo=memo,
-        memo_signature=memo_signature,
-        policy_block=policy.describe(requested_max_tokens=max_tokens),
-    )
-    return response
+    try:
+        return _run_turn(prepare())
+    except ReadInterrupted:
+        return _run_turn(prepare())
 
 
 def stream(
@@ -741,72 +720,193 @@ def stream(
     diversity_limit: int | None = None,
     max_tokens: int | None = None,
     context_policy: str | None = None,
+    guard: ReadGuard | None = None,
+    task_id: str | None = None,
 ):
-    """Yield a streamed response through the adapter."""
+    """Yield a streamed response through the adapter.
 
+    ``guard`` and ``task_id`` work as in :func:`run`, but a stream is not
+    started again: ``ReadInterrupted`` ends it as soon as a change is seen,
+    before the next piece. Text that was already delivered cannot be recalled.
+    An interrupted answer is not memoized and not recorded as a turn.
+    """
+
+    started = _begin_turn(
+        agent=agent, turn=turn, adapter=adapter or LocalAdapter(), budget=budget, query_text=query_text, store=store,
+        config=config, k=k, diversity_limit=diversity_limit, max_tokens=max_tokens, context_policy=context_policy,
+        guard=guard, task_id=task_id,
+    )
+    started.start = time.perf_counter()  # a stream's latency has never included assembly
+    if started.memo is not None:
+        # Memo hit: synthesize a single-chunk "stream" from the cached content
+        # instead of calling the provider.
+        content = str(started.memo["result_summary"])
+        yield content
+        response = started.memo_response()
+    else:
+        chunks: list[str] = []
+        _reset_usage(started.adapter)
+        try:
+            for chunk in started.adapter.stream(started.assembly.context, turn):
+                started.check()
+                chunks.append(chunk)
+                yield chunk
+            started.finish()
+        except Exception as exc:
+            started.log_interrupted(exc, "".join(chunks))
+            raise
+        content = "".join(chunks)
+        response = started.response(content)
+
+    started.record(content, response)
+
+
+@dataclass
+class _Turn:
+    """One prepared ``run``/``stream`` call: context, memo and what to check while answering."""
+
+    agent: ConsciousBlock
+    turn: str
+    adapter: BaseAdapter
+    config: NCPConfig
+    assembler: Assembler
+    assembly: AssemblyResult
+    memo_signature: str | None
+    memo: dict[str, object] | None
+    policy_block: dict[str, object] | None
+    protected: ProtectedStore | None
+    check: Callable[[], None]
+    finish: Callable[[], None]
+    start: float
+
+    def response(self, content: str) -> NCPResponse:
+        return _build_response(
+            agent=self.agent, adapter=self.adapter, context=self.assembly.context, turn=self.turn, content=content,
+            start=self.start, config=self.config,
+        )
+
+    def memo_response(self) -> NCPResponse:
+        assert self.memo is not None
+        return _build_memo_response(agent=self.agent, adapter=self.adapter, memo=self.memo, start=self.start)
+
+    def record(self, content: str, response: NCPResponse) -> NCPResponse:
+        return _finish_turn(
+            assembler=self.assembler, assembly=self.assembly, agent=self.agent, turn=self.turn, content=content,
+            response=response, memo=self.memo, memo_signature=self.memo_signature, policy_block=self.policy_block,
+            protected=self.protected,
+        )
+
+    def log_interrupted(self, exc: Exception, content: str) -> None:
+        """The provider was called, so its cost counts even though the answer is thrown away."""
+        if self.protected is None:
+            return
+        from ncp.integration.reads import ReadInterrupted
+
+        if isinstance(exc, ReadInterrupted):
+            self.assembler.store.log_cost(agent_id=self.agent.agent_id, response=self.response(content))
+
+
+def _begin_turn(
+    *,
+    agent: ConsciousBlock,
+    turn: str,
+    adapter: BaseAdapter,
+    budget: BudgetContext | None,
+    query_text: str | None,
+    store: BaseStore | None,
+    config: NCPConfig | None,
+    k: int | None,
+    diversity_limit: int | None,
+    max_tokens: int | None,
+    context_policy: str | None,
+    guard: ReadGuard | None,
+    task_id: str | None,
+) -> _Turn:
     resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
-    resolved_store = store or create_store(resolved_config)
-    resolved_budget = budget or BudgetContext()
-    resolved_adapter = adapter or LocalAdapter()
+    resolved_store = _guarded_store_argument(store, guard) or (None if guard else create_store(resolved_config))
+    if task_id is not None and guard is None:
+        raise ValueError("task_id needs a guard")
     policy = resolve_context_policy(resolved_config, context_policy)
+    start = time.perf_counter()
+    if guard is not None and task_id is not None:
+        _require_valid_task(guard, task_id)
     assembler = Assembler(
         store=resolved_store,
         config=policy.config,
         access_filter=policy.access_filter,
+        guard=guard,
     )
     assembly = assembler.assemble(
         conscious=agent,
-        budget=resolved_budget,
+        budget=budget or BudgetContext(),
         query_text=query_text or turn,
-        ctx_window=resolved_adapter.ctx_window,
+        ctx_window=adapter.ctx_window,
         k=k,
         diversity_limit=diversity_limit,
         max_tokens=policy.cap_max_tokens(max_tokens),
     )
-    start = time.perf_counter()
-
-    memo_signature = _memo_signature(resolved_config, agent, turn, resolved_adapter, assembly, policy)
+    memo_signature = _memo_signature(
+        resolved_config, agent, turn, adapter, assembly, policy,
+        boundary=None if guard is None else guard.boundary().identity,
+    )
     memo = _usable_memo(
-        resolved_store,
+        assembler.store,
         resolved_config,
         memo_signature,
         access_filter=policy.access_filter,
     )
-    if memo is not None:
-        # Memo hit: synthesize a single-chunk "stream" from the cached content
-        # instead of calling the provider.
-        content = str(memo["result_summary"])
-        yield content
-        response = _build_memo_response(agent=agent, adapter=resolved_adapter, memo=memo, start=start)
-    else:
-        chunks: list[str] = []
-        _reset_usage(resolved_adapter)
-        for chunk in resolved_adapter.stream(assembly.context, turn):
-            chunks.append(chunk)
-            yield chunk
+    protected: ProtectedStore | None = None
+    check = finish = _nothing
+    if guard is not None:
+        from ncp.integration.reads import Emission, ReadInterrupted
 
-        content = "".join(chunks)
-        response = _build_response(
-            agent=agent,
-            adapter=resolved_adapter,
-            context=assembly.context,
-            turn=turn,
-            content=content,
-            start=start,
-            config=resolved_config,
-        )
+        protected = guard.store()
+        agent = protected.check_agent(agent)
+        emission = Emission(protected, assembly)
+        check = emission.check
 
-    _finish_turn(
-        assembler=assembler,
-        assembly=assembly,
-        agent=agent,
-        turn=turn,
-        content=content,
-        response=response,
-        memo=memo,
-        memo_signature=memo_signature,
-        policy_block=policy.describe(requested_max_tokens=max_tokens),
+        def finish() -> None:
+            emission.finish()
+            if task_id is not None and guard.validate(task_id).requires_revalidation:
+                raise ReadInterrupted()
+
+    return _Turn(
+        agent=agent, turn=turn, adapter=adapter, config=resolved_config, assembler=assembler, assembly=assembly,
+        memo_signature=memo_signature, memo=memo, policy_block=policy.describe(requested_max_tokens=max_tokens),
+        protected=protected, check=check, finish=finish, start=start,
     )
+
+
+def _nothing() -> None:
+    """Nothing to check without a guard."""
+
+
+def _run_turn(started: _Turn) -> NCPResponse:
+    if started.memo is not None:
+        return started.record(str(started.memo["result_summary"]), started.memo_response())
+    _reset_usage(started.adapter)
+    content = started.adapter.call(started.assembly.context, started.turn)
+    response = started.response(content)
+    try:
+        started.finish()
+    except Exception as exc:
+        started.log_interrupted(exc, content)
+        raise
+    return started.record(content, response)
+
+
+def _guarded_store_argument(store: BaseStore | None, guard: ReadGuard | None) -> BaseStore | None:
+    if store is not None and guard is not None:
+        raise ValueError("pass a guard or a store, not both; the guard brings its own store")
+    return store
+
+
+def _require_valid_task(guard: ReadGuard, task_id: str) -> None:
+    from ncp.integration.reads import RevalidationRequired
+
+    validation = guard.validate(task_id)
+    if validation.requires_revalidation:
+        raise RevalidationRequired(validation)
 
 
 def _attribute_evidence(
@@ -852,15 +952,22 @@ def _finish_turn(
     memo: dict[str, object] | None,
     memo_signature: str | None,
     policy_block: dict[str, object] | None = None,
+    protected: ProtectedStore | None = None,
 ) -> NCPResponse:
     """Shared run/stream tail: attribute evidence, memoize, and post the turn."""
     evidence = _attribute_evidence(assembly, memo, memo_signature)
     response = response.model_copy(update={"evidence": evidence, "context_policy": policy_block})
-    if memo is None and memo_signature:
+    sources: list[str] = evidence.chunk_ids
+    if protected is not None:
+        # A later protected read of this answer checks everything it rests on,
+        # the sources of earlier turns in the context included. One without
+        # sources could not be checked, so it is not kept for reuse.
+        sources = (protected.sources_of(assembly) if memo is None else evidence.memo_chunk_ids) or []
+    if memo is None and memo_signature and (protected is None or sources):
         assembler.store.record_memo(
             signature=memo_signature,
             task=turn,
-            chunk_ids=evidence.chunk_ids,
+            chunk_ids=sources,
             result_summary=content,
             output_tokens_est=response.output_tokens,
         )
@@ -869,7 +976,7 @@ def _finish_turn(
         response=response,
         result_summary=content.splitlines()[0] if content else "",
         result_full=content,
-        retrieved_chunk_ids=evidence.chunk_ids or None,
+        retrieved_chunk_ids=sources or None,
         # Reached only after the adapter returned (or the stream completed),
         # so a failed or abandoned request leaves its whispers pending.
         ack_whisper_ids=evidence.whisper_ids or None,
@@ -884,6 +991,8 @@ def _memo_signature(
     adapter: BaseAdapter,
     assembly: AssemblyResult,
     policy: ResolvedContextPolicy,
+    *,
+    boundary: str | None = None,
 ) -> str | None:
     """Canonical memo key for this turn, or None when memoization is disabled.
 
@@ -893,15 +1002,19 @@ def _memo_signature(
     reused across pipelines or models, or after the evidence it was built
     from changed. Volatile parts of the context (recent-turn refs, live
     budget figures) are deliberately left out so retries of the same work
-    still repeat the key.
+    still repeat the key. ``boundary`` identifies the principal, pipeline and
+    access filter of a guarded turn, so its memos are its own.
     """
     if not config.memoization_enabled:
         return None
+    policy_sha256 = None if policy.identity is None else policy.identity.sha256
+    if boundary is not None:
+        policy_sha256 = f"{policy_sha256}:{boundary}"
     stored = set(assembly.stored_evidence_ids())
     fingerprint = compute_dependency_fingerprint(
         evidence=[(c.chunk_id, c.content) for c in assembly.chunks if c.chunk_id in stored],
         whisper_ids=[w.whisper_id for w in assembly.whispers],
-        policy_sha256=None if policy.identity is None else policy.identity.sha256,
+        policy_sha256=policy_sha256,
     )
     return compute_turn_memo_signature(
         turn=turn,

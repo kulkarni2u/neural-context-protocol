@@ -60,6 +60,16 @@ snapshot = capture_snapshot_sync(store, scope_id="pipe", policy_revision="p1", a
 `AsyncVisibility` has the same methods as coroutines and works with every
 store; `capture_snapshot_async` takes its guard.
 
+The guard also goes to the readers. It brings the store, so do not pass one:
+
+```python
+ncp.get_context(agent=block, guard=guard)
+response = ncp.run(agent=block, turn="...", adapter=adapter, guard=guard, task_id="task-7")
+await async_guard.call(ncp.run, agent=block, turn="...", adapter=adapter)   # in a worker thread
+```
+
+`agent_id` and `pipeline_id` of the block must be the guard's own.
+
 In a guarded snapshot:
 
 - outcomes that rest on an unreadable chunk, and contradictions or dissent that
@@ -79,6 +89,47 @@ In a guarded snapshot:
 - if a chain of aliases is cyclic, or a chain of aliases or copies is longer
   than 64 links, the chunk is left out and the snapshot is marked incomplete,
   so consensus and coverage answer `unknown`.
+
+## Context, answers and memos
+
+- **Context** leaves out unreadable chunks before ranking, so the result still
+  has up to `k` chunks. References to unreadable chunks are removed. Whispers
+  that name one stay queued. An earlier turn is shown only if the chunks it
+  read and wrote are recorded and can all be read.
+- **`run`** checks again after the provider call. If something the answer rests
+  on was withdrawn meanwhile, the answer is thrown away and made once more;
+  the second time `ReadInterrupted` is raised. The calls are still billed and
+  logged.
+- **`stream`** checks before each piece and stops with `ReadInterrupted`. Text
+  that was already delivered cannot be recalled. The interrupted answer is
+  neither memoized nor recorded as a turn.
+- **Memos** belong to one principal, pipeline and access filter. One is reused
+  only if it lists its sources and each can still be read, is current and was
+  not merged away. An answer without sources is not memoized.
+- **`task_id`** requires that task's contract to be `VALID` before and after
+  the call, otherwise `RevalidationRequired` is raised. An unregistered task
+  is not valid. This is a check, not a lock.
+
+Ontology enrichment is off under a guard: its statements are not checked
+against holds.
+
+## Analyses, replay and debt
+
+- `analyze(guard, function)` captures a guarded snapshot, runs the function and
+  captures again. If the snapshots differ it starts over, at most once.
+- `AccessCheckedCache.get` and `put`, and `recheck_access_before_export`, take
+  `guard=`. A cached result is reused only while every source has the same
+  revision and can be read.
+- `missed(turn, solution, runner, guard=guard, trace_digest=digest)` authorizes
+  the recorded ids itself. Store `turn.trace_digest()` when you capture the
+  turn, apart from the turn. If the trace was changed, belongs to somebody
+  else, or its baseline or candidate cannot be read, the runner is not called
+  and no saving is claimed.
+- `rank_issues(snapshot, findings=guard.findings())` adds open holds, for
+  reviewers only, and changed dependencies of the caller's own tasks (for a
+  reviewer, of all tasks). One cause is one issue, with the distinct tasks it
+  affects. A dependency that cannot be read is shown as `task:<id>`. Unfinished
+  impact walks are listed as incomplete coverage.
 
 ## When the sidecar is not there
 
@@ -102,12 +153,16 @@ older NCP version can still open the file.
 |---|---|
 | `Visibility.resolve`, `Visibility.validate` | yes |
 | `capture_snapshot_sync`, `capture_snapshot_async`, and consensus, coverage and evaluation computed from their snapshots | with `guard=` |
-| `get_context`, `run`, `stream`, `ncp_fetch`, memo and cached reports, replay, `assess_support(store=...)` | not yet |
+| `get_context`, `run`, `stream`, `Assembler(guard=...)`, `ReadGuard.store()`, the memos they use | with `guard=` |
+| `missed`, `AccessCheckedCache`, `recheck_access_before_export`, `rank_issues(findings=...)` | with `guard=` or its findings |
+| MCP tools, the CLI, `assess_support(store=...)`, `coverage(store=...)`, ontology | no |
 
 - A hold belongs to one principal scope and pipeline. A global chunk held in one
   pipeline can still be read in another.
 - `assess_support` and `coverage` called with `store=` read the bare store, also
   when they are given a guarded snapshot.
+- Every worker of a pipeline has to use guarded calls. An unguarded turn does
+  not record the sources of the earlier turns it was shown.
 - A paraphrase or summary is a new chunk, not a copy. It stays readable when its
   source is held, but does not count as independent evidence.
 - Whoever has the bare store, or its database, is not restricted by this.

@@ -2428,6 +2428,22 @@ class AsyncPgvectorStore(BaseStore):
                     created += max(0, cur.rowcount)
         return created
 
+    async def async_get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "SELECT DISTINCT turn_id, chunk_id FROM {schema}.{prefix}turn_chunks"
+                        " WHERE turn_id = ANY(%s) ORDER BY turn_id, chunk_id"
+                    ),
+                    (list(turn_ids),),
+                )
+                rows = await self._afetchall(cur)
+        found: dict[str, list[str]] = {}
+        for row in rows:
+            found.setdefault(str(row["turn_id"]), []).append(str(row["chunk_id"]))
+        return found
+
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Persist a task outcome via native async DB I/O."""
         chunk_ids = outcome.chunk_ids
@@ -3477,6 +3493,57 @@ class AsyncPgvectorStore(BaseStore):
             max_items=max_items,
             min_confidence=min_confidence,
         )
+
+    async def async_peek_whispers(
+        self,
+        *,
+        agent_id: str,
+        pipeline_id: str | None = None,
+        max_items: int = 3,
+        min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
+    ) -> list[Whisper]:
+        """Return eligible whispers without consuming them, via native async Redis coordination."""
+        if self._acoordination is None:
+            raise NCPStoreUnavailableError(
+                "AsyncPgvectorStore whisper coordination requires Redis. "
+                "Pass redis_url= or coordination= to enable whispers."
+            )
+        return await self._acoordination.peek_whispers(
+            agent_id=agent_id,
+            pipeline_id=pipeline_id,
+            max_items=max_items,
+            min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
+        )
+
+    async def async_get_pipeline_goal_versions(
+        self, *, pipeline_id: str, current_agent: str | None = None
+    ) -> dict[str, int]:
+        """Latest goal_version of each agent in a pipeline, without ``current_agent``."""
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql(
+                        "SELECT DISTINCT ON (agent_id) agent_id, snapshot_json FROM {schema}.{prefix}conscious_log"
+                        " WHERE pipeline_id = %s ORDER BY agent_id, logged_at DESC"
+                    ),
+                    (pipeline_id,),
+                )
+                rows = await self._afetchall(cur)
+        versions: dict[str, int] = {}
+        for row in rows:
+            snapshot = row["snapshot_json"]
+            try:
+                if isinstance(snapshot, str):
+                    snapshot = json.loads(snapshot)
+                if isinstance(snapshot, dict) and row["agent_id"] != current_agent:
+                    versions[str(row["agent_id"])] = int(snapshot.get("goal_version", 1))
+            except (TypeError, ValueError):
+                continue
+        return versions
 
     async def async_acknowledge_whispers(
         self,

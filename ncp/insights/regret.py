@@ -16,9 +16,11 @@ Security and statistical boundaries:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
-from typing import Any, Literal
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,6 +40,9 @@ from ncp.insights.models import (
 from ncp.insights.snapshot import recheck_access_before_export
 from ncp.tokens import estimate_tokens
 from ncp.types import ChunkSource, SubconsciousChunk
+
+if TYPE_CHECKING:
+    from ncp.integration.visibility import ReadGuard
 
 
 class TurnSnapshot(BaseModel):
@@ -87,6 +92,16 @@ class TurnSnapshot(BaseModel):
     @classmethod
     def _validate_budget(cls, value: object) -> int:
         return ensure_nonnegative_int(value, "budget_tokens")
+
+    def trace_digest(self) -> str:
+        """Fingerprint of the whole recorded turn. Keep it apart from the snapshot to detect a later change."""
+        data = self.model_dump(mode="json")
+        if self.access_filter is not None:  # sets have no stable order
+            data["access_filter"] = {
+                item.name: sorted(value) if isinstance(value, frozenset) else value
+                for item in fields(self.access_filter) for value in (getattr(self.access_filter, item.name),)
+            }
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
     def insight_scope(self) -> InsightScope:
         return InsightScope(
@@ -395,6 +410,69 @@ def _run_pair(
     )
 
 
+def _guarded_missed(
+    turn: TurnSnapshot | None,
+    later_solution: LaterSolution | Mapping[str, Any],
+    runner: RunnerFn,
+    *,
+    seed: int | Sequence[int],
+    guard: ReadGuard,
+    digest: str | None,
+) -> RegretResult:
+    boundary = guard.boundary()
+
+    def refused() -> RegretResult:
+        return _no_saving(stage="unknown", reason="replay_not_authorized", scope_id=boundary.pipeline_id)
+
+    if (
+        not isinstance(turn, TurnSnapshot)
+        or digest is None
+        or turn.trace_digest() != digest
+        or turn.principal_id != boundary.principal
+        or (turn.visible_pipelines is not None and boundary.pipeline_id not in turn.visible_pipelines)
+    ):
+        return refused()
+    solution = (
+        later_solution if isinstance(later_solution, LaterSolution) else LaterSolution.model_validate(later_solution)
+    )
+    recorded = {selection.candidate_id: selection for selection in turn.selections}
+    if solution.candidate_id not in recorded:
+        return refused()
+    needed = {solution.candidate_id, *(cid for cid, selection in recorded.items() if selection.selected)}
+    readable = guard.resolve(recorded)
+    current = {
+        cid: selection.model_copy(update={
+            "revoked": False, "pipeline_id": chunk.pipeline_id, "scope": chunk.scope, "src": chunk.src,
+            "base_trust": float(chunk.base_trust), "verified": bool(chunk.verified),
+        })
+        for cid, selection in recorded.items()
+        # A chunk that was merged into another one is no longer what the turn saw.
+        if cid in readable and (chunk := readable.records[cid].chunk).chunk_id == cid
+    }
+    if not needed <= current.keys():
+        return refused()
+    candidate = current[solution.candidate_id]
+    result = missed(
+        turn,
+        # What is known about the candidate now comes from the store, not from the caller.
+        solution.model_copy(update={
+            name: getattr(candidate, name) for name in ("pipeline_id", "scope", "src", "base_trust", "verified")
+        }),
+        runner,
+        current_scope=turn.insight_scope().model_copy(update={
+            "visible_pipelines": (boundary.pipeline_id,), "access_filter": boundary.access_filter,
+        }),
+        reauthorized_selections=list(current.values()),
+        seed=seed,
+    )
+    after = guard.resolve(needed)
+    if guard.boundary() != boundary or any(
+        cid not in after or after.records[cid].revision != readable.records[cid].revision for cid in needed
+    ):
+        return refused()
+    return result
+
+
 def missed(
     turn_snapshot: TurnSnapshot | None,
     later_solution: LaterSolution | Mapping[str, Any],
@@ -403,8 +481,22 @@ def missed(
     current_scope: InsightScope | None = None,
     reauthorized_selections: Sequence[Selection] | None = None,
     seed: int | Sequence[int] = 42,
+    guard: ReadGuard | None = None,
+    trace_digest: str | None = None,
 ) -> RegretResult:
-    """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget."""
+    """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget.
+
+    With ``guard``, NCP authorizes the recorded ids itself, before the runner
+    is called and again before a saving is claimed; callers cannot pass their
+    own ``current_scope`` or ``reauthorized_selections``. ``trace_digest`` is
+    :meth:`TurnSnapshot.trace_digest` as stored when the turn was captured,
+    and is required then. Whatever is missing, held, changed or somebody
+    else's gives the same answer, without a runner call.
+    """
+    if guard is not None:
+        if current_scope is not None or reauthorized_selections is not None:
+            raise ValueError("a guard authorizes the replay itself; do not pass current_scope or selections")
+        return _guarded_missed(turn_snapshot, later_solution, runner, seed=seed, guard=guard, digest=trace_digest)
     if turn_snapshot is None or not turn_snapshot.available:
         return _no_saving(stage="unknown", reason="unavailable_snapshot")
 

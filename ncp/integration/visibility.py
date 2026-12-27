@@ -23,6 +23,7 @@ in a response, a report or a log a caller can read.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio.to_thread
 
@@ -42,11 +43,15 @@ from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.contracts import ContractRegistry, ContractStatus
 from ncp.consistency.errors import ConsistencyError, StateError
 from ncp.consistency.sources import AsyncStoreBridge, Sources, revision_token
-from ncp.consistency.state import Sidecar
+from ncp.consistency.state import Sidecar, digest
 from ncp.context_policy import AccessFilter
 from ncp.insights.snapshot import QUARANTINE_MARKERS, UNRESOLVED_REFERENCE
 from ncp.integration.binding import expected_binding, read_binding, store_identity
 from ncp.types import SubconsciousChunk
+
+if TYPE_CHECKING:
+    from ncp.integration.findings import Findings
+    from ncp.integration.reads import ProtectedStore
 
 # Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
 MAX_LINKS = 64
@@ -130,6 +135,12 @@ class Boundary:
     pipeline_id: str
     access_filter: AccessFilter | None
 
+    @property
+    def identity(self) -> str:
+        """A digest for cache keys: equal only for the same principal, pipeline and filter."""
+        described = None if self.access_filter is None else json.dumps(self.access_filter.describe(), sort_keys=True)
+        return digest("read-boundary/1", self.principal_scope, self.principal, self.pipeline_id, described)
+
 
 @dataclass(frozen=True, slots=True)
 class TaskValidation:
@@ -138,7 +149,7 @@ class TaskValidation:
     task_id: str
     status: ContractStatus
     checked_at: float
-    # False if the task has no active contract of this principal (then ``status`` is UNKNOWN).
+    # False if this principal has no active contract for the task. Then ``status`` is UNKNOWN.
     registered: bool
     revision: int | None = None
     # ``code`` and, for one assumption, the ``key`` the caller gave it.
@@ -258,7 +269,7 @@ class Visibility:
         self.directory = directory
         self.clock = clock or SystemClock()
         self.sources = Sources(store, config=config)
-        self._store = store
+        self.own_store = store
         self._binding = expected_binding(store, project)
         self._opened: tuple[tuple[int, ...], Sidecar] | None = None
         self._newest = 0
@@ -283,8 +294,7 @@ class Visibility:
         One batch of store reads per link followed, whatever the number of ids.
         """
         grant = authorize(self.directory, scope)
-        held = self._holds(scope)
-        held |= frozenset(self.sources.aliases(held).values())
+        held = frozenset(self.held_ids(scope))
         ids = [i for i in dict.fromkeys(chunk_ids) if i]
         facts = self._load(ids, held)
         at = self.clock.now() if as_of is None else as_of
@@ -301,6 +311,16 @@ class Visibility:
             if reason is not None:
                 reasons[source_id] = reason
         return Resolution(records, complete, reasons)
+
+    def held_ids(self, scope: Scope) -> set[str]:
+        """Internal: held ids, with the ids they were merged into. Never show them to a caller."""
+        held = set(self.recorded_holds(scope))
+        return held | set(self.sources.aliases(held).values())
+
+    def recorded_holds(self, scope: Scope) -> frozenset[str]:
+        """Internal: held ids as the sidecar records them, without asking the store."""
+        with self.reading(scope) as connection:
+            return frozenset(self._open().held_ids(scope, connection))
 
     def _load(self, ids: list[str], held: frozenset[str]) -> Facts:
         records: dict[str, Mapping[str, Any]] = {}
@@ -354,22 +374,20 @@ class Visibility:
     def require_store(self, store: Any) -> None:
         """Refuse to judge the rows of another store than the one the sidecar is bound to."""
         with _unavailable():
-            if store is not self._store and store_identity(store) != self._binding["store"]:
+            if store is not self.own_store and store_identity(store) != self._binding["store"]:
                 raise StateError("the guard belongs to another store")
 
-    def _holds(self, scope: Scope) -> frozenset[str]:
-        with _unavailable():
-            state = self._open()
-            with state.read() as connection:  # binding and holds from the same moment
-                self._check(connection, scope)
-                return frozenset(state.held_ids(scope, connection))
+    @contextmanager
+    def reading(self, scope: Scope) -> Iterator[sqlite3.Connection]:
+        """Internal: one read of the checked sidecar, so binding and rows are from the same moment."""
+        with _unavailable(), self._open().read() as connection:
+            self._check(connection, scope)
+            yield connection
 
     def _sidecar(self, scope: Scope) -> Sidecar:
         """The checked and correctly bound sidecar."""
-        state = self._open()
-        with state.read() as connection:
-            self._check(connection, scope)
-        return state
+        with self.reading(scope):
+            return self._open()
 
     def _open(self) -> Sidecar:
         info = os.lstat(self.path)
@@ -415,8 +433,37 @@ class ReadGuard:
     def boundary(self) -> Boundary:
         return self.visibility.boundary(self.scope, access_filter=self.access_filter)
 
+    def agent_id(self) -> str | None:
+        """The agent this principal acts as; None if it is not tied to one."""
+        return authorize(self.visibility.directory, self.scope).principal.agent_id
+
+    def held_ids(self) -> set[str]:
+        """Internal: every id that is held in this scope."""
+        return self.visibility.held_ids(self.scope)
+
+    def state(self) -> tuple[Grant, frozenset[str]]:
+        """Internal: changes whenever access or a hold does. Reads the sidecar only."""
+        return authorize(self.visibility.directory, self.scope), self.visibility.recorded_holds(self.scope)
+
+    def store(self) -> ProtectedStore:
+        """The store, limited to what this scope may read."""
+        from ncp.integration.reads import ProtectedStore
+
+        return ProtectedStore(self)
+
     def resolve(self, chunk_ids: Iterable[str], as_of: float | None = None) -> Resolution:
         return self.visibility.resolve(self.scope, chunk_ids, as_of, access_filter=self.access_filter)
+
+    @property
+    def own_store(self) -> Any:
+        """The store itself, for trusted code that applies this guard. Unguarded."""
+        return self.visibility.own_store
+
+    def findings(self) -> Findings:
+        """Open holds and unresolved impacts this principal may know of, for ``rank_issues``."""
+        from ncp.integration.findings import load_findings
+
+        return load_findings(self.visibility, self.scope)
 
     def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
         return self.visibility.validate(self.scope, task_id, revision)
@@ -455,6 +502,17 @@ class AsyncReadGuard:
 
     def require_store(self, store: Any) -> None:
         self.sync.visibility.require_store(store)
+
+    async def call(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous guarded reader, such as ``ncp.get_context`` or ``ncp.run``, with this guard."""
+        return await anyio.to_thread.run_sync(partial(function, *args, guard=self.sync, **kwargs))
+
+    @property
+    def own_store(self) -> Any:
+        return self.sync.own_store
+
+    async def findings(self) -> Findings:
+        return await anyio.to_thread.run_sync(self.sync.findings)
 
     async def boundary(self) -> Boundary:
         return await anyio.to_thread.run_sync(self.sync.boundary)

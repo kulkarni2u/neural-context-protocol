@@ -5,12 +5,12 @@ Implements the normative 7-step assembly sequence from NCP spec §6.1.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 
@@ -27,6 +27,8 @@ from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
 if TYPE_CHECKING:
+    from ncp.integration.reads import ProtectedStore
+    from ncp.integration.visibility import ReadGuard
     from ncp.ontology.enrichment import GraphContext, OntologyEnricher
 
 
@@ -145,6 +147,10 @@ def stored_evidence_ids(
     return list(ids)
 
 
+def _no_check() -> None:
+    """Nothing to check without a guard."""
+
+
 class Assembler:
     """Full V1 assembler implementing the normative 7-step sequence (§6.1).
 
@@ -163,13 +169,30 @@ class Assembler:
     def __init__(
         self,
         *,
-        store: BaseStore,
+        store: BaseStore | None = None,
         encoder: PidginEncoder | None = None,
         middleware: MiddlewarePipeline | None = None,
         config: NCPConfig | None = None,
         ontology: OntologyEnricher | None = None,
         access_filter: Any | None = None,
+        guard: ReadGuard | None = None,
     ) -> None:
+        """``guard`` limits every read to what its principal may read now.
+
+        It brings its own store, narrows ``access_filter`` and does not allow
+        ``ontology``: graph statements are not checked against holds.
+        """
+        self._protected: ProtectedStore | None = None
+        if guard is not None:
+            if ontology is not None:
+                raise ValueError("ontology enrichment is not available with a read guard")
+            from ncp.integration.visibility import intersect_filters
+
+            self._protected = guard.store()
+            access_filter = intersect_filters(guard.boundary().access_filter, access_filter)
+            store = cast(BaseStore, self._protected)
+        if store is None:
+            raise ValueError("Assembler needs a store or a guard")
         self.store = store
         # Opt-in graph enrichment hook. ``None`` (the default, and whenever the
         # ontology is disabled or resolves to off) keeps every step below
@@ -247,6 +270,8 @@ class Assembler:
         GraphContext | None,
     ]:
         conscious, budget = self.middleware.pre_assemble(conscious, budget)
+        if self._protected is not None:
+            conscious = self._protected.check_agent(conscious)
         coherence_report = self.coherence.check(conscious)
         coherence_alerts = coherence_report.alerts
         hydrated = conscious if ctx_window is None else conscious.model_copy(update={"ctx_window": ctx_window})
@@ -556,6 +581,41 @@ class Assembler:
         as_of: float | None = None,
         delta: DeltaContext | None = None,
     ) -> AssemblyResult:
+        """Assemble the context. With a guard it is checked again before it is returned.
+
+        A context that rests on something withdrawn meanwhile is thrown away
+        and assembled once more; if that happens twice, ``ReadInterrupted``
+        is raised.
+        """
+        def once() -> AssemblyResult:
+            return self._assemble(
+                conscious=conscious, budget=budget, query_text=query_text, ctx_window=ctx_window, k=k,
+                diversity_limit=diversity_limit, max_tokens=max_tokens, as_of=as_of, delta=delta,
+            )
+
+        if self._protected is None:
+            return once()
+        for _ in range(2):
+            result = once()
+            if self._protected.still_readable(result):
+                return result
+        from ncp.integration.reads import ReadInterrupted
+
+        raise ReadInterrupted()
+
+    def _assemble(
+        self,
+        *,
+        conscious: ConsciousBlock,
+        budget: BudgetContext,
+        query_text: str | None,
+        ctx_window: int | None,
+        k: int | None,
+        diversity_limit: int | None,
+        max_tokens: int | None,
+        as_of: float | None,
+        delta: DeltaContext | None,
+    ) -> AssemblyResult:
         encode_now = time.time()
         (
             hydrated,
@@ -701,6 +761,10 @@ class Assembler:
         Note: ``middleware.post_assemble`` is NOT called on yielded sections.
         Callers that use post_assemble middleware should apply it to the
         concatenated result: ``mw.post_assemble("\\n\\n".join(t for _, t in sections))``.
+
+        With a guard, holds and access are checked before each section, and
+        ``ReadInterrupted`` ends the iteration if something shown in it was
+        withdrawn. A section that was already yielded cannot be taken back.
         """
         encode_now = time.time()
         prepared = self._prepare_assembly(
@@ -717,17 +781,24 @@ class Assembler:
         )
         hydrated, budget, combined_chunks, combined_whispers = prepared[:4]
         graph = prepared[-1]
+        check: Callable[[], None] = _no_check
+        if self._protected is not None:
+            from ncp.integration.reads import Emission, ShownParts
+
+            check = Emission(self._protected, ShownParts(combined_chunks, combined_whispers, prepared[-2])).check
 
         conscious_text = self.encoder._encode_conscious(hydrated)
         yield "conscious", conscious_text
 
         if combined_chunks:
+            check()
             yield "subconscious", self.encoder._encode_subconscious(combined_chunks)
 
         if graph is not None and graph.text is not None:
             yield "ontology", graph.text
 
         if combined_whispers:
+            check()
             yield "whispers", self.encoder._encode_whispers(combined_whispers, now=encode_now)
 
         budget_text = self.encoder._encode_budget(budget)

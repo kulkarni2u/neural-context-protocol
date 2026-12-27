@@ -333,6 +333,18 @@ class BaseStore(ABC):
         """Asynchronously link chunks to a turn."""
         return await anyio.to_thread.run_sync(partial(self.link_turn_chunks, turn_id, chunk_ids, relation=relation))
 
+    def get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+        """Chunks linked to each turn, in either relation. A turn without links is not in the result.
+
+        Backends that do not implement this return nothing, which callers must
+        read as "unknown", never as "this turn used no chunk".
+        """
+        return {}
+
+    async def async_get_turn_chunks(self, turn_ids: Sequence[str]) -> dict[str, list[str]]:
+        """Asynchronously read the chunks linked to each turn."""
+        return await anyio.to_thread.run_sync(self.get_turn_chunks, turn_ids)
+
     async def async_record_outcome(self, outcome: OutcomeRecord) -> bool:
         """Asynchronously record a task outcome."""
         return await anyio.to_thread.run_sync(self.record_outcome, outcome)
@@ -1468,6 +1480,35 @@ class BaseStore(ABC):
             max_items=max_items,
             min_confidence=min_confidence,
         )
+        return await anyio.to_thread.run_sync(fn)
+
+    async def async_peek_whispers(
+        self,
+        *,
+        agent_id: str,
+        pipeline_id: str | None = None,
+        max_items: int = 3,
+        min_confidence: float = 0.60,
+        task_ids: Sequence[str] | None = None,
+        whisper_types: Sequence[str] | None = None,
+    ) -> list[Whisper]:
+        """Asynchronously return eligible whispers without consuming them."""
+        fn = partial(
+            self.peek_whispers,
+            agent_id=agent_id,
+            pipeline_id=pipeline_id,
+            max_items=max_items,
+            min_confidence=min_confidence,
+            task_ids=task_ids,
+            whisper_types=whisper_types,
+        )
+        return await anyio.to_thread.run_sync(fn)
+
+    async def async_get_pipeline_goal_versions(
+        self, *, pipeline_id: str, current_agent: str | None = None
+    ) -> dict[str, int]:
+        """Asynchronously return the latest goal_version for each agent in a pipeline."""
+        fn = partial(self.get_pipeline_goal_versions, pipeline_id=pipeline_id, current_agent=current_agent)
         return await anyio.to_thread.run_sync(fn)
 
     async def async_acknowledge_whispers(
