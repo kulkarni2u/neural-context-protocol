@@ -146,6 +146,26 @@ class Sources:
             held.update(self.aliases(held).values())
         return held
 
+    def copies(self, chunk: SubconsciousChunk) -> set[str]:
+        """Every stored version of the same text: the originals it was filtered from and all their copies.
+
+        Found through ``raw_ref`` as it is stored now, and recorded when a hold
+        is placed: a copy that is merged or rewritten later stays held.
+        """
+        seen = {chunk.chunk_id}
+        link = chunk.raw_ref
+        while link and link not in seen and len(seen) < MAX_LINEAGE:
+            seen.add(link)
+            record = self.records([link]).get(link)
+            original = None if record is None else record.get("chunk")
+            link = original.raw_ref if original is not None else self.aliases([link]).get(link)
+        find = getattr(self.store, "get_chunk_copies", None)
+        frontier = set(seen)
+        while find is not None and frontier:
+            frontier = set(find(sorted(frontier))) - seen
+            seen |= frontier
+        return seen
+
     # -- current state ---------------------------------------------------
 
     def resolve(self, source_id: str, visible: Visible, *, now: float) -> SourceState:

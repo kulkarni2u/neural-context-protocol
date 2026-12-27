@@ -23,6 +23,7 @@ from ncp.insights.models import (
 )
 from ncp.insights.snapshot import (
     ImmutableRecordStore,
+    QUARANTINE_MARKERS,
     load_store_records_async,
     recheck_access_before_export,
 )
@@ -191,8 +192,7 @@ def _is_quarantined(
         rec = getter([node_id]).get(node_id)
         chunk: SubconsciousChunk | None = rec.get("chunk") if rec else None
         if chunk is not None and any(
-            c in {"quarantined", "quarantined:true", "status:quarantined"}
-            for c in chunk.conditions
+            c in QUARANTINE_MARKERS for c in chunk.conditions
         ):
             return True
     return False

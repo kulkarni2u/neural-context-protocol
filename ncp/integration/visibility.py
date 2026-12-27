@@ -1,0 +1,466 @@
+"""The one decision about what a protected read may return.
+
+``decide`` is pure. ``Visibility`` loads what it needs from the consistency
+sidecar and the NCP store; ``AsyncVisibility`` runs the same loader in a worker
+thread, where an async-native store is called back on its own event loop.
+
+Rules, all of which have to pass:
+
+1. the caller is a principal the directory knows now, allowed in the pipeline;
+2. the chunk is in that pipeline, or global, and passes the principal's access
+   filter and the filter of the selected context policy;
+3. nothing the chunk is a version of is held: not itself, not a chunk it was
+   merged into, not the original it is a filtered copy of; and it carries no
+   quarantine marker of its own. A marker can add a hold but never lift one.
+
+A hold is never the same thing as a stale contract. ``resolve`` knows only
+holds; ``validate`` answers for one task and hides nothing from others.
+
+Everything that is left out looks missing. Why it was left out is kept in
+``Resolution.internal_reasons`` for tests and operators and must not be put
+in a response, a report or a log a caller can read.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from functools import partial
+from pathlib import Path
+from typing import Any, Literal
+
+import anyio.to_thread
+
+from ncp.config import NCPConfig
+from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize, require_token
+from ncp.consistency.clock import Clock, SystemClock
+from ncp.consistency.contracts import ContractRegistry, ContractStatus
+from ncp.consistency.errors import ConsistencyError, StateError
+from ncp.consistency.sources import AsyncStoreBridge, Sources, revision_token
+from ncp.consistency.state import Sidecar
+from ncp.context_policy import AccessFilter
+from ncp.insights.snapshot import QUARANTINE_MARKERS, UNRESOLVED_REFERENCE
+from ncp.integration.binding import expected_binding, read_binding, store_identity
+from ncp.types import SubconsciousChunk
+
+# Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
+MAX_LINKS = 64
+
+
+class VisibilityUnavailable(ConsistencyError):
+    """Holds cannot be checked, so nothing protected may be read. The cause is in ``__cause__``."""
+
+    code = "visibility_unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("protected knowledge is unavailable")
+
+
+class Reason(str, Enum):
+    """Internal only: telling a caller why something is missing tells it that it exists."""
+
+    RESTRICTED = "restricted"
+    HELD = "held"
+    STALE = "stale"
+    UNRESOLVED = "unresolved"
+
+
+@dataclass(frozen=True, slots=True)
+class Facts:
+    """Everything ``decide`` looks at, loaded beforehand."""
+
+    records: Mapping[str, Mapping[str, Any]]
+    aliases: Mapping[str, str]
+    # Ids that were looked up, whether or not they exist.
+    loaded: frozenset[str]
+    held: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleRecord:
+    """A chunk the caller may read. ``chunk`` is the merged one if ``source_id`` was merged away."""
+
+    source_id: str
+    chunk: SubconsciousChunk
+    revision: str
+    # Superseded, expired or not valid at the requested time. Still readable, no longer current.
+    stale: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Resolution:
+    """What may be read out of the ids that were asked for. The rest is simply not in ``records``."""
+
+    records: Mapping[str, VisibleRecord]
+    # False if a chain was cyclic or too long to follow, so absence proves nothing.
+    complete: bool = True
+    internal_reasons: Mapping[str, Reason] = field(default_factory=dict, repr=False)
+
+    def __contains__(self, source_id: object) -> bool:
+        return source_id in self.records
+
+    def may_name(self, reference: str) -> bool:
+        """Whether a reference may be shown: to something readable, or to no chunk of this store at all."""
+        if reference in self.records:
+            return True
+        return self.complete and self.internal_reasons.get(reference) is Reason.UNRESOLVED
+
+    def only(self, allows: Callable[[SubconsciousChunk], bool]) -> Resolution:
+        """This resolution for a stricter request. What it excludes is as unreadable as anything else."""
+        excluded = {source_id for source_id, record in self.records.items() if not allows(record.chunk)}
+        if not excluded:
+            return self
+        return replace(
+            self, records={i: record for i, record in self.records.items() if i not in excluded},
+            internal_reasons={**self.internal_reasons, **dict.fromkeys(excluded, Reason.RESTRICTED)},
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Boundary:
+    """What a scope may see right now, before holds."""
+
+    principal: str
+    principal_scope: str
+    pipeline_id: str
+    access_filter: AccessFilter | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskValidation:
+    """Whether what a task assumed still holds. A reading: it locks nothing."""
+
+    task_id: str
+    status: ContractStatus
+    checked_at: float
+    # False if the task has no active contract of this principal (then ``status`` is UNKNOWN).
+    registered: bool
+    revision: int | None = None
+    # ``code`` and, for one assumption, the ``key`` the caller gave it.
+    warnings: tuple[tuple[str, str | None], ...] = ()
+    authorizes_write: Literal[False] = False
+
+    @property
+    def requires_revalidation(self) -> bool:
+        return self.status is not ContractStatus.VALID
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id, "status": self.status.value, "checked_at": self.checked_at,
+            "registered": self.registered, "revision": self.revision,
+            "requires_revalidation": self.requires_revalidation,
+            "warnings": [{"code": code} if key is None else {"code": code, "key": key} for code, key in self.warnings],
+            "authorizes_write": False,
+        }
+
+
+# -- the decision ---------------------------------------------------------
+
+
+def intersect_filters(left: AccessFilter | None, right: AccessFilter | None) -> AccessFilter | None:
+    """A filter that allows exactly what both allow. An empty set allows nothing."""
+    if left is None or right is None:
+        return left or right
+
+    def both(a: frozenset | None, b: frozenset | None) -> frozenset | None:
+        return b if a is None else a if b is None else a & b
+
+    trusts = [t for t in (left.min_trust, right.min_trust) if t is not None]
+    return AccessFilter(
+        pipelines=both(left.pipelines, right.pipelines),
+        min_trust=max(trusts) if trusts else None,
+        require_verified=left.require_verified or right.require_verified,
+        allowed_src=both(left.allowed_src, right.allowed_src),
+    )
+
+
+def decide(
+    source_id: str, facts: Facts, *, grant: Grant, pipeline_id: str, access_filter: AccessFilter | None, as_of: float,
+) -> tuple[VisibleRecord | None, Reason | None, bool]:
+    """``(record or None, internal reason, whether every link could be followed)``. Reads nothing."""
+    if source_id == UNRESOLVED_REFERENCE:
+        return None, Reason.UNRESOLVED, True  # reserved; a chunk of that name would fill in for hidden ones
+    chunk_id = source_id
+    seen = {chunk_id}
+    while chunk_id in facts.aliases:
+        chunk_id = facts.aliases[chunk_id]
+        if chunk_id in seen:
+            return None, Reason.UNRESOLVED, False
+        seen.add(chunk_id)
+    if chunk_id not in facts.loaded:
+        return None, Reason.UNRESOLVED, False
+    chunk = _live_chunk(facts, chunk_id)
+    if chunk is None:
+        return None, Reason.HELD if seen & facts.held else Reason.UNRESOLVED, True
+    if not grant.can_see(chunk, pipeline_id) or not (access_filter is None or access_filter.allows_chunk(chunk)):
+        return None, Reason.RESTRICTED, True
+    if QUARANTINE_MARKERS & set(chunk.conditions):
+        return None, Reason.HELD, True
+    if seen & facts.held:
+        return None, Reason.HELD, True
+    # The originals this text was copied from. Only holds matter here, not who may read them.
+    # The chain is followed even if nothing is held, so its length does not tell whether something is.
+    link = chunk.raw_ref
+    copies = {chunk_id}
+    while link and link not in copies:
+        if link in facts.held:
+            return None, Reason.HELD, True
+        if link not in facts.loaded:
+            return None, Reason.UNRESOLVED, False
+        copies.add(link)
+        original = _live_chunk(facts, link)
+        link = facts.aliases.get(link) or (None if original is None else original.raw_ref)
+    stale = chunk.superseded_by is not None or not _valid_at(chunk, as_of)
+    return VisibleRecord(source_id, chunk, revision_token(chunk), stale), Reason.STALE if stale else None, True
+
+
+def _live_chunk(facts: Facts, chunk_id: str) -> SubconsciousChunk | None:
+    record = facts.records.get(chunk_id)
+    return None if record is None or record.get("tombstoned") else record.get("chunk")
+
+
+def _valid_at(chunk: SubconsciousChunk, at: float) -> bool:
+    return (
+        (chunk.expiry is None or chunk.expiry > at)
+        and (chunk.valid_from is None or chunk.valid_from <= at)
+        and (chunk.valid_to is None or chunk.valid_to > at)
+    )
+
+
+# -- loading --------------------------------------------------------------
+
+
+class Visibility:
+    """Protected reads over one project's store and sidecar.
+
+    Build it in trusted code. ``scope`` has to come from an identity that was
+    already authenticated; never take it, or the sidecar path, from a model.
+
+    Nothing is opened until the first read, and the file is checked again on
+    each one, so reads recover by themselves once a missing sidecar is back.
+    A missing, unsafe, unreadable, outdated or wrongly bound sidecar raises
+    :class:`VisibilityUnavailable`. It is never created or migrated here, and
+    there is no fallback to the bare store. A file that is older than one this
+    object has already read is refused too; after restoring a backup, compare
+    its holds with what happened since and start again.
+    """
+
+    def __init__(
+        self, sidecar: str | Path, *, store: Any, project: str | Path, directory: PrincipalDirectory,
+        clock: Clock | None = None, config: NCPConfig | None = None,
+    ) -> None:
+        self.path = Path(sidecar).expanduser().absolute()
+        self.directory = directory
+        self.clock = clock or SystemClock()
+        self.sources = Sources(store, config=config)
+        self._store = store
+        self._binding = expected_binding(store, project)
+        self._opened: tuple[tuple[int, ...], Sidecar] | None = None
+        self._newest = 0
+
+    def guard(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> ReadGuard:
+        """This policy for one scope. ``access_filter`` narrows the principal's own; it cannot widen it."""
+        return ReadGuard(self, scope, access_filter)
+
+    def boundary(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> Boundary:
+        grant = authorize(self.directory, scope)
+        return Boundary(scope.principal, scope.principal_scope, scope.pipeline_id,
+                        intersect_filters(grant.access_filter, access_filter))
+
+    def resolve(
+        self, scope: Scope, chunk_ids: Iterable[str], as_of: float | None = None, *,
+        access_filter: AccessFilter | None = None,
+    ) -> Resolution:
+        """The chunks of ``chunk_ids`` this scope may read now.
+
+        ``as_of`` only decides what counts as stale. Access and holds are
+        always the current ones: looking at the past does not lift a hold.
+        One batch of store reads per link followed, whatever the number of ids.
+        """
+        grant = authorize(self.directory, scope)
+        held = self._holds(scope)
+        held |= frozenset(self.sources.aliases(held).values())
+        ids = [i for i in dict.fromkeys(chunk_ids) if i]
+        facts = self._load(ids, held)
+        at = self.clock.now() if as_of is None else as_of
+        records: dict[str, VisibleRecord] = {}
+        reasons: dict[str, Reason] = {}
+        complete = True
+        for source_id in ids:
+            record, reason, followed = decide(
+                source_id, facts, grant=grant, pipeline_id=scope.pipeline_id, access_filter=access_filter, as_of=at,
+            )
+            complete = complete and followed
+            if record is not None:
+                records[source_id] = record
+            if reason is not None:
+                reasons[source_id] = reason
+        return Resolution(records, complete, reasons)
+
+    def _load(self, ids: list[str], held: frozenset[str]) -> Facts:
+        records: dict[str, Mapping[str, Any]] = {}
+        aliases: dict[str, str] = {}
+        loaded: set[str] = set()
+        frontier = set(ids)
+        for _ in range(MAX_LINKS):
+            if not frontier:
+                break
+            batch = sorted(frontier)
+            found = self.sources.records(batch)
+            records.update(found)
+            aliases.update(self.sources.aliases(batch))
+            loaded |= frontier
+            frontier = {aliases[i] for i in batch if i in aliases}
+            frontier |= {r["chunk"].raw_ref for r in found.values() if r.get("chunk") is not None
+                         and r["chunk"].raw_ref}
+            frontier -= loaded
+        return Facts(records, aliases, frozenset(loaded), held)
+
+    def validate(self, scope: Scope, task_id: str, revision: int | None = None) -> TaskValidation:
+        """Re-check every active contract this principal has for a task; the worst one counts.
+
+        ``revision`` is the revision of the newest contract the caller holds;
+        an older one is STALE. Drift found here is recorded as a hold on the
+        contract, as :meth:`ncp.consistency.Consistency.validate` does.
+        """
+        require_token(task_id, "task_id")
+        authorize(self.directory, scope)
+        with _unavailable():
+            contracts = ContractRegistry(self._sidecar(scope), self.sources, self.directory, self.clock)
+            active = contracts.active_for_task(task_id, scope)
+            checks = [
+                contracts.validate(
+                    contract_id, current if revision is None or index < len(active) - 1 else revision, scope=scope)
+                for index, (contract_id, current) in enumerate(active)
+            ]
+        now = self.clock.now()
+        if not checks:
+            return TaskValidation(task_id, ContractStatus.UNKNOWN, now, False, None, (("contract_unavailable", None),))
+        found = {
+            # A hold looks like any other source that cannot be read.
+            ("evidence_unavailable" if reason.code == "evidence_held" else reason.code, reason.key)
+            for check in checks for reason in (*check.reasons, *check.warnings)
+        }
+        return TaskValidation(
+            task_id, max((c.status for c in checks), key=_SEVERITY.index), now, True, checks[-1].contract_revision,
+            tuple(sorted(found, key=lambda item: (item[0], item[1] or ""))),
+        )
+
+    def require_store(self, store: Any) -> None:
+        """Refuse to judge the rows of another store than the one the sidecar is bound to."""
+        with _unavailable():
+            if store is not self._store and store_identity(store) != self._binding["store"]:
+                raise StateError("the guard belongs to another store")
+
+    def _holds(self, scope: Scope) -> frozenset[str]:
+        with _unavailable():
+            state = self._open()
+            with state.read() as connection:  # binding and holds from the same moment
+                self._check(connection, scope)
+                return frozenset(state.held_ids(scope, connection))
+
+    def _sidecar(self, scope: Scope) -> Sidecar:
+        """The checked and correctly bound sidecar."""
+        state = self._open()
+        with state.read() as connection:
+            self._check(connection, scope)
+        return state
+
+    def _open(self) -> Sidecar:
+        info = os.lstat(self.path)
+        seen = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_uid)
+        opened = self._opened  # one read: other threads may replace it
+        if opened is None or opened[0] != seen:
+            opened = self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False))
+        return opened[1]
+
+    def _check(self, connection: sqlite3.Connection, scope: Scope) -> None:
+        if read_binding(connection, scope.principal_scope) != self._binding:
+            raise StateError("the sidecar is not bound to this project and store")
+        # Nobody can write during this read (rollback journal), so a lower number is an older file.
+        newest = int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0])
+        if newest < self._newest:
+            raise StateError("the sidecar was replaced by an older copy")
+        self._newest = newest
+
+
+_SEVERITY = [ContractStatus.VALID, ContractStatus.UNKNOWN, ContractStatus.STALE, ContractStatus.EXPIRED]
+
+
+@contextmanager
+def _unavailable() -> Iterator[None]:
+    """Any failure to read the sidecar, a damaged row included, stops the read."""
+    try:
+        yield
+    except (StateError, OSError, ValueError) as exc:
+        raise VisibilityUnavailable() from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ReadGuard:
+    """A :class:`Visibility` for one principal in one pipeline. This is what readers are given."""
+
+    visibility: Visibility
+    scope: Scope
+    access_filter: AccessFilter | None = None
+
+    def require_store(self, store: Any) -> None:
+        self.visibility.require_store(store)
+
+    def boundary(self) -> Boundary:
+        return self.visibility.boundary(self.scope, access_filter=self.access_filter)
+
+    def resolve(self, chunk_ids: Iterable[str], as_of: float | None = None) -> Resolution:
+        return self.visibility.resolve(self.scope, chunk_ids, as_of, access_filter=self.access_filter)
+
+    def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
+        return self.visibility.validate(self.scope, task_id, revision)
+
+
+class AsyncVisibility:
+    """:class:`Visibility` with awaitable methods, over any store. An async-native one must be open."""
+
+    def __init__(self, sidecar: str | Path, *, store: Any, project: str | Path, **options: Any) -> None:
+        self._sync = Visibility(sidecar, store=store, project=project, **options)
+        if hasattr(store, "async_get_chunk_records_by_ids"):
+            self._sync.sources = Sources(AsyncStoreBridge(store), config=options.get("config"))
+
+    def guard(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> AsyncReadGuard:
+        return AsyncReadGuard(self._sync.guard(scope, access_filter=access_filter))
+
+    async def resolve(
+        self, scope: Scope, chunk_ids: Iterable[str], as_of: float | None = None, *,
+        access_filter: AccessFilter | None = None,
+    ) -> Resolution:
+        return await self.guard(scope, access_filter=access_filter).resolve(chunk_ids, as_of)
+
+    async def validate(self, scope: Scope, task_id: str, revision: int | None = None) -> TaskValidation:
+        return await self.guard(scope).validate(task_id, revision)
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncReadGuard:
+    """:class:`ReadGuard`, awaitable. The rules run in a worker thread, off the event loop."""
+
+    sync: ReadGuard
+
+    @property
+    def scope(self) -> Scope:
+        return self.sync.scope
+
+    def require_store(self, store: Any) -> None:
+        self.sync.visibility.require_store(store)
+
+    async def boundary(self) -> Boundary:
+        return await anyio.to_thread.run_sync(self.sync.boundary)
+
+    async def resolve(self, chunk_ids: Iterable[str], as_of: float | None = None) -> Resolution:
+        return await anyio.to_thread.run_sync(partial(self.sync.resolve, list(chunk_ids), as_of))
+
+    async def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
+        return await anyio.to_thread.run_sync(partial(self.sync.validate, task_id, revision))

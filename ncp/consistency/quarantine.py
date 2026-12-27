@@ -252,10 +252,8 @@ class Quarantine:
             )
         elif evidence_id is not None:
             self.contracts.readable_evidence(evidence_id, actor, grant)
-        covered = {item_id}
-        if item.raw_ref:
-            covered.add(item.raw_ref)  # the unfiltered original of the same text
-        covered.update(self.sources.aliases([item_id]).values())
+        covered = self.sources.copies(item)
+        covered.update(self.sources.aliases(covered).values())
         now = self.clock.now()
         with self.state.transaction() as connection:
             row = connection.execute(

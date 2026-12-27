@@ -102,7 +102,10 @@ PY
 if [[ "$#" -gt 0 ]]; then
   "$PYTHON" -m pytest -p no:cacheprovider "$@"
 else
-  "$PYTHON" -m pytest -p no:cacheprovider \
+  "$PYTHON" -m pytest -p no:cacheprovider -rs \
+    tests/consistency/test_consistency_backends.py \
+    tests/insights/test_review_findings.py \
+    tests/integration \
     tests/test_async_auto_embed_retrieval.py \
     tests/test_async_calibrate.py \
     tests/test_async_consolidate.py \
