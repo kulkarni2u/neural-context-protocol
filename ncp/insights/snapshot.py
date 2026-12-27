@@ -1327,16 +1327,21 @@ def recheck_access_before_export(
     records: Mapping[str, Observation] | None = None,
     payload: Mapping[str, Any] | None = None,
     guard: ReadGuard | None = None,
+    sources: Resolution | None = None,
 ) -> None:
     """Recheck scope/principal identity, access boundary, and raw-text exclusion before exporting.
 
-    With ``guard``, every one of ``exported_ids`` must also be readable now.
+    ``guard`` needs ``sources``, the resolution the result was made from, as
+    :class:`AccessCheckedCache` does. It has to contain ``exported_ids``, and
+    each of its items must be readable, current and unchanged now.
     """
     exported_ids = list(exported_ids)
     if guard is not None:
-        readable = guard.resolve(exported_ids)
-        if any(cid not in readable for cid in exported_ids):
-            raise PolicyContextError("Export blocked: an item is outside the current access boundary")
+        if sources is None:
+            raise PolicyContextError("a guarded export needs its sources")
+        if any(cid not in sources for cid in exported_ids) or not _unchanged(
+                guard, {cid: record.revision for cid, record in sources.records.items()}):
+            raise PolicyContextError("Export blocked: an item changed or is outside the current access boundary")
     effective = current_scope or scope
     if effective.scope_id != scope.scope_id or effective.principal_id != scope.principal_id:
         raise PolicyContextError(

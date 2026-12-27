@@ -96,9 +96,9 @@ In a guarded snapshot:
   has up to `k` chunks. References to unreadable chunks are removed. Whispers
   that name an unreadable chunk or turn in a reference or in the fields of a
   result stay queued; free text is not searched. An earlier turn is shown only
-  if everything it rests on is recorded, was not deleted, and can be read in the
-  revision the turn saw. Correcting a chunk does not bring back a turn made from
-  the old text.
+  if everything it rests on is recorded, can be read in the revision the turn
+  saw, and was not deleted, superseded or expired since. Correcting a chunk
+  does not bring back a turn made from the old text.
 - A stricter context policy, or `Assembler(access_filter=...)`, applies to the
   references, whispers and earlier turns of a context as well, not only to its
   chunks.
@@ -110,7 +110,9 @@ In a guarded snapshot:
   turns it was shown included.
 - **`Assembler(guard=...)`**: pass `AssemblyResult.sources` to
   `post_turn(sources=...)`. A turn posted without it is stored, but no guarded
-  read shows it.
+  read shows it. `retrieved_chunk_ids` count in the version this assembler
+  returned since it assembled the context; with an id it did not return, no
+  guarded read shows the turn either.
 - **`stream`** makes the same check before each piece, and once more at the
   end: grants, holds, every source in its revision, supersession, expiry, and
   with `task_id` the contract, including dependencies the context does not
@@ -133,15 +135,18 @@ against holds.
 ## Analyses, replay and debt
 
 - `analyze(guard, function)` captures a guarded snapshot, runs the function and
-  captures again. If the snapshots differ it starts over, at most once.
+  captures again. If the snapshots differ, or an item expired meanwhile, it
+  starts over, at most once.
 - `AccessCheckedCache.get` and `put`, and `recheck_access_before_export`, take
-  `guard=`. A cached result is reused only while every source has the same
-  revision and can be read.
+  `guard=`. A result is reused or exported only while every source has the same
+  revision, can be read and is current. `put` and the export need these
+  `sources`: the `guard.resolve(...)` the result was made from.
 - `missed(turn, solution, runner, guard=guard, trace_digest=digest)` authorizes
   the recorded ids itself. Capture the turn `with_revisions=True` and store
   `turn.trace_digest()` apart from it. If the trace was changed, belongs to
-  somebody else, or its baseline or candidate cannot be read or has another
-  text now, the runner is not called and no saving is claimed.
+  somebody else, or its baseline or candidate cannot be read, is outdated or
+  has another text now, no saving is claimed and the runner is not called. This
+  is checked before every call of the runner.
 - `rank_issues(snapshot, findings=guard.findings())` adds open holds, for
   reviewers only, and changed dependencies of the caller's own tasks (for a
   reviewer, of all tasks). One cause is one issue, with the distinct tasks it
@@ -182,6 +187,11 @@ older NCP version can still open the file.
   not record what it rests on, so guarded readers do not see it, and neither do
   they see turns from before you started to use a guard.
 - A whisper that repeats held text without naming its source is not recognized.
+- A revision covers the text of a chunk, its origin, type, pipeline and
+  conditions, not its trust or verification. Lowering those does not interrupt a read unless a filter then
+  excludes the chunk; put it on hold to withdraw it.
+- A new chunk replaces an old one once `store.supersede` says so, as the MCP
+  write tool does. The `supersedes` field alone does not make the old one stale.
 - A paraphrase or summary is a new chunk, not a copy. It stays readable when its
   source is held, but does not count as independent evidence.
 - Whoever has the bare store, or its database, is not restricted by this.

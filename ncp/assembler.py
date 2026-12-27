@@ -996,7 +996,7 @@ class Assembler:
                 link(record.turn_id, retrieved_chunk_ids, relation="retrieved")
         if self._protected is not None and sources is not None:
             self._protected.record_sources(
-                record.turn_id, sources, [*written_chunk_ids, *(retrieved_chunk_ids or ())])
+                record.turn_id, sources, retrieved=retrieved_chunk_ids or (), wrote=written_chunk_ids)
 
         return record
 

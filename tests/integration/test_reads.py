@@ -7,6 +7,7 @@ change the world from inside a provider call.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import count as count_from
@@ -452,6 +453,83 @@ def test_a_turn_that_is_replaced_while_it_is_read_is_not_paired_with_its_new_sou
     anyio.run(main)
 
 
+@pytest.mark.parametrize("how", ["superseded", "expired"])
+def test_a_turn_made_from_an_outdated_source_is_not_used(deployment, kind, how) -> None:
+    """The revision stays the same, so only the source's own state shows it."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            await d.write("old", "zookeeper OLDVALUE", expiry=d.clock.now() + 60)
+            earlier = await _turn(d, "t_old", "old")
+            await _whisper(d, "w", ref=earlier)
+            assert "summary of t_old" in await _context(d, recent=[earlier]) and await _whispers(d) == {"w"}
+            if how == "expired":
+                d.clock.advance(61)
+            else:
+                await d.write("new", "zookeeper NEWVALUE")
+                await d.raw("supersede", "old", "new")
+            assert "summary of t_old" not in await _context(d, recent=[earlier]) and await _whispers(d) == set()
+            provider = Provider()
+            await _read(d, api.run, agent=_agent(recent=[earlier]), turn=QUERY, adapter=provider, config=_config(d))
+            assert provider.contexts and "summary of t_old" not in provider.contexts[0]
+
+    anyio.run(main)
+
+
+def test_a_turn_replaced_after_its_text_was_read_is_noticed(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.write("other", "zookeeper note")
+            earlier = await _turn(d, "t_old", "other")
+
+            def read(*, guard: Any) -> tuple[Any, Any]:
+                assembler = Assembler(guard=guard, config=_config(d))
+                shown = assembler.assemble(
+                    conscious=_agent(recent=[earlier]), budget=BudgetContext(), query_text=QUERY)
+                before = assembler.store.basis_of(shown)
+                anyio.from_thread.run(partial(_turn, d, "t_old", "open"))
+                return before, assembler.store.basis_of(shown)
+
+            before, after = await _read(d, read)
+            assert before is not None and after is None, "the text shown is that of the old turn"
+
+    anyio.run(main)
+
+
+def test_what_a_turn_fetched_counts_in_the_version_it_was_given(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            for name in ("same", "changed", "twice"):
+                await d.write(name, f"zookeeper {name} OLD")
+
+            async def rewrite(name: str) -> None:
+                await d.write(name, f"zookeeper {name} NEW")
+
+            def post(turn_id: str, *fetched: str, change: str | None = None, guard: Any) -> Any:
+                store = guard.store()
+                for chunk_id in fetched:
+                    store.get_chunks_by_ids([chunk_id])
+                if change is not None:
+                    anyio.from_thread.run(rewrite, change)
+                    if change == "twice":
+                        store.get_chunks_by_ids([change])
+                store.log_turn_record(TurnRecord(
+                    turn_id=turn_id, agent_id="alice", pipeline_id=PIPE, slot="s1", task="task", result="r", result_full="r"))
+                store.record_sources(turn_id, {}, retrieved=fetched or ["same"])
+                return store.resolve_recent_ref(f"r:sub/{turn_id}")
+
+            assert await _read(d, partial(post, "t1", "same")) is not None
+            assert await _read(d, partial(post, "t2", "same", "changed", change="changed")) is None
+            assert await _read(d, partial(post, "t3", "twice", change="twice")) is None
+            assert await _read(d, partial(post, "t4")) is None, "this store did not return it, so which version?"
+            sources = await d.raw("get_turn_sources", ["t1", "t2", "t3", "t4"])
+            assert set(sources) == {"t1", "t2"}, "nothing is recorded for the other two"
+
+    anyio.run(main)
+
+
 def test_a_turn_posted_by_hand_needs_the_sources_of_its_context(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -478,6 +556,33 @@ def test_a_turn_posted_by_hand_needs_the_sources_of_its_context(deployment) -> N
             await d.quarantine("note")
             assert guard.store().resolve_recent_ref("r:sub/known") is None
             assert not post("too_late", sources=shown.sources, memory_chunks=[note.model_copy(update={"content": "new"})])
+
+    anyio.run(main)
+
+
+def test_what_is_hidden_takes_no_place(deployment, kind) -> None:
+    """However many hidden whispers, edges or marked chunks come first."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            await d.write("held", "zookeeper")
+            await d.quarantine("held")
+            for n in range(210):
+                await _whisper(d, f"hidden{n:03}", ref="held", confidence=0.99)
+            await _whisper(d, "good", ref="open")
+            assert await _whispers(d) == {"good"}
+            assert len(await d.raw("peek_whispers", agent_id="alice", pipeline_id=PIPE, max_items=999)) == 211
+
+            await d.edge("open", "secret", "caused_by")
+            for n in range(45):
+                await d.write(f"m{n}", f"kafka partitions kafka partitions {n}", conditions=["status:quarantined"],
+                              base_trust=1.0)
+                await d.edge("open", f"m{n}", "caused_by")
+            for k, expected in ((1, 1), (2, 2)):
+                found = await _store(d, "query", "kafka partitions", k=k, diversity_limit=99)
+                assert len(found) == expected and {c.chunk_id for c in found} <= {"open", "secret"}
+            edges = await _store(d, "get_chunk_edges", ["open"], limit=1)
+            assert [e.dst_chunk_id for e in edges] == ["secret"]
 
     anyio.run(main)
 
@@ -999,8 +1104,22 @@ def test_replay_needs_current_authorization(deployment, kind) -> None:
             await d.quarantine("bystander")
             assert (await replay())[0].claimed_saving
             # Revoked during the replay: the calls were made, but nothing is claimed.
-            late, calls = await replay(runner=Runner(partial(d.quarantine, "base", revision=2)), seed=list(range(20)))
-            assert calls == 1 and not late.claimed_saving and late.reasons == ("replay_not_authorized",)
+            async def rewrite() -> None:
+                await d.write("base", "kafka partitions base REWRITTEN", base_trust=0.9)
+
+            async def supersede() -> None:
+                await d.write("base", "kafka partitions base", base_trust=0.9)
+                assert (await replay())[1] == 2
+                await d.raw("supersede", "candidate", "injected")
+
+            for during in (partial(d.quarantine, "base", revision=2), rewrite, supersede):
+                if during is rewrite:
+                    await d.release("base", 3)
+                    assert (await replay())[1] == 2
+                elif during is supersede:
+                    await d.write("base", "kafka partitions base", base_trust=0.9)
+                late, calls = await replay(runner=Runner(during), seed=list(range(20)))
+                assert calls == 1 and not late.claimed_saving and late.reasons == ("replay_not_authorized",)
             with pytest.raises(ValueError):
                 await replay(reauthorized_selections=turn.selections)
 
@@ -1062,11 +1181,25 @@ def test_cached_reports_are_checked_when_they_are_read(deployment) -> None:
             await d.raw("supersede", "open", "newer")
             assert cache.get("k", scope, guard=alice) is None, "no longer current"
             put("secret")
-            recheck_access_before_export(scope=scope, exported_ids=["secret"], guard=alice)
+
+            def export(ids: list[str], sources: Any) -> None:
+                recheck_access_before_export(scope=scope, exported_ids=ids, guard=alice, sources=sources)
+
+            await d.write("third", "kafka partitions THIRD")
+            of_secret, of_both = alice.resolve(["secret"]), alice.resolve(["secret", "third"])
+            export(["secret"], of_secret)
+            export(["secret"], of_both)
+            for ids, sources in ((["secret"], None), (["secret", "third"], of_secret), (["open"], alice.resolve(["open"]))):
+                with pytest.raises(PolicyContextError):  # not known, not among them, superseded
+                    export(ids, sources)
+            await d.write("third", "kafka partitions THIRD, corrected")
+            export(["secret"], of_secret)
+            with pytest.raises(PolicyContextError):
+                export(["secret"], of_both)
             await d.quarantine("secret")
             assert cache.get("k", scope, guard=alice) is None
             with pytest.raises(PolicyContextError) as blocked:
-                recheck_access_before_export(scope=scope, exported_ids=["open", "secret"], guard=alice)
+                export(["secret"], of_secret)
             assert "secret" not in str(blocked.value)
             cache.put("plain", scope, "report")
             assert cache.get("plain", scope) == "report"
@@ -1115,6 +1248,27 @@ def test_an_analysis_is_made_again_if_its_input_changed(deployment, kind) -> Non
             with pytest.raises(RevalidationRequired):
                 await run(0, task_id="never_registered")
             assert not seen
+
+            async def lapse(*fields: str, **options: Any) -> int:
+                """How often the function runs if these times of a chunk pass meanwhile."""
+                at = time.time() + 0.5
+                await d.write("brief", "zookeeper", **dict.fromkeys(fields, at))
+                seen.clear()
+
+                def wait(snapshot: Any) -> None:
+                    seen.append(len(snapshot.observations))
+                    time.sleep(max(0.0, at + 0.02 - time.time()))
+
+                if d.is_async:
+                    await analyze_async(guard, wait, **options)
+                else:
+                    analyze(guard, wait, **options)
+                return len(seen)
+
+            assert await lapse("expiry") == 2, "made again, because it expired meanwhile"
+            assert await lapse("valid_to") == 2
+            assert await lapse() == 1
+            assert await lapse("expiry", as_of=datetime.now(timezone.utc)) == 1, "judged at the time asked for"
 
     anyio.run(main)
 

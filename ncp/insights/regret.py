@@ -479,14 +479,10 @@ def _guarded_missed(
         if cid in readable and (chunk := readable.records[cid].chunk).chunk_id == cid
     }
     candidate = current[solution.candidate_id]
-    seen = guard.state()
 
     def checked(*args: Any, **kwargs: Any) -> TrialOutcome | Mapping[str, Any]:
-        nonlocal seen
-        if (now := guard.state()) != seen:
-            if guard.boundary() != boundary or not unchanged(guard.resolve(needed)):
-                raise _Withdrawn
-            seen = now
+        if guard.boundary() != boundary or not unchanged(guard.resolve(needed)):
+            raise _Withdrawn
         return runner(*args, **kwargs)
 
     checked.is_live_provider = getattr(runner, "is_live_provider", False)  # type: ignore[attr-defined]
@@ -525,9 +521,8 @@ def missed(
 ) -> RegretResult:
     """Evaluate counterfactual gain of swapping a missed eligible candidate into the turn budget.
 
-    With ``guard``, NCP authorizes the recorded ids itself, before the runner
-    is called, whenever access or a hold changes during the replay, and before
-    a saving is claimed; callers cannot pass their
+    With ``guard``, NCP authorizes the recorded ids itself, before each call of
+    the runner and before a saving is claimed; callers cannot pass their
     own ``current_scope`` or ``reauthorized_selections``. ``trace_digest`` is
     :meth:`TurnSnapshot.trace_digest` as stored when the turn was captured,
     and is required then, and the turn has to be captured ``with_revisions``.

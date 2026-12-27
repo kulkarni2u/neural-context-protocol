@@ -445,10 +445,6 @@ class ReadGuard:
         """Internal: every id that is held in this scope."""
         return self.visibility.held_ids(self.scope)
 
-    def state(self) -> tuple[Grant, frozenset[str]]:
-        """Internal: changes whenever access or a hold does. Reads the sidecar only."""
-        return authorize(self.visibility.directory, self.scope), self.visibility.recorded_holds(self.scope)
-
     def store(self) -> ProtectedStore:
         """The store, limited to what this scope may read."""
         from ncp.integration.reads import ProtectedStore

@@ -27,9 +27,8 @@ from ncp.types import ChunkEdge, ConsciousBlock, SubconsciousChunk, TurnRecord, 
 if TYPE_CHECKING:
     from ncp.integration.visibility import ReadGuard, TaskValidation
 
-# How often a query is repeated because a result had to be dropped afterwards.
-_MAX_REFILLS = 8
-_MAX_WHISPERS = 200
+# How many results a query asks for at most while it looks for ones to leave out.
+_MAX_PROBE = 1000
 _TURN_REF = "r:sub/"
 
 _WRITES = frozenset({
@@ -161,17 +160,19 @@ class Basis:
 class ProtectedStore:
     """See the module docstring. Built by :meth:`ReadGuard.store`.
 
-    Between reads it only remembers which version of a chunk it returned, for
-    :meth:`basis_of`. :meth:`start_context` forgets that.
+    Between reads it only remembers which version of a chunk and of an earlier
+    turn it returned, for :meth:`basis_of` and :meth:`record_sources`.
+    :meth:`start_context` forgets that.
     """
 
     def __init__(self, guard: ReadGuard) -> None:
         self.guard = guard
         self._store: Any = guard.visibility.sources.store
-        self._returned: dict[str, set[tuple[str, bool]]] = {}
+        self.start_context()
 
     def start_context(self) -> None:
-        self._returned = {}
+        self._returned: dict[str, set[tuple[str, bool]]] = {}
+        self._returned_turns: dict[str, list[dict[str, str]]] = {}
 
     def _return(self, chunks: Iterable[SubconsciousChunk], readable: Resolution) -> list[SubconsciousChunk]:
         """The readable ones of ``chunks``, scrubbed; their version is the one in ``chunks``, not a later one."""
@@ -197,19 +198,23 @@ class ProtectedStore:
         if allowed.pipelines == frozenset() or allowed.allowed_src == frozenset():
             return []
         excluded = frozenset(self.guard.held_ids())
-        for _ in range(_MAX_REFILLS):
+        asked, repeated = k, False
+        while True:
             found = self._store.query(
-                text, k=k, pipeline_id=boundary.pipeline_id, access_filter=_Excluding(
+                text, k=asked, pipeline_id=boundary.pipeline_id, access_filter=_Excluding(
                     allowed.pipelines, allowed.min_trust, allowed.require_verified, allowed.allowed_src, excluded),
                 **options,
             )
             readable = self.guard.resolve(
                 {i for c in found for i in (c.chunk_id, *chunk_references(c))}, options.get("as_of"))
             dropped = {c.chunk_id for c in found if c.chunk_id not in readable}
-            if not dropped:
+            if not dropped and asked == k:
                 break
-            # A marker, or a copy made after the hold: the filter above cannot see those.
+            # A marker, or a copy made after the hold: the filter above cannot see those. If there are
+            # many, look for them in larger steps; the answer itself is always a query for ``k``.
             excluded |= dropped
+            asked = max(k, min(asked * 4, _MAX_PROBE)) if dropped and repeated else k
+            repeated = True
         return self._return(found, readable)
 
     def get_chunks_by_ids(self, ids: Sequence[str], *, as_of: float | None = None) -> list[SubconsciousChunk]:
@@ -217,10 +222,11 @@ class ProtectedStore:
         readable = self.guard.resolve({i for c in found for i in (c.chunk_id, *chunk_references(c))}, as_of)
         return self._return(found, readable)
 
-    def get_chunk_edges(self, chunk_ids: Sequence[str], **options: Any) -> list[ChunkEdge]:
-        edges: list[ChunkEdge] = self._store.get_chunk_edges(chunk_ids, **options)
+    def get_chunk_edges(self, chunk_ids: Sequence[str], *, limit: int | None = 200, **options: Any) -> list[ChunkEdge]:
+        """``store.get_chunk_edges``; edges that may not be read do not use up ``limit``."""
+        edges: list[ChunkEdge] = self._store.get_chunk_edges(chunk_ids, limit=None, **options)
         readable = self.guard.resolve({i for e in edges for i in (e.src_chunk_id, e.dst_chunk_id)})
-        return [e for e in edges if e.src_chunk_id in readable and e.dst_chunk_id in readable]
+        return [e for e in edges if e.src_chunk_id in readable and e.dst_chunk_id in readable][:limit]
 
     # -- earlier turns ---------------------------------------------------
 
@@ -228,47 +234,64 @@ class ProtectedStore:
         """An earlier turn's result, if it is from this pipeline and everything it rests on may be read.
 
         Its text may repeat its sources. So each has to be readable in the
-        revision the turn saw: a corrected chunk does not bring back a turn
-        made from the old text. A turn without a complete list of sources
-        cannot be checked and is left out too.
+        revision the turn saw, and neither superseded nor expired: a corrected
+        chunk does not bring back a turn made from the old text. A turn
+        without a complete list of sources cannot be checked and is left out
+        too.
         """
         record: TurnRecord | None = self._store.resolve_recent_ref(ref)
         if record is None or record.pipeline_id != self.guard.scope.pipeline_id:
             return None
-        if self._turn_sources([record.turn_id]) is None:
+        sources = self._sources_as_recorded([record.turn_id])
+        if sources is None or self._turn_sources(sources) is None:
             return None
         # Text and sources are two reads. If the turn was posted again in between, they do not belong together.
-        return record if self._store.resolve_recent_ref(ref) == record else None
+        if self._store.resolve_recent_ref(ref) != record:
+            return None
+        self._returned_turns.setdefault(record.turn_id, []).append(sources[record.turn_id])
+        return record
 
-    def record_sources(self, turn_id: str, sources: Mapping[str, str], also: Iterable[str] = ()) -> None:
-        """Record what a turn rests on: ``sources`` and the ids in ``also``.
+    def record_sources(self, turn_id: str, sources: Mapping[str, str], *, retrieved: Iterable[str] = (),
+                       wrote: Iterable[str] = ()) -> None:
+        """Record what a turn rests on: ``sources``, the ids it ``retrieved`` besides, and those it ``wrote``.
 
-        If one of these cannot be read any more nothing is recorded, and the
-        turn stays unreadable.
+        What it retrieved counts in the version this store returned, which may
+        not be the present one. If that is not known, or there were several,
+        nothing is recorded and the turn stays unreadable. The same if
+        something it wrote cannot be read.
         """
         revisions = dict(sources)
-        added = [chunk_id for chunk_id in also if chunk_id not in revisions]
+        for chunk_id in retrieved:
+            seen = {revision for revision, _ in self._returned.get(chunk_id, ())}
+            if chunk_id in sources:
+                seen.add(sources[chunk_id])
+            if len(seen) != 1:
+                return
+            revisions[chunk_id] = seen.pop()
+        written = [chunk_id for chunk_id in wrote if chunk_id not in revisions]
         try:
-            readable = self.guard.resolve(added)
+            readable = self.guard.resolve(written)
         except ConsistencyError:
             return  # The answer has been checked and is delivered. Later turns cannot use it.
-        if all(chunk_id in readable for chunk_id in added):
-            revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in added)
+        if all(chunk_id in readable for chunk_id in written):
+            revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in written)
             self._store.link_turn_sources(turn_id, revisions)
 
-    def _turn_sources(self, turn_ids: Iterable[str], as_of: float | None = None) -> dict[str, VisibleRecord] | None:
-        """All chunks these turns rest on; None if one is unknown, changed or hidden."""
+    def _sources_as_recorded(self, turn_ids: Iterable[str]) -> dict[str, dict[str, str]] | None:
+        """``{turn_id: {chunk_id: revision}}``; None if the list of one is missing or incomplete."""
         wanted = list(dict.fromkeys(turn_ids))
-        if not wanted:
-            return {}
-        recorded: dict[str, dict[str, str]] = self._store.get_turn_sources(wanted)
-        if any(not recorded.get(turn_id) for turn_id in wanted):
-            return None
-        sources = {chunk_id for turn_id in wanted for chunk_id in recorded[turn_id]}
-        readable = self.guard.resolve(sources, as_of)
-        for turn_id in wanted:
-            for chunk_id, revision in recorded[turn_id].items():
-                if chunk_id not in readable or _revision(readable, chunk_id) != revision:
+        recorded: dict[str, dict[str, str]] = self._store.get_turn_sources(wanted) if wanted else {}
+        return recorded if all(recorded.get(turn_id) for turn_id in wanted) else None
+
+    def _turn_sources(
+        self, recorded: Mapping[str, Mapping[str, str]], as_of: float | None = None,
+    ) -> dict[str, VisibleRecord] | None:
+        """All chunks these turns rest on; None if one is changed, outdated or hidden."""
+        readable = self.guard.resolve({chunk_id for sources in recorded.values() for chunk_id in sources}, as_of)
+        for sources in recorded.values():
+            for chunk_id, revision in sources.items():
+                if (chunk_id not in readable or readable.records[chunk_id].stale
+                        or _revision(readable, chunk_id) != revision):
                     return None
         return dict(readable.records)
 
@@ -280,20 +303,24 @@ class ProtectedStore:
         self._require_agent(agent_id)
         self._require_pipeline(pipeline_id)
         wanted = max_items
+        verdicts: dict[str, bool] = {}
         while True:
             found: list[Whisper] = self._store.peek_whispers(
                 agent_id=agent_id, pipeline_id=self.guard.scope.pipeline_id, max_items=wanted, **options)
-            kept = [w for w in found if self._whisper_readable(w)]
-            if len(kept) >= max_items or len(found) < wanted or wanted >= _MAX_WHISPERS:
+            self._judge([w for w in found if w.whisper_id not in verdicts], verdicts)
+            kept = [w for w in found if verdicts[w.whisper_id]]
+            if len(kept) >= max_items or len(found) < wanted:
                 return kept[:max_items]
-            wanted = min(_MAX_WHISPERS, wanted * 4)
+            wanted *= 4
 
-    def _whisper_readable(self, whisper: Whisper) -> bool:
-        named, turns = whisper_references(whisper)
-        if any(self.resolve_recent_ref(_TURN_REF + turn_id) is None for turn_id in turns):
-            return False
-        readable = self.guard.resolve(named)
-        return all(readable.may_name(reference) for reference in named)
+    def _judge(self, whispers: Sequence[Whisper], verdicts: dict[str, bool]) -> None:
+        """Add whether each whisper names only what may be read."""
+        references = {w.whisper_id: whisper_references(w) for w in whispers}
+        readable = self.guard.resolve({chunk_id for named, _ in references.values() for chunk_id in named})
+        turns = {t: self.resolve_recent_ref(_TURN_REF + t) is not None for t in dict.fromkeys(
+            t for _, named_turns in references.values() for t in named_turns)}
+        for whisper_id, (named, named_turns) in references.items():
+            verdicts[whisper_id] = all(map(readable.may_name, named)) and all(turns[t] for t in named_turns)
 
     # -- memos -----------------------------------------------------------
 
@@ -343,7 +370,11 @@ class ProtectedStore:
             chunk_ids, turn_ids = whisper_references(whisper)
             named += chunk_ids
             turns += turn_ids
-        earlier = self._turn_sources(turns, as_of)
+        recorded = self._sources_as_recorded(turns)
+        if recorded is None or any(
+                recorded[t] != seen for t in recorded for seen in self._returned_turns.get(t, ())):
+            return None
+        earlier = self._turn_sources(recorded, as_of)
         stored = stored_evidence_ids(shown.chunks, shown.evidence_sources)
         readable = self.guard.resolve([*stored, *named], as_of)
         if earlier is None or any(i not in readable for i in stored) or any(not readable.may_name(i) for i in named):
