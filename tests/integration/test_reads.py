@@ -507,7 +507,7 @@ def test_what_a_turn_fetched_counts_in_the_version_it_was_given(deployment, kind
             async def rewrite(name: str) -> None:
                 await d.write(name, f"zookeeper {name} NEW")
 
-            def post(turn_id: str, *fetched: str, change: str | None = None, guard: Any) -> Any:
+            def post(turn_id: str, *fetched: str, change: str | None = None, also: str = "same", guard: Any) -> Any:
                 store = guard.store()
                 for chunk_id in fetched:
                     store.get_chunks_by_ids([chunk_id])
@@ -517,13 +517,13 @@ def test_what_a_turn_fetched_counts_in_the_version_it_was_given(deployment, kind
                         store.get_chunks_by_ids([change])
                 store.log_turn_record(TurnRecord(
                     turn_id=turn_id, agent_id="alice", pipeline_id=PIPE, slot="s1", task="task", result="r", result_full="r"))
-                store.record_sources(turn_id, {}, retrieved=fetched or ["same"])
+                store.record_sources(turn_id, {}, retrieved=[*fetched, also])
                 return store.resolve_recent_ref(f"r:sub/{turn_id}")
 
             assert await _read(d, partial(post, "t1", "same")) is not None
             assert await _read(d, partial(post, "t2", "same", "changed", change="changed")) is None
-            assert await _read(d, partial(post, "t3", "twice", change="twice")) is None
-            assert await _read(d, partial(post, "t4")) is None, "this store did not return it, so which version?"
+            assert await _read(d, partial(post, "t3", "same", "twice", change="twice")) is None
+            assert await _read(d, partial(post, "t4", "same", also="open")) is None, "this store did not return it, so which version?"
             sources = await d.raw("get_turn_sources", ["t1", "t2", "t3", "t4"])
             assert set(sources) == {"t1", "t2"}, "nothing is recorded for the other two"
 
@@ -583,6 +583,10 @@ def test_what_is_hidden_takes_no_place(deployment, kind) -> None:
                 assert len(found) == expected and {c.chunk_id for c in found} <= {"open", "secret"}
             edges = await _store(d, "get_chunk_edges", ["open"], limit=1)
             assert [e.dst_chunk_id for e in edges] == ["secret"]
+            await d.write("third", "zookeeper")
+            await d.edge("open", "third", "caused_by")
+            assert len(await _store(d, "get_chunk_edges", ["open"], limit=1)) == 1
+            assert len(await _store(d, "get_chunk_edges", ["open"])) == 2
 
     anyio.run(main)
 
