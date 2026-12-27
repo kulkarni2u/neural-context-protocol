@@ -133,16 +133,22 @@ In a guarded snapshot:
 
 ### How a check is made
 
-A check reads the holds and the task's contract from the sidecar in one
-transaction, then everything it needs from the store in as few queries as
-possible, then the contract once more. Each fact is read once and handed to the
-rules above. Nothing is kept for the next check: no verdict, no counter and no
+A check reads the holds and the task's contracts from the sidecar in one
+transaction, then what it needs from the store in as few queries as possible,
+then the holds and contracts once more. Each fact is read once and handed to the
+rules above. If a hold or contract changed in between, the strict check below
+decides. A check notices everything that was committed before it began. A change
+to the store that is committed while the check is reading may be noticed only by
+the next one, so after the last piece it can go unnoticed, as with any change
+that comes a moment later. Nothing is kept for the next check: no verdict, no counter and no
 time to live, because no counter covers all writers of a store and an expiry is
 written by nobody.
 
 `Visibility(..., strict=True)`, or `strict_checks = true` in `[knowledge]`, goes
-back to reading each fact again whenever a rule asks for it. The answers are the
-same and it takes about twice the time or more. Use it to compare, or to undo the
+back to reading each fact again whenever a rule asks for it. The rules are the
+same and it takes about twice the time or more. As it reads for longer, and some
+facts more than once, it can notice a store change from that time one piece
+earlier. Use it to compare, or to undo the
 change without changing the package. An older package refuses the unknown key
 `strict_checks`: remove it before you go back to one.
 

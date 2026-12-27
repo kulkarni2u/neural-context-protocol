@@ -66,6 +66,10 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Changed
 
+- The check a guarded `stream` makes before each piece no longer loads the same
+  holds, chunks and contracts again for every rule. The rules, and what is
+  checked, stay as they were. `docs/integration/README.md` says what a check
+  notices.
 - A derived chunk (`caused_by` / `derived_from`) can no longer carry more
   `base_trust` than its sources, or be `global` when a source is
   pipeline-scoped. This applies at write time, when an edge or a forward

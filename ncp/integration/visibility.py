@@ -262,8 +262,8 @@ class Visibility:
     its holds with what happened since and start again.
 
     ``strict`` makes the checks of a running answer read every fact each time a
-    rule asks for it, as before ``ncp.integration.checks``. The rules and the
-    moments of a check are the same; it is there to compare with and to go back to.
+    rule asks for it, as before ``ncp.integration.checks``. The rules are the same,
+    and so is when a check is made; it is there to compare with and to go back to.
     """
 
     def __init__(

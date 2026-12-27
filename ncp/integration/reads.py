@@ -556,10 +556,13 @@ class Emission:
         self.check()
 
     def check(self) -> None:
-        if self._store.guard.visibility.strict:
+        if self._basis is None:
+            raise ReadInterrupted()
+        supported = None if self._store.guard.visibility.strict else still_supported(
+            self._store, self._shown, self._basis, as_of=self._as_of, task_id=self._task_id)
+        if supported is None:
             self._check_strictly()
-        elif self._basis is None or not still_supported(
-                self._store, self._shown, self._basis, as_of=self._as_of, task_id=self._task_id):
+        elif not supported:
             raise ReadInterrupted()
 
     def _check_strictly(self) -> None:

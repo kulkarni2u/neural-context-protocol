@@ -14,8 +14,12 @@ stream: if it varies, so did the speed of the machine.
 ``profile`` in the output splits a check into hold lookup, policy evaluation,
 task validation and the rest of the basis. In the new path the first store reads
 serve all of them, so they are listed apart, and reading the sidecar counts as
-task validation. It holds counts and times only: no text, no id and no principal. Timings are reported, not gated. The exit status
-is 1 if a stream did not finish or a stream went on after its source changed.
+task validation. It holds counts and times only: no text, no id and no
+principal. ``total`` includes the last check and what is stored after it.
+``candidate_strict`` runs once, in the first pair: compare it with that pair.
+
+Timings are reported, not gated. The exit status is 1 if a stream did not finish
+or a stream went on after its source changed.
 """
 
 from __future__ import annotations
@@ -118,6 +122,7 @@ class Phases:
             pass
         else:
             parts += [
+                (checks, "hold_rows", "hold_lookup"), (checks, "ids_of_holds", "hold_lookup"),
                 (checks.FactsOnce, "held_now", "hold_lookup"), (checks.FactsOnce, "load", "batched_store_reads"),
                 (checks, "authorize", "policy_evaluation"), (reads, "still_supported", "task_validation"),
             ]
@@ -151,12 +156,13 @@ def _arm(world: World, *, strict: bool, streams: int) -> dict[str, Any]:
     questions = [i for i in range(world.size) if i % HELD_EVERY][:: max(1, world.size // streams)][:streams]
     asked = (uuid4().hex for _ in iter(int, 1))  # never the same turn: a memo is delivered as one piece
 
-    def stream(question: int, adapter: Pieces) -> tuple[float, list[float]]:
+    def stream(question: int, adapter: Pieces) -> tuple[float, list[float], float]:
+        """When it started, when each piece arrived, and when it was over: the last check comes after the last piece."""
         started, arrived = time.perf_counter(), []
         for _ in api.stream(turn=next(asked), adapter=adapter, guard=guard, config=world.config, k=4,
                             task_id=TASK, **world.ask(question)):
             arrived.append(time.perf_counter())
-        return started, arrived
+        return started, arrived, time.perf_counter()
 
     reference: list[float] = []
 
@@ -166,10 +172,11 @@ def _arm(world: World, *, strict: bool, streams: int) -> dict[str, Any]:
             runs.append(stream(question, Pieces(pieces)))
             reference.append(_timed(lambda: sum(range(200_000)))[0])
         return {
-            "between_pieces": _spread([b - a for _, run in runs for a, b in zip(run, run[1:])]),
-            "first_piece": _spread([run[0] - started for started, run in runs]),
-            "total": _spread([run[-1] - started for started, run in runs]),
-            "finished": sum(len(run) == pieces for _, run in runs), "streams": len(runs),
+            "between_pieces": _spread([b - a for _, run, _ in runs for a, b in zip(run, run[1:])]),
+            "first_piece": _spread([run[0] - started for started, run, _ in runs]),
+            "after_last_piece": _spread([over - run[-1] for _, run, over in runs]),
+            "total": _spread([over - started for started, _, over in runs]),
+            "finished": sum(len(run) == pieces for _, run, _ in runs), "streams": len(runs),
         }
 
     stream(questions[0], Pieces(2))
@@ -191,8 +198,10 @@ def _arm(world: World, *, strict: bool, streams: int) -> dict[str, Any]:
         writer.join()
     out["writes_meanwhile"], out["reference"] = writes[0], _spread(reference)
 
-    few, many = (Statements().of(lambda: stream(questions[0], Pieces(n))) for n in (1, 11))  # noqa: B023
-    out["statements_per_piece"] = {where: (many[where] - few[where]) / 10 for where in few}
+    sent = {n: Statements().of(lambda: stream(questions[0], Pieces(n))) for n in (1, SHORT, LONG)}  # noqa: B023
+    out["statements"] = sent
+    out["statements_per_piece"] = {n: {where: (sent[n][where] - sent[1][where]) / (n - 1) for where in sent[1]}
+                                   for n in (SHORT, LONG)}
     with Phases().installed() as phases:
         started: list[tuple[dict[str, float], dict[str, int]]] = []
 
@@ -303,6 +312,7 @@ def _summary(runs: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
                 "median_first_piece_ms": {arm: statistics.median(r[load][pieces]["first_piece"]["p50_ms"] for r in found)
                                           for arm, found in runs.items()},
             }
+    out["runs"] = {arm: len(found) for arm, found in runs.items()}
     out["statements_per_piece"] = {arm: found[0]["statements_per_piece"] for arm, found in runs.items()}
     out["peak_kib"] = {arm: statistics.median(run["peak_kib"] for run in found) for arm, found in runs.items()}
     out["reference_p95_ms"] = {arm: [run["reference"]["p95_ms"] for run in found] for arm, found in runs.items()}

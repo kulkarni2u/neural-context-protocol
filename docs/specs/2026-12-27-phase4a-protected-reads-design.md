@@ -45,15 +45,20 @@ the sidecar seven times. The cost is repetition, not one slow scan.
    records first, then aliases of these ids and of the held ones. A merge that is
    committed before the aliases are read is therefore noticed. Whatever a rule
    asks for beyond that is loaded when it asks.
-3. **Sidecar again, with `task_id`.** The contracts must still be active in the
-   same revision, with no unfinished walk: something may have been committed
-   while the store was being read.
+3. **Sidecar again.** The holds, and with `task_id` the task's active contracts
+   and the unfinished walks, must be exactly what step 1 saw. If not, something
+   was committed while the store was being read. It may concern another answer, so
+   the strict path decides.
 
 The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
 `ContractRegistry._check` run unchanged; only where they read from differs.
 
 - What was read lives for one check. Nothing is carried to the next one.
 - The clock is read after the store, so an expiry needs no write to be noticed.
+  The age of a source counts from when it was loaded.
+- **Limit.** Everything committed before a check began is noticed by it. A store
+  change committed after the batch in step 2 is noticed by the next check. The
+  strict path has the same window, but it is shorter for facts it reads twice.
 - If the task is not plainly valid, the original `validate` runs, so that drift is
   recorded as a hold as before. The answer stops whatever that returns.
 - Any error stops the answer. There is no fallback to fewer checks.
@@ -84,7 +89,7 @@ an older package.
 
 | Risk | What covers it |
 |---|---|
-| A change is seen later than before | Every fact is read after the check starts; tests change something before and during a check |
+| A change is seen later than before | Every fact is read after the check starts, and holds and contracts twice; tests change something before and during a check. What remains is the limit above |
 | A dependency outside the visible context is missed | Task sources are loaded from the contract, not from the context; parity test |
 | The two paths drift apart later | Shared rules; the parity test replays the same events through both |
 | Longer read transactions block writers | The transaction ends before the store is asked |

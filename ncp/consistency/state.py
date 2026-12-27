@@ -275,12 +275,7 @@ class Sidecar:
     def held_ids(self, scope: Scope, connection: sqlite3.Connection | None = None) -> set[str]:
         """Chunk ids under quarantine or retired in this scope."""
         with nullcontext(connection) if connection is not None else self.read() as reader:
-            rows = reader.execute(
-                "SELECT covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=?"
-                " AND state IN ('quarantined', 'retired')",
-                scope.key,
-            ).fetchall()
-        return {chunk_id for row in rows for chunk_id in json.loads(row["covered_json"])}
+            return ids_of_holds(hold_rows(reader, scope))
 
     # -- backup ----------------------------------------------------------
 
@@ -323,6 +318,20 @@ class Sidecar:
                 "UPDATE jobs SET holder=NULL, lease_expires_at=NULL, lease_token=lease_token+1"
             )
         return restored
+
+
+def hold_rows(connection: sqlite3.Connection, scope: Scope) -> list[str]:
+    """What each hold in this scope covers, as it is stored. Equal lists mean the same holds."""
+    rows = connection.execute(
+        "SELECT covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=?"
+        " AND state IN ('quarantined', 'retired')",
+        scope.key,
+    ).fetchall()
+    return sorted(row["covered_json"] for row in rows)
+
+
+def ids_of_holds(rows: Sequence[str]) -> set[str]:
+    return {chunk_id for row in rows for chunk_id in json.loads(row)}
 
 
 def _create_file(path: Path) -> None:

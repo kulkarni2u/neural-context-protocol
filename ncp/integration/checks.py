@@ -10,8 +10,13 @@ same rules:
    because an open read keeps others from writing;
 2. the store: records first, then what was merged into what, so a merge that is
    committed before that second read is noticed;
-3. for a task, its contract in the sidecar once more, because something may have
-   been committed while the store was being read.
+3. the sidecar once more. If a hold or a contract of the task changed while the
+   store was being read, the strict path decides.
+
+A hold or a contract is therefore noticed up to the end of a check, like in the
+strict path. A change in the store that is committed after step 2 is noticed by
+the next check; the strict path, which asks the store more often, may see it in
+this one. Whatever was committed before a check began is always noticed.
 
 Nothing outlives a check. No verdict is reused, and no counter is trusted to
 tell that nothing changed. ``Visibility(..., strict=True)`` goes back to asking
@@ -21,14 +26,16 @@ one after the other.
 from __future__ import annotations
 
 import copy
+import sqlite3
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ncp.consistency.access import Scope, authorize
-from ncp.consistency.contracts import Contract, ContractRegistry, _incomplete, active_contracts
+from ncp.consistency.contracts import ContractRegistry, _incomplete, active_contracts
 from ncp.consistency.sources import Sources
-from ncp.consistency.state import Sidecar
+from ncp.consistency.state import Sidecar, hold_rows, ids_of_holds
 from ncp.integration.visibility import Visibility, _unavailable
 
 if TYPE_CHECKING:
@@ -43,6 +50,7 @@ class FactsOnce(Sources):
         self._recorded_holds = recorded_holds
         self._held: set[str] | None = None
         self._records: dict[str, dict[str, Any]] = {}
+        self._loaded_at: dict[str, float] = {}
         self._keepers: dict[str, str] = {}
         self._asked: dict[str, set[str]] = {"records": set(), "aliases": set()}
 
@@ -53,8 +61,13 @@ class FactsOnce(Sources):
 
     def records(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         wanted = list(ids)
-        self._records.update(super().records(self._new("records", wanted)))
+        new = self._new("records", wanted)
+        self._records.update(super().records(new))
+        self._loaded_at.update(dict.fromkeys(new, time.time()))
         return {i: self._records[i] for i in wanted if i in self._records}
+
+    def _read_at(self, chunk_id: str, now: float) -> float:
+        return self._loaded_at.get(chunk_id, now)
 
     def aliases(self, ids: Iterable[str]) -> dict[str, str]:
         wanted = list(ids)
@@ -94,41 +107,43 @@ class _Loaded(Visibility):
 
 def still_supported(
     store: ProtectedStore, shown: Shown, basis: Basis, *, as_of: float | None = None, task_id: str | None = None,
-) -> bool:
-    """Whether everything an answer rests on, and the contract of its task, is as it was."""
+) -> bool | None:
+    """Whether everything an answer rests on, and the contract of its task, is as it was.
+
+    None if a hold or a contract changed while this was being found out. It may
+    concern something else, so the caller has to ask the strict path.
+    """
     guard, visibility, scope = store.guard, store.guard.visibility, store.guard.scope
+
+    def recorded(connection: sqlite3.Connection) -> tuple[list[str], list[tuple[str, int]], bool]:
+        """Holds, contracts of the task in their revision, and whether an impact walk is unfinished."""
+        if task_id is None:
+            return hold_rows(connection, scope), [], False
+        return hold_rows(connection, scope), active_contracts(connection, scope, task_id), _incomplete(connection, scope)
+
     authorize(visibility.directory, scope)
-    contracts: list[tuple[Contract, bool]] = []
     with visibility.reading(scope) as connection:
-        state = visibility._open()
-        recorded = frozenset(state.held_ids(scope, connection))
-        facts = FactsOnce(visibility.sources, recorded)
-        registry = ContractRegistry(state, facts, visibility.directory, visibility.clock)
-        if task_id is not None:
-            for contract_id, _ in active_contracts(connection, scope, task_id):
-                loaded = registry._load(connection, scope, contract_id)
-                assert loaded is not None  # the same transaction
-                contracts.append((loaded[0], bool(loaded[1])))
-    facts.load([*basis.revisions, *(a.source_id for contract, _ in contracts for a in contract.assumptions)])
+        before = recorded(connection)
+        holds, active, unfinished = before
+        facts = FactsOnce(visibility.sources, frozenset(ids_of_holds(holds)))
+        registry = ContractRegistry(visibility._open(), facts, visibility.directory, visibility.clock)
+        contracts = [registry._load(connection, scope, contract_id) for contract_id, _ in active]
+    assumed = [a.source_id for loaded in contracts if loaded for a in loaded[0].assumptions]
+    facts.load([*basis.revisions, *assumed])
 
     reader = copy.copy(store)
     reader.guard = replace(guard, visibility=_Loaded(visibility, facts))
     if not basis.supported_by(reader.basis_of(shown, as_of)):
         return False
-    if task_id is None:
-        return True
-    with _unavailable():
-        now = visibility.clock.now()
-        grant = authorize(visibility.directory, scope)
-        valid = bool(contracts) and not any(
-            held or contract.expires_at <= now or registry._check(contract, scope, grant).reasons
-            for contract, held in contracts)
-    if not valid:
-        guard.validate(task_id)  # records what changed as a hold; the answer stops whatever it says
-        return False
+    if task_id is not None:
+        with _unavailable():
+            now = visibility.clock.now()
+            grant = authorize(visibility.directory, scope)
+            valid = bool(contracts) and not unfinished and all(
+                loaded is not None and not loaded[1] and loaded[0].expires_at > now
+                and not registry._check(loaded[0], scope, grant).reasons for loaded in contracts)
+        if not valid:
+            guard.validate(task_id)  # records what changed as a hold; the answer stops whatever it says
+            return False
     with visibility.reading(scope) as connection:
-        current = active_contracts(connection, scope, task_id)
-        if not _incomplete(connection, scope) and all((c.contract_id, c.revision) in current for c, _ in contracts):
-            return True
-    # Something was committed in between, a renewal perhaps. The original guard decides.
-    return not guard.validate(task_id).requires_revalidation
+        return True if recorded(connection) == before else None
