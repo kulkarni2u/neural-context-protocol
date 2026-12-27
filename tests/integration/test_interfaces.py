@@ -431,6 +431,8 @@ def test_memos_over_mcp(deployment, kind) -> None:
             key = {"task": "t", "context": "c", "pipeline_id": PIPE}
             assert await mcp("ncp_record_memo", **key, result_summary="x") | {"signature": ""} == {
                 "recorded": False, "signature": "", "reason": "sources_unknown"}
+            assert not (await mcp("ncp_record_memo", **key, result_summary="x", chunk_ids=["open"]))["recorded"], (
+                "one source is named, but not known to be all")
             await mcp.context()
             await mcp.post("t1")
             recorded = await mcp("ncp_record_memo", **key, result_summary="MEMO")
@@ -452,6 +454,31 @@ def test_memos_over_mcp(deployment, kind) -> None:
     anyio.run(main)
 
 
+def test_waiting_for_whispers_does_not_announce_hidden_ones(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            for ref in ("secret", "open"):
+                await mcp("ncp_emit_whisper", **{"from": "bob"}, target="alice", type="nudge", payload=f"about {ref}",
+                          confidence=0.9, pipeline_id=PIPE, ref=ref)
+
+            async def waiting() -> int:
+                found = await mcp("ncp_wait_whispers", agent_id="alice", pipeline_id=PIPE, timeout_seconds=0)
+                return len(found["whispers"])
+
+            assert await waiting() == 2
+            revision = await d.quarantine("secret")
+            assert await waiting() == 1
+            context = await mcp.context()
+            assert "about secret" not in context["context"] and len(context["pending_whisper_ids"]) == 1
+            await d.release("secret", revision)
+            assert await waiting() == 2
+
+    anyio.run(main)
+
+
 def test_a_caller_cannot_be_somebody_else(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -468,7 +495,8 @@ def test_a_caller_cannot_be_somebody_else(deployment) -> None:
                 await mcp.post("t", result_ref="secret", result_summary="s")
             written = await mcp("ncp_write_memory", content="secret was wrong", src="agent_inferred", layer="semantic",
                                 written_by="alice", pipeline_id=PIPE, supersedes="secret")
-            assert "secret" not in json.dumps(written)
+            assert written["written"] and "secret" not in json.dumps(written)
+            assert "superseded" not in written, "whether the named chunk exists"
             large = await mcp.post("large", result_full="y" * 30000)
             assert "raw_ref" not in large, "no unguarded copy of a long answer"
 
