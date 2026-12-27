@@ -86,6 +86,19 @@ an older package.
 | Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector, but for the limit above |
 | Interrupted answers | never finished, never memoized |
 
+## Results
+
+Measured at `669b603`; the tables are in
+[benchmarks/integration/README.md](../../benchmarks/integration/README.md).
+
+| Target | Result |
+|---|---|
+| p95 at least 50% lower | pgvector: met, 55 to 61%. SQLite: met for 500 pieces and with other writers (58 to 60%), **missed for 21 pieces alone: 42%** |
+| At least 50% fewer statements | met: 14+39 → 5+19, 55% |
+| At most 10% slower without holds | met: 26 to 62% lower with a task. Without a task the check is unchanged |
+| Same records, references and stop boundaries | met in the parity tests, but for the limit above |
+| Interrupted answers never finished or memoized | met |
+
 ## Risks
 
 | Risk | What covers it |
