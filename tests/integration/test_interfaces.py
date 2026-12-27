@@ -551,11 +551,11 @@ def test_forgotten_contexts_do_not_count(monkeypatch) -> None:
     now[0] += knowledge._CONTEXT_SECONDS + 1
     assert reads.take(guard, ["c3"]) is None
     fetched = reads.show(guard, {"x": "1"})
-    reads.show_context(guard, "new", {"x": "2", "z": "1"})
-    assert reads.take(guard, ["new"]) == {"x": "1", "z": "1"}, "the oldest revision, and nothing from before"
+    reads.show_context(guard, "new", {"z": "1"})
+    assert reads.take(guard, ["new"]) == {"x": "1", "z": "1"}, "nothing from before"
     assert reads.take(guard, ["new"]) == {"x": "1", "z": "1"}, "nobody named the fetch, so it is still open"
     assert reads.take(guard, ["new", fetched]) == {"x": "1", "z": "1"}
-    assert reads.take(guard, ["new"]) == {"x": "2", "z": "1"}, "now it belongs to a turn"
+    assert reads.take(guard, ["new"]) == {"z": "1"}, "now it belongs to a turn"
 
     # What had to make room is not lost, and what belongs to a turn already goes first.
     reads.show(guard, {"unnamed": "1"})
@@ -577,6 +577,14 @@ def test_forgotten_contexts_do_not_count(monkeypatch) -> None:
     for n in range(knowledge._MAX_CONTEXTS - 1):
         reads.show(guard, {"z": "1"})
     assert reads.take(guard, [posted]) is None and reads.take(guard, [old]) is not None
+
+    # Two versions of one chunk, whichever is found first and however long ago the other was shown.
+    for between in (0, knowledge._MAX_CONTEXTS):
+        now[0] += knowledge._CONTEXT_SECONDS + 1
+        reads.show(guard, {"x": "1"})
+        for n in range(between):
+            reads.show(guard, {"z": "1"})
+        assert reads.take(guard, [reads.show(guard, {"x": "2"})]) is None
 
 
 def test_memos_over_mcp(deployment, kind) -> None:
@@ -977,7 +985,7 @@ def test_notes_are_not_carried_over(deployment) -> None:
     anyio.run(main)
 
 
-def test_drift_is_computed_from_readable_turns(deployment) -> None:
+def test_drift_is_computed_from_readable_turns(deployment, monkeypatch) -> None:
     async def main() -> None:
         async with deployment() as d:
             _configure(d, extra="[drift]\ndrift_computed_enabled = true\n")
@@ -1001,6 +1009,14 @@ def test_drift_is_computed_from_readable_turns(deployment) -> None:
             assert [t.turn_id for t in await _store(d, "recent_turns", pipeline_id=PIPE, limit=2)] == seen
             assert [t.turn_id for t in await _store(d, "recent_turns", pipeline_id=PIPE, limit=9)] == ["open0", *seen]
             assert (await mcp.context(recent=[]))["drift"]["score"] > none["score"]
+            for n in range(60):
+                await mcp.post(f"unknown{n + 12}", context_ids=None)
+            asked = []
+            real = d.store.recent_turns
+            monkeypatch.setattr(d.store, "recent_turns", lambda **o: asked.append(o["limit"]) or real(**o))
+            assert await _store(d, "recent_turns", pipeline_id=PIPE, limit=2) == [] and asked == [2, 64], "bounded"
+            assert await _store(d, "recent_turns", pipeline_id=PIPE, limit=10) != []
+            monkeypatch.undo()
 
     anyio.run(main)
 

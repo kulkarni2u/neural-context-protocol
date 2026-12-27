@@ -249,7 +249,7 @@ later hold or correction withdraws the turns made from it.
 - `sources_recorded: false` in the answer means that the turn is stored, but that
   guarded reads leave it out. That happens if `context_ids` is missing, or names a
   context this server process does not know: after a restart, after 6 hours, or
-  after 256 newer ones. A fetch from before that, which the turn does not name,
+  after 256 newer ones. The same if these contexts showed two versions of a chunk. A fetch from before that, which the turn does not name,
   cannot be noticed.
 - `ncp_record_memo` needs the `turn_id` of the posted turn it is about. Otherwise
   nothing is recorded (`"reason": "sources_unknown"`). The same if `chunk_ids`

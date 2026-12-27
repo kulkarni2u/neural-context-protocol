@@ -1406,7 +1406,7 @@ def make_handlers(
     if config is not None and config.knowledge.enabled:
         from ncp.integration import KnowledgeService
         from ncp.mcp.knowledge import (
-            ProtectedReads, memo_signature, new_context_id, refusing, without_other_chunks,
+            ProtectedReads, conflict, memo_signature, new_context_id, refusing, without_other_chunks,
         )
 
         protected = ProtectedReads(KnowledgeService(config, store), current_principal)
@@ -2788,7 +2788,7 @@ def make_handlers(
         if guard is not None and protected is not None:
             sources = protected.take(guard, args.get("context_ids"))
             if sources is not None:
-                sources = {**ref_sources, **sources}  # The oldest revision stays.
+                sources = None if conflict(sources, ref_sources) else {**sources, **ref_sources}
             readable = guard.store().readable_ids(retrieved_ids)
             if not readable.issuperset(retrieved_ids):
                 # It says that it rests on something it may not read (any more).

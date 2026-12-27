@@ -123,9 +123,9 @@ class ProtectedReads:
                 used.append(caller.crowded_out)
             sources: dict[str, str] = {}
             for context in used:
-                if context.sources is None:
-                    return None
-                _add(sources, context.sources)
+                if context.sources is None or conflict(sources, context.sources):
+                    return None  # Not known, or the turn saw two versions of a chunk.
+                sources |= context.sources
             return sources
 
     def _caller(self, guard: ReadGuard) -> _Caller:
@@ -264,11 +264,10 @@ def _merge(context: _Context, sources: Mapping[str, str] | None) -> None:
     if sources is None or context.sources is None:
         context.sources = None
     else:
-        _add(context.sources, sources)
+        # The oldest revision stays: if the text changed in between, both were shown.
+        context.sources = {**sources, **context.sources}
 
 
-def _add(sources: dict[str, str], more: Mapping[str, str]) -> dict[str, str]:
-    """The oldest revision stays: if the text changed in between, the turn saw both."""
-    for chunk_id, revision in more.items():
-        sources.setdefault(chunk_id, revision)
-    return sources
+def conflict(sources: Mapping[str, str], more: Mapping[str, str]) -> bool:
+    """Whether a chunk has different revisions in the two."""
+    return any(sources.get(chunk_id, revision) != revision for chunk_id, revision in more.items())

@@ -274,23 +274,26 @@ class ProtectedStore:
         return record
 
     def recent_turns(self, *, pipeline_id: str | None, limit: int = 20) -> list[TurnRecord]:
-        """``store.recent_turns``, oldest first; turns that may not be read do not use up ``limit``."""
+        """``store.recent_turns``, oldest first, without turns that may not be read.
+
+        Those do not use up ``limit``, but only the newest ``8 * limit`` turns,
+        and at least 64, are looked at.
+        """
         self._require_pipeline(pipeline_id)
-        asked = limit
-        verdicts: dict[str, bool] = {}
-        while True:
+        for asked in (limit, max(8 * limit, 64)):
             found: list[TurnRecord] = self._store.recent_turns(pipeline_id=self.guard.scope.pipeline_id, limit=asked)
-            new = [record for record in found if record.turn_id not in verdicts]
-            recorded = self._store.get_turn_sources([record.turn_id for record in new]) if new else {}
-            for record in reversed(new):  # the newest first
-                if sum(verdicts.values()) >= limit:
-                    break
-                verdicts[record.turn_id] = bool(recorded.get(record.turn_id)) and (
-                    self.resolve_recent_ref(_TURN_REF + record.turn_id) == record)
-            kept = [record for record in found if verdicts.get(record.turn_id)]
+            recorded = self._store.get_turn_sources([record.turn_id for record in found]) if found else {}
+            # All at once first, so that hidden turns cost little.
+            readable = self.guard.resolve({i for sources in recorded.values() for i in sources})
+            kept: list[TurnRecord] = []
+            for record in reversed(found):
+                sources = recorded.get(record.turn_id)
+                if len(kept) < limit and sources and _unchanged(sources, readable) and (
+                        self.resolve_recent_ref(_TURN_REF + record.turn_id) == record):
+                    kept.insert(0, record)
             if len(kept) >= limit or len(found) < asked:
-                return kept
-            asked *= 4
+                break
+        return kept
 
     def record_sources(self, turn_id: str, sources: Mapping[str, str], *, retrieved: Iterable[str] = (),
                        wrote: Iterable[str] = ()) -> bool:
@@ -347,11 +350,8 @@ class ProtectedStore:
     ) -> dict[str, VisibleRecord] | None:
         """All chunks these turns rest on; None if one is changed, outdated or hidden."""
         readable = self.guard.resolve({chunk_id for sources in recorded.values() for chunk_id in sources}, as_of)
-        for sources in recorded.values():
-            for chunk_id, revision in sources.items():
-                if (chunk_id not in readable or readable.records[chunk_id].stale
-                        or _revision(readable, chunk_id) != revision):
-                    return None
+        if not all(_unchanged(sources, readable) for sources in recorded.values()):
+            return None
         return dict(readable.records)
 
     # -- whispers --------------------------------------------------------
@@ -523,6 +523,12 @@ def _decode_sources(stored: object) -> dict[str, str] | None:
 
 def _digits(revision: str) -> str:
     return revision.rpartition("@")[2]
+
+
+def _unchanged(sources: Mapping[str, str], readable: Resolution) -> bool:
+    """Whether each source can be read in this revision, and was not superseded and did not expire."""
+    return all(chunk_id in readable and not readable.records[chunk_id].stale and _revision(readable, chunk_id) == revision
+               for chunk_id, revision in sources.items())
 
 
 def _revision(readable: Resolution, chunk_id: str) -> str:
