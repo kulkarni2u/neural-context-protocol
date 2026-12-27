@@ -21,6 +21,7 @@ import pytest
 import ncp.api as api
 from ncp.consistency import Assumption, Sidecar
 from ncp.consistency.errors import AccessDenied, ConsistencyError
+from ncp.consistency.sources import Sources
 from ncp.context_policy import AccessFilter
 from ncp.integration import ReadInterrupted, VisibilityUnavailable, checks
 from ncp.integration.reads import Emission, ShownParts
@@ -511,6 +512,30 @@ def test_the_age_of_a_source_includes_the_time_the_check_takes(deployment, monke
                 return real(*args, **kwargs)
 
             monkeypatch.setattr(type(emission._store), "basis_of", slowly)
+            with pytest.raises(ReadInterrupted):
+                emission.check()
+
+    anyio.run(main)
+
+
+def test_a_slow_answer_from_the_store_makes_a_source_older_not_younger(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            await d.do("alice", "register", TASK, [Assumption("f", "elsewhere", max_age_seconds=100)], d.clock.now() + 3600)
+            emission = _emission(d)
+            wall, late = time.time, [0.0]
+            monkeypatch.setattr(time, "time", lambda: wall() + late[0])
+            real = Sources.records
+
+            def slowly(*args: Any, **kwargs: Any) -> Any:
+                found = real(*args, **kwargs)
+                if "elsewhere" in found:
+                    late[0] += 101
+                    d.clock.advance(101)
+                return found
+
+            monkeypatch.setattr(Sources, "records", slowly)
             with pytest.raises(ReadInterrupted):
                 emission.check()
 

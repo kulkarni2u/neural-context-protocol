@@ -146,11 +146,12 @@ written by nobody.
 
 `Visibility(..., strict=True)`, or `strict_checks = true` in `[knowledge]`, goes
 back to reading each fact again whenever a rule asks for it. The rules are the
-same and it takes about twice the time or more. As it reads for longer, and some
-facts more than once, it can notice a store change from that time one piece
-earlier. Use it to compare, or to undo the
-change without changing the package. An older package refuses the unknown key
-`strict_checks`: remove it before you go back to one.
+same and it takes about twice the time or more, unless holds or contracts of the
+pipeline change during the check, when both are made. As it reads for longer,
+and some facts more than once, it can notice a store change from that time one
+piece earlier. Use it to compare, or to undo the change without changing the
+package. An older package refuses the unknown key `strict_checks`: remove it
+before you go back to one.
 
 Ontology enrichment is off under a guard: its statements are not checked
 against holds.

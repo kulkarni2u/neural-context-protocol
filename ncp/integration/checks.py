@@ -62,8 +62,8 @@ class FactsOnce(Sources):
     def records(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         wanted = list(ids)
         new = self._new("records", wanted)
+        self._loaded_at.update(dict.fromkeys(new, time.time()))  # before the store is asked: rather too old than too young
         self._records.update(super().records(new))
-        self._loaded_at.update(dict.fromkeys(new, time.time()))
         return {i: self._records[i] for i in wanted if i in self._records}
 
     def _read_at(self, chunk_id: str, now: float) -> float:

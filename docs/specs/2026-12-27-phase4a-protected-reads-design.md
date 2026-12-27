@@ -58,7 +58,8 @@ The rules are not written a second time. `ProtectedStore.basis_of`, `decide` and
   The age of a source counts from when it was loaded.
 - **Limit.** Everything committed before a check began is noticed by it. A store
   change committed after the batch in step 2 is noticed by the next check. The
-  strict path has the same window, but it is shorter for facts it reads twice.
+  strict path has the same window, but it is shorter for what it reads later or
+  more than once.
 - If the task is not plainly valid, the original `validate` runs, so that drift is
   recorded as a hold as before. The answer stops whatever that returns.
 - Any error stops the answer. There is no fallback to fewer checks.
@@ -82,7 +83,7 @@ an older package.
 | p95 between pieces: 10,000 dependencies, 1,000 holds, task, both backends | at least 50% lower than main; median of 5 or more paired runs |
 | Statements per piece on that workload | at least 50% fewer than 14 + 39 |
 | p95 without holds | at most 10% higher |
-| Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector |
+| Records, references and stop boundaries | the same as the strict path, on SQLite, sync and async pgvector, but for the limit above |
 | Interrupted answers | never finished, never memoized |
 
 ## Risks
@@ -91,6 +92,7 @@ an older package.
 |---|---|
 | A change is seen later than before | Every fact is read after the check starts, and holds and contracts twice; tests change something before and during a check. What remains is the limit above |
 | A dependency outside the visible context is missed | Task sources are loaded from the contract, not from the context; parity test |
+| Holds that change during every check cost more than before: this check and a strict one | At most one strict pass per check, no retry; it needs a new or lifted hold in the same pipeline within the same few milliseconds |
 | The two paths drift apart later | Shared rules; the parity test replays the same events through both |
 | Longer read transactions block writers | The transaction ends before the store is asked |
 
