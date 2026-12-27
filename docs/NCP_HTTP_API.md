@@ -964,6 +964,12 @@ sidecar's holds and switches off those that cannot be; see
 [Protected reads](./integration/README.md#a-whole-project). With it disabled
 (the default) `tools/list` and every tool response are unchanged.
 
+While it is enabled, `ncp_get_context` also returns a `context_id`, and three
+tools take one more argument: `ncp_post_turn` the `context_ids` the answer used,
+`ncp_record_memo` the `turn_id` it is about, `ncp_record_outcome` the
+`pipeline_id`. `ncp_post_turn` answers `sources_recorded`: if it is `false`, the
+turn is stored but never shown again.
+
 | Tool | Purpose |
 |------|---------|
 | `ncp_knowledge_status` | unresolved dependency changes in `pipeline_id`; with `task_id`, whether that task's registered assumptions still hold (`requires_revalidation`). Reviewers also get `open_holds` |

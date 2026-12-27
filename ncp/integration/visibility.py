@@ -341,12 +341,14 @@ class Visibility:
             frontier -= loaded
         return Facts(records, aliases, frozenset(loaded), held)
 
-    def validate(self, scope: Scope, task_id: str, revision: int | None = None) -> TaskValidation:
+    def validate(self, scope: Scope, task_id: str, revision: int | None = None, *,
+                 record: bool = True) -> TaskValidation:
         """Re-check every active contract this principal has for a task; the worst one counts.
 
         ``revision`` is the revision of the newest contract the caller holds;
         an older one is STALE. Drift found here is recorded as a hold on the
-        contract, as :meth:`ncp.consistency.Consistency.validate` does.
+        contract, as :meth:`ncp.consistency.Consistency.validate` does, unless
+        ``record`` is False.
         """
         require_token(task_id, "task_id")
         authorize(self.directory, scope)
@@ -355,7 +357,8 @@ class Visibility:
             active = contracts.active_for_task(task_id, scope)
             checks = [
                 contracts.validate(
-                    contract_id, current if revision is None or index < len(active) - 1 else revision, scope=scope)
+                    contract_id, current if revision is None or index < len(active) - 1 else revision, scope=scope,
+                    record=record)
                 for index, (contract_id, current) in enumerate(active)
             ]
         now = self.clock.now()
@@ -470,8 +473,8 @@ class ReadGuard:
 
         return load_findings(self)
 
-    def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
-        return self.visibility.validate(self.scope, task_id, revision)
+    def validate(self, task_id: str, revision: int | None = None, *, record: bool = True) -> TaskValidation:
+        return self.visibility.validate(self.scope, task_id, revision, record=record)
 
 
 class AsyncVisibility:

@@ -396,6 +396,15 @@ def problems(result: dict[str, Any]) -> list[str]:
         change = size["after_a_change"]
         if change["seen_by_the_next_status"] < change["changes"] or change["false_alarms_before"]:
             found.append(f"{where}: a change was reported wrongly")
+        if change["unresolved_impacts"] < change["changes"]:
+            found.append(f"{where}: ingesting a change recorded no impact")
+        # Controls: without the guard these happen. If they do not, the zeros above mean nothing.
+        if not size["bare_store_while_held"]["held_texts_in_output"]:
+            found.append(f"{where}: control failed, held text is not found without the guard either")
+        if not size["after_a_hold"]["stale_answers_without_guard"]:
+            found.append(f"{where}: control failed, no stale answer without the guard either")
+        if not all(measured["run"]["memo_hits"] for measured in size["arms"].values()):
+            found.append(f"{where}: control failed, no answer was reused from a memo")
     return found
 
 

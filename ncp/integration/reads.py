@@ -5,7 +5,8 @@ lookup and streaming. Each read it offers returns only what the guard's
 principal may read now; a store method that is not listed here does not exist
 on it, so a reader that starts using a new one fails instead of leaking.
 
-Writes go to the store unchanged. They follow NCP's own rules.
+Writes go to the store and follow NCP's own rules, except that a chunk the
+caller may not read does not make a new one a duplicate.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
 from ncp.integration.visibility import Resolution, VisibleRecord, intersect_filters
+from ncp.stores.consolidation import is_near_duplicate
 from ncp.stores.graph import parse_supersedes_ids
 from ncp.types import ChunkEdge, ConsciousBlock, SubconsciousChunk, TurnRecord, Whisper
 
@@ -29,11 +31,13 @@ if TYPE_CHECKING:
 
 # How many results a query asks for at most while it looks for ones to leave out.
 _MAX_PROBE = 1000
+# Similar chunks compared with one that was refused as a duplicate.
+_DUPLICATES = 20
 _TURN_REF = "r:sub/"
 
 _WRITES = frozenset({
     "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost",
-    "log_drift_history", "log_turn_record", "record_memo", "record_memo_hit", "record_memo_miss", "write",
+    "add_chunk_edges", "log_drift_history", "log_turn_record", "record_memo", "record_memo_hit", "record_memo_miss",
 })
 # Reads that name no chunk.
 _NEUTRAL = frozenset({"config", "get_pipeline_goal_versions", "retrieval_fallback_count", "retrieval_policy"})
@@ -222,6 +226,22 @@ class ProtectedStore:
         found: list[SubconsciousChunk] = self._store.get_chunks_by_ids(ids, as_of=as_of)
         readable = self.guard.resolve({i for c in found for i in (c.chunk_id, *chunk_references(c))}, as_of)
         return self._return(found, readable)
+
+    def write(self, chunk: SubconsciousChunk, **options: Any) -> bool:
+        """``store.write``, without treating the chunk as a duplicate of one the caller may not read.
+
+        Refusing it would drop new evidence in favour of a chunk nobody sees,
+        and tell the caller what a held text says.
+        """
+        if self._store.write(chunk, **options):
+            return True
+        corrected = parse_supersedes_ids(chunk.supersedes)
+        similar = self.query(chunk.content, k=_DUPLICATES, pipeline_id=chunk.pipeline_id, layer=chunk.layer)
+        if any(is_near_duplicate(chunk.content, c.content) for c in similar
+               if c.zone == chunk.zone and c.chunk_id not in (chunk.chunk_id, *corrected)):
+            return False
+        written: bool = self._store.write(chunk, **{**options, "allow_duplicate": True})
+        return written
 
     def get_chunk_edges(self, chunk_ids: Sequence[str], *, limit: int | None = 200, **options: Any) -> list[ChunkEdge]:
         """``store.get_chunk_edges``; edges that may not be read do not use up ``limit``."""

@@ -27,8 +27,9 @@ from ncp.consistency import Assumption
 from ncp.consistency.impact import WalkLimits
 from ncp.integration import AsyncVisibility, KnowledgeService, service
 from ncp.integration.service import MAX_BYTES, knowledge_directory
-from ncp.principals import hash_token
+from ncp.principals import AuthorizationError, hash_token
 from ncp.stores.factory import create_store
+from ncp.types import TaskRecord
 
 from conftest import DSN, PIPE, REDIS_URL
 from test_visibility import _bind, _merge
@@ -67,17 +68,22 @@ class Server:
         self.tools = {str(t["name"]) for t in server.tools_for_config(self.config)}
         self.handlers = server.handlers_for_tools(
             server.make_handlers(self.store, config=self.config), server.tools_for_config(self.config))
+        self.contexts: list[str] = []
 
     async def __call__(self, tool: str, **args: Any) -> Any:
         return await anyio.to_thread.run_sync(self.handlers[tool], args)
 
     async def context(self, **args: Any) -> dict[str, Any]:
-        return await self("ncp_get_context", **{**ASK, "k": 4, "diversity_limit": 9, **args})
+        found = await self("ncp_get_context", **{**ASK, "k": 4, "diversity_limit": 9, **args})
+        self.contexts.append(found["context_id"])
+        return found
 
     async def post(self, turn_id: str, **args: Any) -> dict[str, Any]:
+        """A turn that names the contexts since the last one, like a host that follows the tool description."""
+        named, self.contexts = self.contexts, []
         return await self("ncp_post_turn", **{
             **ASK, "turn_id": turn_id, "result_summary": f"RESULT of {turn_id}", "ack_whisper_ids": [],
-            "retrieved_chunk_ids": [], **args})
+            "retrieved_chunk_ids": [], "context_ids": named, **args})
 
 
 def _cli(d: Any, *args: str, stdin: str | None = None) -> tuple[int, Any]:
@@ -366,7 +372,8 @@ def test_existing_tools_agree_about_a_hold(deployment, kind) -> None:
                 return json.dumps(shown)
 
             await mcp.context()
-            assert (await mcp("ncp_record_memo", task="t", context="c", pipeline_id=PIPE,
+            await mcp.post("t1")
+            assert (await mcp("ncp_record_memo", task="t", context="c", pipeline_id=PIPE, turn_id="t1",
                               result_summary="MEMOIZED"))["recorded"]
             free = await everything()
             assert "SECRET" in free and "MEMOIZED" in free and "secret" in free
@@ -404,7 +411,7 @@ def test_a_turn_rests_on_all_the_server_showed(deployment, kind) -> None:
             assert not await shown("nothing_read"), "what it rests on is not known"
 
             # Shown by a fetch only, after a context without it.
-            await mcp.context(k=1)
+            assert "secret" not in (await mcp.context(k=1, task="brokers"))["retrieved_chunk_ids"]
             await mcp("ncp_fetch", query="SECRET 250 kafka partitions", k=4, pipeline_id=PIPE, agent_id="alice")
             await mcp.post("fetched")
             assert "secret" in (await d.raw("get_turn_sources", ["fetched"]))["fetched"]
@@ -412,14 +419,105 @@ def test_a_turn_rests_on_all_the_server_showed(deployment, kind) -> None:
             # A server that did not show the context does not pretend to know it.
             await mcp.context()
             other = Server(d)
-            await other("ncp_fetch", query="kafka", pipeline_id=PIPE, agent_id="alice")
-            await other.post("restarted", retrieved_chunk_ids=["open"])
+            await other.context()
+            before_and_after = [*mcp.contexts, *other.contexts]
+            assert not (await other.post("restarted", context_ids=before_and_after))["sources_recorded"]
             assert not await shown("restarted", other)
+            assert not (await other.post("unnamed", context_ids=None, retrieved_chunk_ids=["open"]))["sources_recorded"]
+            with pytest.raises(ValueError):
+                await other.post("t", context_ids="ctx_1")
 
             await d.quarantine("secret")
             assert not await shown("t1") and not await shown("fetched")
 
     anyio.run(main)
+
+
+def test_overlapping_turns_keep_their_own_sources(deployment, kind) -> None:
+    """Two workers of one principal: neither loses what it was shown when the other posts."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+
+            async def rests_on(turn_id: str, *context_ids: str) -> set[str]:
+                assert (await mcp.post(turn_id, context_ids=list(context_ids)))["sources_recorded"]
+                return set((await d.raw("get_turn_sources", [turn_id]))[turn_id])
+
+            await mcp.context()
+            await mcp.post("earlier")
+            only_open = {"k": 1, "task": "brokers", "recent": []}
+            # Shown to the first worker through an earlier turn, not as a chunk.
+            first = await mcp.context(**{**only_open, "k": 2, "recent": ["r:sub/earlier"]})
+            assert "RESULT of earlier" in first["context"] and "secret" not in first["retrieved_chunk_ids"]
+            second = await mcp.context(**only_open)
+            assert "secret" in await rests_on("by_second", second["context_id"])
+            third = await mcp.context(**only_open)
+            assert "secret" in await rests_on("by_first", first["context_id"])
+            assert await rests_on("by_third", third["context_id"]) == {"open"}, "nothing else is open any more"
+            # Still in the caller's transcript, so it names it again.
+            fourth = await mcp.context(**only_open)
+            assert "secret" in await rests_on("by_fourth", first["context_id"], fourth["context_id"])
+
+            # Shown between two turns: belongs to the next one.
+            await mcp("ncp_recall", query="kafka partitions SECRET 250", k=8, pipeline_id=PIPE)
+            fifth = await mcp.context(**only_open)
+            assert "secret" in await rests_on("by_fifth", fifth["context_id"])
+
+            # A delta would leave out what earlier contexts showed.
+            await mcp.context(session_id="s", recent=[])
+            again = await mcp.context(session_id="s", recent=[], delta=True)
+            assert "seen:1" not in again["context"] and again["telemetry"]["delta"]["reason"] == "protected_mode"
+
+    anyio.run(main)
+
+
+def test_a_turn_that_names_what_it_may_not_read_is_not_shown(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            shown = await mcp.context(k=1, task="brokers")
+            await d.quarantine("secret")
+            posted = await mcp.post("t1", retrieved_chunk_ids=[*shown["retrieved_chunk_ids"], "secret"])
+            assert posted["posted"] and not posted["sources_recorded"]
+            with d.store._connect() as connection:
+                linked = {row[0] for row in connection.execute(
+                    "SELECT chunk_id FROM turn_chunks WHERE turn_id = 't1' AND relation = 'retrieved'")}
+            assert linked == {"open"}, "an outcome of this turn must not credit what it could not read"
+            shown_again = await mcp.context(recent=["r:sub/t1"])
+            assert "RESULT of t1" not in shown_again["context"]
+
+    anyio.run(main)
+
+
+def test_forgotten_contexts_do_not_count(monkeypatch) -> None:
+    import ncp.mcp.knowledge as knowledge
+
+    class Guard:
+        class scope:  # noqa: N801
+            principal, pipeline_id = "alice", PIPE
+
+    guard: Any = Guard()
+    reads = knowledge.ProtectedReads(None, lambda: None)  # type: ignore[arg-type]
+    now = [1000.0]
+    monkeypatch.setattr(knowledge.time, "monotonic", lambda: now[0])
+    for n in range(knowledge._MAX_CONTEXTS + 1):
+        reads.show_context(guard, f"c{n}", {f"x{n}": "1"})
+    assert reads.take(guard, ["c0"]) is None, "too long ago to be known"
+    assert len(reads.take(guard, ["c1"]) or {}) == knowledge._MAX_CONTEXTS
+    reads.show_context(guard, "broken", {"y": "1"})
+    reads.show_context(guard, "broken", None)
+    assert reads.take(guard, ["c2"]) is None, "one open context could not be tracked"
+    now[0] += knowledge._CONTEXT_SECONDS + 1
+    assert reads.take(guard, ["c3"]) is None
+    reads.show(guard, {"loose": "1"})
+    reads.show_context(guard, "new", {"loose": "2", "z": "1"})
+    assert reads.take(guard, ["new"]) == {"loose": "1", "z": "1"}, "the oldest revision"
+    reads.show(guard, {"after": "1"})
+    assert "after" in (reads.take(guard, ["new"]) or {}), "a second turn from the same context, with a fetch between"
 
 
 def test_memos_over_mcp(deployment, kind) -> None:
@@ -429,24 +527,36 @@ def test_memos_over_mcp(deployment, kind) -> None:
             await _knowledge(d)
             mcp = Server(d)
             key = {"task": "t", "context": "c", "pipeline_id": PIPE}
-            assert await mcp("ncp_record_memo", **key, result_summary="x") | {"signature": ""} == {
-                "recorded": False, "signature": "", "reason": "sources_unknown"}
-            assert not (await mcp("ncp_record_memo", **key, result_summary="x", chunk_ids=["open"]))["recorded"], (
-                "one source is named, but not known to be all")
+            refused = {"recorded": False, "signature": "", "reason": "sources_unknown"}
+            only_open = {"k": 1, "task": "brokers", "recent": []}
             await mcp.context()
             await mcp.post("t1")
-            recorded = await mcp("ncp_record_memo", **key, result_summary="MEMO")
-            assert recorded["recorded"], "about the turn just posted"
+            await mcp.context(**only_open)
+            await mcp.post("t2")
+            await mcp.post("hidden")
+            for named in ({}, {"turn_id": "unknown"}, {"turn_id": "hidden"}, {"chunk_ids": ["open"]}):
+                assert await mcp("ncp_record_memo", **key, result_summary="x", **named) | {"signature": ""} == refused
+            # About the first of two turns, although another one was posted since.
+            recorded = await mcp("ncp_record_memo", **key, result_summary="MEMO", turn_id="t1")
+            assert recorded["recorded"]
             by_signature = await mcp("ncp_lookup_memo", signature=recorded["signature"], pipeline_id=PIPE)
-            assert by_signature["found"] and (await mcp("ncp_lookup_memo", **key))["found"]
-            assert (await mcp("ncp_verify_memo", **key, outcome=1.0))["verified"]
+            assert by_signature["found"] and by_signature["memo"]["signature"] == recorded["signature"]
+            assert (await mcp("ncp_lookup_memo", **key))["found"]
+            with pytest.raises(ValueError, match="must not start"):
+                await mcp.post("memo:" + recorded["signature"])
+            with pytest.raises(AuthorizationError, match="verify"):
+                await mcp("ncp_verify_memo", **key, outcome=1.0)
 
-            token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, "bob"))
-            try:
-                assert not (await mcp("ncp_lookup_memo", **key))["found"], "somebody else's"
-                assert not (await mcp("ncp_verify_memo", **key))["verified"]
-            finally:
-                server._CURRENT_PRINCIPAL.reset(token)
+            for name in ("bob", "rita"):
+                token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, name))
+                try:
+                    assert not (await mcp("ncp_lookup_memo", **key))["found"], "somebody else's"
+                    assert await mcp("ncp_record_memo", **key, result_summary="x", turn_id="t1") | {
+                        "signature": ""} == refused
+                    if name == "rita":
+                        assert not (await mcp("ncp_verify_memo", **key))["verified"]
+                finally:
+                    server._CURRENT_PRINCIPAL.reset(token)
 
             await d.write("secret", "kafka partitions are CORRECTED 500", conditions=["key:kafka.partitions"])
             assert not (await mcp("ncp_lookup_memo", **key))["found"], "made from the old text"
@@ -461,8 +571,12 @@ def test_waiting_for_whispers_does_not_announce_hidden_ones(deployment, kind) ->
             await _knowledge(d)
             mcp = Server(d)
             for ref in ("secret", "open"):
-                await mcp("ncp_emit_whisper", **{"from": "bob"}, target="alice", type="nudge", payload=f"about {ref}",
-                          confidence=0.9, pipeline_id=PIPE, ref=ref)
+                token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, "bob"))
+                try:
+                    await mcp("ncp_emit_whisper", **{"from": "bob"}, target="alice", type="nudge",
+                              payload=f"about {ref}", confidence=0.9, pipeline_id=PIPE, ref=ref)
+                finally:
+                    server._CURRENT_PRINCIPAL.reset(token)
 
             async def waiting() -> int:
                 found = await mcp("ncp_wait_whispers", agent_id="alice", pipeline_id=PIPE, timeout_seconds=0)
@@ -485,20 +599,156 @@ def test_a_caller_cannot_be_somebody_else(deployment) -> None:
             _configure(d)
             await _knowledge(d)
             mcp = Server(d)
+            note = {"content": "a new note", "src": "agent_inferred", "layer": "semantic", "pipeline_id": PIPE}
+            whisper = {"from": "alice", "target": "rita", "type": "nudge", "payload": "p", "confidence": 0.9,
+                       "pipeline_id": PIPE}
             for fields in ({"agent_id": "bob"}, {"pipeline_id": "elsewhere"}, {"pipeline_id": None}):
-                with pytest.raises(ValueError):
+                with pytest.raises((ValueError, AuthorizationError)):
                     await mcp.context(**fields)
-                with pytest.raises(ValueError):
+                with pytest.raises((ValueError, AuthorizationError)):
                     await mcp.post("t", **fields)
+            for tool, good, bad in (
+                ("ncp_write_memory", note, {"written_by": "bob"}),
+                ("ncp_write_memory", note, {"src": "user_verified"}),
+                ("ncp_write_memory", note, {"pipeline_id": "elsewhere"}),
+                ("ncp_write_memory", note, {"scope": "global"}),
+                ("ncp_emit_whisper", whisper, {"from": "bob"}),
+                ("ncp_emit_whisper", whisper, {"pipeline_id": "elsewhere"}),
+                ("ncp_remember", {"content": "Something new.", "pipeline_id": PIPE}, {"written_by": "bob"}),
+                ("ncp_record_outcome", {"success": True, "pipeline_id": PIPE, "chunk_ids": ["open"]}, {}),
+            ):
+                with pytest.raises((ValueError, AuthorizationError)):
+                    await mcp(tool, **{**good, **bad})
+                if bad:
+                    await mcp(tool, **good)
+            assert (await d.raw("list_chunks", pipeline_id="elsewhere", limit=10))["chunks"] == []
+            assert {c["written_by"] for c in (await d.raw("list_chunks", pipeline_id=PIPE, limit=50))["chunks"]} == {
+                "seed", "alice"}, "an omitted author is the caller"
+
+    anyio.run(main)
+
+
+def _raised(call: Any) -> Any:
+    async def run(*args: Any, **kwargs: Any) -> str:
+        try:
+            return json.dumps(await call(*args, **kwargs))
+        except (ValueError, AuthorizationError) as exc:
+            return f"{type(exc).__name__}: {exc}"
+
+    return run
+
+
+def test_writes_do_not_tell_a_hidden_chunk_from_none(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d, extra='[principals.judge]\ntoken_sha256 = "%s"\nagent_id = "judge"\npipelines = ["%s"]\n'
+                                'capabilities = ["record_outcome"]\n' % (hash_token("tok-judge"), PIPE))
+            await _knowledge(d)
+            await d.write("mine", "a claim that ALICE made", written_by="alice")
+            await d.write("foreign", "SECRET of another pipeline", pipeline_id="elsewhere")
             await d.quarantine("secret")
-            with pytest.raises(ValueError, match="not a stored chunk"):
-                await mcp.post("t", result_ref="secret", result_summary="s")
-            written = await mcp("ncp_write_memory", content="secret was wrong", src="agent_inferred", layer="semantic",
-                                written_by="alice", pipeline_id=PIPE, supersedes="secret")
-            assert written["written"] and "secret" not in json.dumps(written)
-            assert "superseded" not in written, "whether the named chunk exists"
+            await d.quarantine("mine")
+            mcp = Server(d)
+            note = {"content": "a note on something else", "src": "agent_inferred", "layer": "semantic",
+                    "pipeline_id": PIPE}
+            answers = _raised(mcp)
+            for hidden in ("secret", "mine", "foreign"):
+                for tool, args in (
+                    ("ncp_write_memory", lambda i: {**note, "supersedes": i}),
+                    ("ncp_write_memory", lambda i: {**note, "edges": [{"dst": i, "type": "contradicts"}]}),
+                    ("ncp_emit_whisper", lambda i: {"from": "alice", "target": "rita", "type": "dissent", "ref": i,
+                                                    "payload": "p", "confidence": 0.9, "pipeline_id": PIPE}),
+                    ("ncp_record_outcome", lambda i: {"success": True, "chunk_ids": [i], "pipeline_id": PIPE}),
+                ):
+                    token = server._CURRENT_PRINCIPAL.set(
+                        mcp_principal(mcp, "judge" if tool == "ncp_record_outcome" else "alice"))
+                    try:
+                        found, unknown = await answers(tool, **args(hidden)), await answers(tool, **args("nobody"))
+                    finally:
+                        server._CURRENT_PRINCIPAL.reset(token)
+                    assert found.replace(hidden, "nobody") == unknown and "Error" in unknown, (tool, hidden)
+                # An id is taken or not; whose it is, where it is and what it says is not told.
+                taken = [await answers("ncp_write_memory", **note, chunk_id=hidden),
+                         await _raised(mcp.post)("t", memory_chunks=[{**note, "chunk_id": hidden}])]
+                assert taken == ["ValueError: chunk_id is not available"] * 2
+                with pytest.raises(ValueError, match="not a stored chunk"):
+                    await mcp.post("t", result_ref=hidden, result_summary="s")
+            assert "250" in (await d.raw("get_chunk_records_by_ids", ["secret"]))["secret"]["chunk"].content
+            assert "written by 'seed'" in await answers("ncp_write_memory", **note, chunk_id="open")
+
+            # A turn of somebody else is not replaced, and stays as unknown as it was.
+            token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, "bob"))
+            try:
+                await mcp.post("bobs", agent_id="bob")
+            finally:
+                server._CURRENT_PRINCIPAL.reset(token)
+            with pytest.raises(ValueError, match="^turn_id is not available$"):
+                await mcp.post("bobs")
+
+            # A near copy of a held text is new evidence, not a duplicate. One of a readable text still is.
+            copy = {**note, "content": "kafka partitions are SECRET 250"}
+            assert (await mcp("ncp_write_memory", **copy, chunk_id="again"))["written"]
+            assert not (await mcp("ncp_write_memory", **copy))["written"]
+            posted = await mcp.post("t2", memory_chunks=[{**note, "content": "a claim that ALICE made"}])
+            assert "suppressed_chunk_ids" not in posted
             large = await mcp.post("large", result_full="y" * 30000)
             assert "raw_ref" not in large, "no unguarded copy of a long answer"
+
+    anyio.run(main)
+
+
+def test_notes_are_not_carried_over(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            await mcp.context()
+            await mcp.post("t1", failed=["partitions=SECRET_250"], tried=["SECRET_250"])
+            await d.quarantine("secret")
+            assert "SECRET" not in (await mcp.context())["context"]
+            assert "SECRET" in (await mcp.context(failed=["SECRET"]))["context"], "what the caller says itself"
+
+    anyio.run(main)
+
+
+def test_drift_is_computed_from_readable_turns(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _configure(d, extra="[drift]\ndrift_computed_enabled = true\n")
+            await _knowledge(d)
+            mcp = Server(d)
+            none = (await mcp.context(recent=[]))["drift"]
+            await mcp.post("t1", task="bake_bread")
+            assert (await mcp.context(recent=[]))["drift"] != none
+            await d.quarantine("secret")
+            assert (await mcp.context(recent=[]))["drift"] | {"self_reported": None} == none | {"self_reported": None}
+
+    anyio.run(main)
+
+
+def test_no_tool_runs_without_the_sidecar(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _configure(d)
+            await _knowledge(d)
+            mcp = Server(d)
+            arguments = {
+                "ncp_get_context": ASK, "ncp_post_turn": {**ASK, "result_summary": "x"},
+                "ncp_write_memory": {"content": "x", "layer": "semantic", "src": "agent_inferred"},
+                "ncp_emit_whisper": {"from": "alice", "target": "bob", "type": "nudge", "payload": "p", "confidence": 1},
+                "ncp_wait_whispers": {"agent_id": "alice", "timeout_seconds": 0}, "ncp_fetch": {"query": "x"},
+                "ncp_record_outcome": {"success": True, "chunk_ids": ["open"]}, "ncp_remember": {"content": "x"},
+                "ncp_recall": {"query": "x"}, "ncp_lookup_memo": {"task": "t"},
+                "ncp_record_memo": {"task": "t"}, "ncp_verify_memo": {"task": "t"},
+            }
+            assert arguments.keys() == server.PROTECTED_TOOL_NAMES
+            os.rename(d.state.path, d.project / "away.db")
+            for tool, args in arguments.items():
+                with pytest.raises(ValueError, match="^visibility_unavailable$"):
+                    await mcp(tool, **{**args, "pipeline_id": PIPE})
+            os.rename(d.project / "away.db", d.state.path)
+            assert (await mcp("ncp_wait_whispers", agent_id="alice", pipeline_id=PIPE, timeout_seconds=0))["ready"] is False
 
     anyio.run(main)
 
@@ -528,13 +778,34 @@ def test_http_routes_and_principals(deployment) -> None:
                     for name, holds in (("alice", False), ("rita", True), ("admin", True)):
                         text = call(f"tok-{name}", "ncp_knowledge_status", pipeline_id=PIPE).text
                         assert "unresolved_impacts" in text and ("open_holds" in text) is holds, name
-                    assert "error" in call("tok-alice", "ncp_knowledge_status", pipeline_id="elsewhere").json()
+                    refused = call("tok-alice", "ncp_knowledge_status", pipeline_id="elsewhere").json()["result"]
+                    assert json.loads(refused["content"][0]["text"]) == {"available": False, "error": "access_denied"}
                     text = call("tok-alice", "ncp_get_context", **ASK).text
                     assert "OPENLY" in text and "SECRET" not in text
                     for path in ("/api/overview", "/api/chunks", "/api/turns"):
                         got = httpx.get(f"http://127.0.0.1:{http.server_port}{path}",
                                         headers={"Authorization": "Bearer tok-admin"})
                         assert got.status_code == 404, path
+                    alice = {"Authorization": "Bearer tok-alice"}
+                    with httpx.stream("GET", f"http://127.0.0.1:{http.server_port}/events?agent_id=alice&pipeline_id={PIPE}",
+                                      headers=alice, timeout=5) as events:
+                        assert events.status_code == 404
+                    assert httpx.post(f"http://127.0.0.1:{http.server_port}/skills", headers=alice, json={}).status_code == 404
+                    text = call("tok-alice", "ncp_write_memory", content="x", src="agent_inferred", layer="semantic",
+                                chunk_id="secret", pipeline_id=PIPE).text
+                    assert "not available" in text and "seed" not in text
+
+                    # A new token or grant counts for the next request, for writes as well.
+                    path = d.project / ".ncp" / "config.toml"
+                    before = path.read_text()
+                    path.write_text(before.replace(hash_token("tok-alice"), hash_token("tok-new")))
+                    write = {"content": "one more", "src": "agent_inferred", "layer": "semantic", "pipeline_id": PIPE}
+                    assert call("tok-alice", "ncp_write_memory", **write).status_code == 401
+                    assert '\\"written\\": true' in call("tok-new", "ncp_write_memory", **write).text
+                    path.write_text("not toml")
+                    assert call("tok-new", "ncp_write_memory", **write).status_code == 401
+                    path.write_text(before)
+                    assert call("tok-alice", "ncp_knowledge_status", pipeline_id=PIPE).status_code == 200
 
                 await anyio.to_thread.run_sync(everything)
             finally:
@@ -565,9 +836,50 @@ def test_an_unfinished_walk_is_reported_until_it_is_resumed(deployment, kind) ->
             status = await mcp("ncp_knowledge_status", pipeline_id=PIPE, task_id="size")
             assert not status["complete"] and status["requires_revalidation"]
             assert not (await mcp("ncp_knowledge_debt", pipeline_id=PIPE))["complete"]
+            ask = {"pipeline_id": PIPE, "requirements": REQUIREMENTS}
+            assert not (await mcp("ncp_knowledge_coverage", **ask))["complete"]
             await d.do("alice", "resume", "change-1")
             status = await mcp("ncp_knowledge_status", pipeline_id=PIPE, task_id="size")
             assert status["complete"] and status["requires_revalidation"] and status["unresolved_impacts"] >= 1
+            assert (await mcp("ncp_knowledge_coverage", **ask))["complete"]
+
+    anyio.run(main)
+
+
+def test_status_changes_nothing_and_is_bounded(deployment, kind) -> None:
+    """Also for a change nobody has ingested: asking twice gives the same answer."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _configure(d)
+            await _knowledge(d)
+            keys = [f"{n:03}" + "k" * 200 for n in range(150)]
+            await d.do("alice", "register", "size", [Assumption(k, "secret") for k in keys], d.clock.now() + 3600)
+            await d.write("secret", "kafka partitions are 500", conditions=["key:kafka.partitions"])
+            mcp = Server(d)
+            first, second = [_timeless(await mcp("ncp_knowledge_status", pipeline_id=PIPE, task_id="size"))
+                             for _ in range(2)]
+            assert first == second and first["requires_revalidation"] and first["unresolved_impacts"] == 0
+            assert first["truncated"] and first["task"]["warning_count"] == 150
+            assert len(json.dumps(first)) < MAX_BYTES
+            guard = KnowledgeService(mcp.config, mcp.store).guard(PIPE, "alice")
+            validation = await anyio.to_thread.run_sync(guard.validate, "size")
+            assert validation.requires_revalidation
+            after = await mcp("ncp_knowledge_status", pipeline_id=PIPE, task_id="size")
+            assert after["unresolved_impacts"] == 1, "running the task records it"
+
+    anyio.run(main)
+
+
+def test_debt_is_not_complete_without_all_tasks(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _configure(d)
+            await _knowledge(d)
+            assert (await _python(d, "alice", service.debt))["complete"]
+            for n in range(60):
+                await d.raw("create_task", TaskRecord(pipeline_id=PIPE, slot="s", title=f"task {n}", created_by="alice"))
+            found = await _python(d, "alice", service.debt)
+            assert not found["complete"] and found["incomplete_coverage_count"]
 
     anyio.run(main)
 

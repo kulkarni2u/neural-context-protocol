@@ -203,15 +203,17 @@ access filters or the sidecar apply from the next request.
 All three give the same JSON:
 
 - `complete: false` means that something may be missing: an impact walk is not
-  finished, or there are more than 1,000 readable chunks. A report never
-  presents that as "nothing found".
+  finished, there are more than 1,000 readable chunks, or `debt` could not read
+  all tasks. A report never presents that as "nothing found".
 - Entries are in a fixed order. At most 100 requirements or issues and about
   16 KiB are returned; `truncated` says that there are more.
 - If protected knowledge cannot be checked, the answer is
   `{"available": false, "error": "visibility_unavailable"}` (or `access_denied`,
   `read_interrupted`). Do not read it as "nothing is held". The CLI exits with 1;
   with 2 for invalid input or if `[knowledge]` is not enabled.
-- They only read. Quarantine, release and merge approvals stay with
+- They only read. A changed source that nobody ingested shows as
+  `requires_revalidation`, but `status` does not record it; running the task or
+  ingesting the change does. Quarantine, release and merge approvals stay with
   `ncp.consistency` and its reviewers.
 
 The MCP tools are listed in the `standard` and `full` profiles.
@@ -220,22 +222,49 @@ The MCP tools are listed in the `standard` and `full` profiles.
 
 `ncp_get_context`, `ncp_fetch`, `ncp_recall`, `ncp_wait_whispers`,
 `ncp_post_turn`, `ncp_record_outcome`, the memo tools, `ncp_write_memory`,
-`ncp_remember` and `ncp_emit_whisper` keep their names, arguments and profiles.
-They read as the authenticated principal (over stdio: the configured one),
-whose agent and pipeline the arguments have to name. All other tools and the
-`/api/*` routes read the bare store and are switched off, and so are
-`ncp handoff` and other code that assembles context without a guard. `stream`
-in `ncp_get_context` is ignored.
+`ncp_remember` and `ncp_emit_whisper` keep their names and profiles. All other
+tools, `/api/*`, `/events` and `POST /skills` use the bare store and are switched
+off, and so are `ncp handoff` and other code that assembles context without a
+guard. `stream` and `delta` in `ncp_get_context` are ignored.
 
-- The server remembers what it showed each principal in a pipeline since its
-  last `ncp_post_turn`, and records all of it with the turn or memo, whatever
-  the caller names. Turns of one principal in one pipeline that overlap share
-  that list. Use one principal per concurrent worker.
-- A turn posted without an `ncp_get_context` from the same server process, for
-  example after a restart, is stored, but guarded reads do not show it. A memo
-  is then not recorded (`"reason": "sources_unknown"`).
-- An answer that is longer than `result_full` may be is cut without keeping the
-  original in raw chunks.
+**Who is calling.** Reads and writes are made as the authenticated principal, over
+stdio as the configured one. The agent and pipeline in the arguments have to be
+its own, and `pipeline_id` is required. Capabilities apply on stdio too:
+`verify` for `ncp_verify_memo` and `src: user_verified`, `record_outcome` for
+`ncp_record_outcome`. Tokens, grants and the sidecar are checked on each call. If
+the sidecar cannot be read, writes are refused as well.
+
+**What a turn rests on.** The server records what it showed, by context, so that a
+later hold or correction withdraws the turns made from it.
+
+- `ncp_get_context` returns a `context_id`. Pass the ids to `ncp_post_turn` as
+  `context_ids`: every context the answer uses, earlier ones that are still in
+  the agent's transcript included.
+- The turn is recorded with everything these contexts showed, and with
+  everything else the principal has open in that pipeline. Naming too few
+  contexts of overlapping turns therefore loses nothing, but a turn may depend on
+  more than it used. Use one principal per concurrent worker to avoid that.
+- `sources_recorded: false` in the answer means that the turn is stored, but that
+  guarded reads leave it out. That happens if `context_ids` is missing, or names a
+  context this server process does not know: after a restart, after 6 hours, or
+  after 64 newer ones.
+- `ncp_record_memo` needs the `turn_id` of the posted turn it is about. Otherwise
+  nothing is recorded (`"reason": "sources_unknown"`). Memos belong to one
+  principal, so only a principal with `verify` can verify its own; others reuse
+  theirs only with `[memoization] allow_unverified = true`.
+
+**What a write tells.** `supersedes`, `contradicts` edges, the `ref` of a dissent
+and `chunk_ids` of an outcome must be readable; a held chunk, one of another
+pipeline and an unknown one get the same refusal. A new chunk is not dropped as a
+duplicate of one the caller cannot read. If a chosen `chunk_id` or `turn_id` is
+taken by something the caller may not read or change, the answer is only that it is not
+available. This does tell that the id exists, so do not put anything
+confidential into ids. `ncp_record_outcome` needs `pipeline_id` and `chunk_ids`,
+and does not take a `decision_id`. `tried` and `failed` notes are not carried over
+from earlier turns, because they are free text.
+
+An answer that is longer than `result_full` may be is cut without keeping the
+original in raw chunks.
 
 The other CLI commands are operator tools on the bare store. Do not give them,
 or the store's credentials, to an agent.
@@ -249,8 +278,9 @@ and no empty sidecar is created. The file is checked on each read, so reads
 work again once it is back.
 
 A sidecar that is older than one the process has already read is refused, since
-it would lift the holds placed in between. A new process cannot tell: after you
-restore a backup, place the later holds again before protected work resumes.
+it would lift the holds placed in between. A new process cannot tell, and each
+`ncp knowledge` command is one: after you restore a backup, place the later
+holds again before protected work resumes.
 
 The binding names the store by its connection target, so the DSN must contain
 the host and the database name. It is a row in the sidecar's audit trail, not a new schema version. An
@@ -265,7 +295,7 @@ older NCP version can still open the file.
 | `get_context`, `run`, `stream`, `Assembler(guard=...)`, `ReadGuard.store()`, the memos they use | with `guard=` |
 | `missed`, `AccessCheckedCache`, `recheck_access_before_export`, `rank_issues(findings=...)` | with `guard=` or its findings |
 | `ncp knowledge`, `ncp_knowledge_*`, and the MCP tools listed [above](#the-existing-mcp-tools) | with `[knowledge]` enabled |
-| other MCP tools, `/api/*`, ontology, `ncp handoff` | switched off with `[knowledge]` enabled, otherwise not guarded |
+| other MCP tools, `/api/*`, `/events`, `POST /skills`, ontology, `ncp handoff` | switched off with `[knowledge]` enabled, otherwise not guarded |
 | other CLI commands, `assess_support(store=...)`, `coverage(store=...)` | no |
 
 - A hold belongs to one principal scope and pipeline. A global chunk held in one

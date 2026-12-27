@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
@@ -27,8 +27,11 @@ from ncp.insights.coverage import coverage as assess_coverage
 from ncp.insights.debt import rank_issues
 from ncp.integration.analysis import analyze
 from ncp.integration.binding import bind_sidecar
+from ncp.integration.findings import Findings
 from ncp.integration.reads import ReadInterrupted
 from ncp.integration.visibility import ReadGuard, Visibility, VisibilityUnavailable
+
+_T = TypeVar("_T")
 
 MAX_REQUIREMENTS = 100
 MAX_ISSUES = 100
@@ -36,6 +39,7 @@ MAX_ISSUES = 100
 MAX_CHUNKS = 1000
 MAX_BYTES = 16_384
 _MAX_IDS = 10
+_MAX_WARNINGS = 20
 _NO_FILTERS = "none"
 
 
@@ -49,23 +53,29 @@ def status(*, guard: ReadGuard, task_id: str | None = None) -> dict[str, Any]:
     missing, whether or not there are any.
     """
     grant = authorize(guard.visibility.directory, guard.scope)
+    # A report changes nothing: what it finds changed is recorded when the change is ingested or the task runs.
+    validation = None if task_id is None else guard.validate(task_id, record=False)
     findings = guard.findings()
     kinds = [item.kind for item in findings.items]
     report: dict[str, Any] = {
         "pipeline_id": guard.scope.pipeline_id,
         "as_of": _iso(guard.visibility.clock.now()),
         "complete": findings.walks_complete,
+        "truncated": False,
         "unresolved_impacts": kinds.count("unresolved_impact"),
         "requires_revalidation": False,
     }
     if grant.is_reviewer:
         report["open_holds"] = kinds.count("open_hold")
-    if task_id is not None:
-        validation = guard.validate(task_id)
-        report["task"] = validation.to_dict()
-        report["task"]["checked_at"] = _iso(validation.checked_at)
+    if validation is not None:
+        task = validation.to_dict()
+        report["task"] = {
+            **task, "checked_at": _iso(validation.checked_at),
+            "warning_count": len(task["warnings"]), "warnings": task["warnings"][:_MAX_WARNINGS],
+        }
+        report["truncated"] = len(task["warnings"]) > _MAX_WARNINGS
         report["requires_revalidation"] = validation.requires_revalidation
-    return _bounded(report)
+    return report
 
 
 def coverage(
@@ -84,14 +94,15 @@ def coverage(
         )
     except (TypeError, ValidationError) as exc:
         raise InvalidInput(f"invalid requirements: {_first_error(exc)}") from exc
-    found = analyze(
-        guard, lambda snapshot: assess_coverage(checklist, snapshot, snapshot.as_of), limit=MAX_CHUNKS)
+    findings, found = _with_findings(guard, lambda _: analyze(
+        guard, lambda snapshot: assess_coverage(checklist, snapshot, snapshot.as_of), limit=MAX_CHUNKS))
     raw = found.to_dict()
     groups = ("verified", "contested", "stale", "unverified", "missing", "unknown")
     items = [_short(item, "root_ids", "evidence_ids") for group in groups for item in raw[group]]
     items.sort(key=lambda item: (item["scope_id"], item["key"]))
     return _bounded({
-        "pipeline_id": pipeline_id, "as_of": raw["as_of"], "complete": raw["search_complete"],
+        "pipeline_id": pipeline_id, "as_of": raw["as_of"], 
+        "complete": raw["search_complete"] and findings.walks_complete,
         "checklist_id": raw["checklist_id"], "checklist_version": raw["checklist_version"],
         "assessed": raw["assessed"], "coverage_ratio": raw["coverage_ratio"], "reasons": raw["reasons"],
         "counts": {group: len(raw[group]) for group in groups}, "requirements": items,
@@ -102,15 +113,10 @@ def debt(*, guard: ReadGuard, limit: int = 20) -> dict[str, Any]:
     """Ranked context debt: conflicts, stale and weak sources, and unresolved consistency findings."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_ISSUES:
         raise InvalidInput(f"limit must be an integer from 1 to {MAX_ISSUES}")
-    for _ in range(2):
-        findings = guard.findings()
-        complete, found = analyze(
-            guard, lambda snapshot: (snapshot.search_complete, rank_issues(snapshot, findings=findings)),
-            limit=MAX_CHUNKS)
-        if guard.findings() == findings:
-            break
-    else:
-        raise ReadInterrupted()
+    findings, (complete, found) = _with_findings(guard, lambda current: analyze(
+        guard, lambda snapshot: (
+            snapshot.search_complete and snapshot.task_list_complete, rank_issues(snapshot, findings=current)),
+        limit=MAX_CHUNKS))
     raw = found.to_dict()
     gaps, unknown = raw["incomplete_coverage"], raw["unknown_utility_ids"]
     return _bounded({
@@ -121,6 +127,16 @@ def debt(*, guard: ReadGuard, limit: int = 20) -> dict[str, Any]:
         "unknown_utility_count": len(unknown), "unknown_utility_ids": unknown[:limit],
         "truncated": max(len(raw["issues"]), len(gaps), len(unknown)) > limit,
     }, "unknown_utility_ids", "incomplete_coverage", "issues")
+
+
+def _with_findings(guard: ReadGuard, analysis: Callable[[Findings], _T]) -> tuple[Findings, _T]:
+    """An analysis with the findings that applied throughout it."""
+    for _ in range(2):
+        findings = guard.findings()
+        result = analysis(findings)
+        if guard.findings() == findings:
+            return findings, result
+    raise ReadInterrupted()
 
 
 def answer(report: Callable[[], dict[str, Any]]) -> dict[str, Any]:

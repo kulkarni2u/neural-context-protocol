@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -11,9 +12,12 @@ from ncp.consistency.state import digest
 from ncp.integration import service
 from ncp.integration.service import KnowledgeService
 from ncp.integration.visibility import ReadGuard
-from ncp.principals import Principal
+from ncp.principals import _MEMO_TOOLS, Principal, ToolAuthorizer
 from ncp.types import SubconsciousChunk
 
+Handler = Callable[[dict[str, object]], object]
+
+_MEMO_PREFIX = "memo:"
 # Parts of a write's answer that depend on chunks the caller named and might not be allowed to read.
 _ABOUT_OTHER_CHUNKS = frozenset({
     "dissent_recorded", "edges_inferred", "edges_written", "supersede_refused", "supersede_refused_reason",
@@ -21,31 +25,49 @@ _ABOUT_OTHER_CHUNKS = frozenset({
 })
 
 
-@dataclass(slots=True)
-class _Read:
-    """``{chunk_id: revision}`` of what was shown, and whether that began with a context."""
+# Contexts remembered for each caller, and for how long. A turn that names a forgotten one has unknown sources.
+_MAX_CONTEXTS = 64
+_CONTEXT_SECONDS = 6 * 3600.0
 
-    since_post: dict[str, str] = field(default_factory=dict)
-    posted: dict[str, str] = field(default_factory=dict)
-    context: bool = False
-    posted_context: bool = False
+
+@dataclass(slots=True)
+class _Context:
+    """``{chunk_id: revision}`` of what one context showed, or None if that is not known."""
+
+    sources: dict[str, str] | None
+    at: float
+    posted: bool = False
+
+
+@dataclass(slots=True)
+class _Caller:
+    contexts: dict[str, _Context] = field(default_factory=dict)
+    # Shown while no context was open, for example by a fetch between two turns.
+    loose: dict[str, str] = field(default_factory=dict)
+
+
+class HandlerAuthorizes(ToolAuthorizer):
+    """For the HTTP transport in protected mode: each handler checks its call itself, against live grants."""
+
+    def check_call(self, principal: Principal, tool: str, arguments: dict[str, object]) -> dict[str, object]:
+        return arguments
 
 
 class ProtectedReads:
-    """Guards for tool calls, and what each caller was shown.
+    """What tool calls may do in protected mode, and what each caller was shown.
 
-    A later hold reaches a turn or memo only through the chunks it rests on.
-    Callers can forget one, so the server keeps what it showed them since their
-    last posted turn. One caller is one principal in one pipeline; its
-    concurrent turns share the list. What was shown by another process, or
-    before a restart, is not known: such a turn is stored without sources, and
-    guarded reads leave it out.
+    A later hold reaches a turn only through the chunks it rests on. Callers
+    can forget one, so the server keeps what it showed, by context. A turn names
+    the contexts it used and rests on those and on everything else that the
+    same principal has open in the pipeline. If it names none, or one this
+    process does not know (after a restart, for example), its sources are not
+    known: it is stored, and guarded reads leave it out.
     """
 
     def __init__(self, knowledge: KnowledgeService, principal: Callable[[], Principal | None]) -> None:
         self._knowledge = knowledge
         self._principal = principal
-        self._shown: dict[tuple[str, str], _Read] = {}
+        self._callers: dict[tuple[str, str], _Caller] = {}
         self._lock = threading.Lock()
 
     def guard(self, pipeline_id: object) -> ReadGuard:
@@ -53,35 +75,88 @@ class ProtectedReads:
         caller = self._principal()
         return self._knowledge.guard(pipeline_id, None if caller is None else caller.name)
 
-    def show(self, guard: ReadGuard, sources: Mapping[str, str], *, context: bool = False) -> None:
+    # -- what was shown --------------------------------------------------
+
+    def show_context(self, guard: ReadGuard, context_id: str, sources: Mapping[str, str] | None) -> None:
         with self._lock:
-            read = self._shown.setdefault(_key(guard), _Read())
-            for chunk_id, revision in sources.items():
-                # The oldest revision stays: if the text changed in between, the turn saw both.
-                read.since_post.setdefault(chunk_id, revision)
-            read.context = read.context or context
+            caller = self._caller(guard)
+            context = caller.contexts.get(context_id)
+            if context is None:
+                context = caller.contexts[context_id] = _Context(caller.loose, time.monotonic())
+                caller.loose = {}
+                while len(caller.contexts) > _MAX_CONTEXTS:
+                    del caller.contexts[next(iter(caller.contexts))]
+            if sources is None or context.sources is None:
+                context.sources = None
+            else:
+                _add(context.sources, sources)
+
+    def show(self, guard: ReadGuard, sources: Mapping[str, str]) -> None:
+        """Shown outside a context. It belongs to every open one: the server cannot tell which turn asked."""
+        with self._lock:
+            caller = self._caller(guard)
+            opened = [context for context in caller.contexts.values() if not context.posted]
+            for context in opened:
+                if context.sources is not None:
+                    _add(context.sources, sources)
+            if not opened:
+                _add(caller.loose, sources)
 
     def show_chunks(self, guard: ReadGuard, chunks: Iterable[SubconsciousChunk]) -> None:
         self.show(guard, guard.store().sources_of_chunks(chunks))
 
-    def sources(self, guard: ReadGuard, *, after_post: bool = False) -> dict[str, str] | None:
-        """What the caller's turn rests on, or None if that is not known.
+    def take(self, guard: ReadGuard, context_ids: object) -> dict[str, str] | None:
+        """What a turn that used these contexts rests on, or None if that is not known. It closes them."""
+        named = _strings(context_ids, "context_ids")
+        with self._lock:
+            caller = self._caller(guard)
+            if not named or any(context_id not in caller.contexts for context_id in named):
+                return None
+            used = [context for context_id, context in caller.contexts.items()
+                    if context_id in named or not context.posted]
+            for context_id in named:
+                caller.contexts[context_id].posted = True
+            sources: dict[str, str] = {}
+            for context in used:
+                if context.sources is None:
+                    return None
+                _add(sources, context.sources)
+            return _add(sources, caller.loose)
 
-        ``after_post`` is for something recorded about the turn just posted.
+    def _caller(self, guard: ReadGuard) -> _Caller:
+        caller = self._callers.setdefault((guard.scope.principal, guard.scope.pipeline_id), _Caller())
+        oldest = time.monotonic() - _CONTEXT_SECONDS
+        for context_id in [i for i, context in caller.contexts.items() if context.at < oldest]:
+            del caller.contexts[context_id]
+        return caller
+
+    # -- what a call may do ----------------------------------------------
+
+    def authorized(self, tool: str, handler: Handler) -> Handler:
+        """The handler behind the same checks on every transport, stdio included.
+
+        The principal is read from the configuration as it is now. Nothing runs
+        while protected knowledge cannot be checked, writes included.
         """
-        with self._lock:
-            read = self._shown.get(_key(guard), _Read())
-            if after_post and read.posted_context:
-                return {**read.since_post, **read.posted}
-            return dict(read.since_post) if read.context else None
+        def run(args: dict[str, object]) -> object:
+            guard = self.guard(args.get("pipeline_id"))
+            grant, _ = guard.state()
+            principal = grant.principal
+            checked = dict(args)
+            # Memos are kept per caller (memo_signature), so a signature cannot reach somebody else's.
+            signature = checked.pop("signature", None) if tool in _MEMO_TOOLS else None
+            # Asked through the guard, so an answer never tells a hidden id from an unknown one.
+            checked = ToolAuthorizer(guard.store()).check_call(principal, tool, checked)
+            if signature is not None:
+                checked["signature"] = signature
+            _check_references(tool, guard, principal, checked)
+            return handler(checked)
 
-    def posted(self, guard: ReadGuard) -> None:
-        with self._lock:
-            read = self._shown.setdefault(_key(guard), _Read())
-            read.posted, read.posted_context = read.since_post, read.context
-            read.since_post, read.context = {}, False
+        return run
 
-    def handlers(self) -> dict[str, Callable[[dict[str, object]], object]]:
+    # -- the knowledge reports -------------------------------------------
+
+    def handlers(self) -> dict[str, Handler]:
         def status(args: dict[str, object]) -> object:
             task_id = args.get("task_id")
             return service.answer(lambda: service.status(
@@ -109,10 +184,10 @@ def memo_signature(guard: ReadGuard, signature: str) -> str:
 
 def memo_sources_id(signature: str) -> str:
     """Where the sources of a memo are recorded, with their revisions: next to those of turns."""
-    return f"memo:{signature}"
+    return f"{_MEMO_PREFIX}{signature}"
 
 
-def refusing(handler: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+def refusing(handler: Handler) -> Handler:
     """Errors a caller can act on, by code: a message may name files or principals."""
     def run(args: dict[str, object]) -> object:
         try:
@@ -125,7 +200,7 @@ def refusing(handler: Callable[[dict[str, object]], object]) -> Callable[[dict[s
     return run
 
 
-def without_other_chunks(handler: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+def without_other_chunks(handler: Handler) -> Handler:
     def run(args: dict[str, object]) -> object:
         result = handler(args)
         if isinstance(result, dict):
@@ -135,5 +210,55 @@ def without_other_chunks(handler: Callable[[dict[str, object]], object]) -> Call
     return run
 
 
-def _key(guard: ReadGuard) -> tuple[str, str]:
-    return guard.scope.principal, guard.scope.pipeline_id
+def _check_references(tool: str, guard: ReadGuard, principal: Principal, args: Mapping[str, object]) -> None:
+    """Refuse a write that would change a chunk or turn the caller may not read, in the same words if there is none."""
+    store = guard.own_store
+    targets: list[object] = []
+    ids: list[object] = []
+    if tool == "ncp_write_memory":
+        ids = [args.get("chunk_id")]
+        edges = args.get("edges")
+        targets = [args.get("supersedes"), *(
+            edge.get("dst") for edge in (edges if isinstance(edges, list) else ())
+            if isinstance(edge, dict) and edge.get("type") in ("supersedes", "contradicts"))]
+    elif tool == "ncp_emit_whisper" and args.get("type") == "dissent":
+        targets = [args.get("ref")]
+    elif tool == "ncp_record_outcome":
+        if args.get("decision_id") is not None:
+            raise ValueError("decision_id is not available while [knowledge] is enabled")
+        targets = list(_strings(args.get("chunk_ids"), "chunk_ids"))
+        if not targets:
+            raise ValueError("chunk_ids is required while [knowledge] is enabled")
+        if args.get("turn_id") is not None and guard.store().resolve_recent_ref(f"r:sub/{args['turn_id']}") is None:
+            raise ValueError("turn_id names no turn you can read")
+    elif tool == "ncp_post_turn":
+        items = args.get("memory_chunks")
+        ids = [item.get("chunk_id") for item in (items if isinstance(items, list) else ()) if isinstance(item, dict)]
+        turn_id = str(args.get("turn_id") or "")
+        if turn_id.startswith(_MEMO_PREFIX):
+            raise ValueError(f"turn_id must not start with {_MEMO_PREFIX!r}")
+        earlier = store.resolve_recent_ref(f"r:sub/{turn_id}") if turn_id else None
+        if earlier is not None and (earlier.agent_id, earlier.pipeline_id) != (
+                principal.agent_id, guard.scope.pipeline_id):
+            raise ValueError("turn_id is not available")
+    named = {str(target) for target in targets if target}
+    if named - guard.store().readable_ids(named):
+        raise ValueError(f"{tool} names a chunk that does not exist or that you cannot read")
+    chosen = {str(chunk_id) for chunk_id in ids if chunk_id}
+    if chosen and (chosen & store.get_chunk_records_by_ids(sorted(chosen)).keys()) - guard.store().readable_ids(chosen):
+        raise ValueError("chunk_id is not available")
+
+
+def _strings(value: object, name: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{name} must be an array of strings")
+    return value
+
+
+def _add(sources: dict[str, str], more: Mapping[str, str]) -> dict[str, str]:
+    """The oldest revision stays: if the text changed in between, the turn saw both."""
+    for chunk_id, revision in more.items():
+        sources.setdefault(chunk_id, revision)
+    return sources
