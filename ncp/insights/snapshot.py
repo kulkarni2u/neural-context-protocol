@@ -964,8 +964,10 @@ def capture_snapshot_sync(
         # Seed-only captures do not scan the full store.
         search_complete = False
         search_reasons.append("seed_only_capture")
-    elif guard is not None and hasattr(store, "list_chunks"):
-        ids, unlisted = _drive(_list_readable(str(pipeline_id), limit, paged=True), store, guard, scope)
+    elif guard is not None and (hasattr(store, "list_chunks") or hasattr(store, "graph_data")):
+        # An async store behind its bridge can only list through graph_data.
+        paged = hasattr(store, "list_chunks")
+        ids, unlisted = _drive(_list_readable(str(pipeline_id), limit, paged=paged), store, guard, scope)
         search_complete = not unlisted
         search_reasons.extend(unlisted)
     elif hasattr(store, "list_chunks"):

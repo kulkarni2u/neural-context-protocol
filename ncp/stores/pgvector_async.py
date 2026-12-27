@@ -3290,15 +3290,22 @@ class AsyncPgvectorStore(BaseStore):
                     (time.time(), signature),
                 )
 
-    async def async_update_memo_outcome(self, signature: str, outcome: float, verified: bool = False) -> bool:
+    async def async_update_memo_outcome(
+        self, signature: str, outcome: float, verified: bool = False, *,
+        only_if: tuple[str | None, list[str]] | None = None,
+    ) -> bool:
+        matches, expected = "", ()  # type: tuple[str, tuple[str | None, ...]]
+        if only_if is not None:
+            matches = " AND result_summary IS NOT DISTINCT FROM %s AND chunk_ids = %s"
+            expected = (only_if[0], json.dumps(only_if[1]))
         async with self._aconnect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     self._sql(
                         "UPDATE {schema}.{prefix}memo_entries"
-                        " SET outcome = %s, verified = %s WHERE signature = %s"
+                        " SET outcome = %s, verified = %s WHERE signature = %s" + matches
                     ),
-                    (outcome, 1 if verified else 0, signature),
+                    (outcome, 1 if verified else 0, signature, *expected),
                 )
                 return cur.rowcount > 0
 

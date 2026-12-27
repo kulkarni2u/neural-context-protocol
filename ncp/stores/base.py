@@ -720,8 +720,15 @@ class BaseStore(ABC):
         """
         return None
 
-    def update_memo_outcome(self, signature: str, outcome: float, verified: bool = False) -> bool:
+    def update_memo_outcome(
+        self, signature: str, outcome: float, verified: bool = False, *,
+        only_if: tuple[str | None, list[str]] | None = None,
+    ) -> bool:
         """Update outcome and verified flag on an existing memo entry.
+
+        With ``only_if``, ``(result_summary, chunk_ids)``, only while the entry
+        still has exactly these: the comparison and the update are one
+        statement.
 
         Returns True if the row was found and updated. Backends that do
         not implement this return False.
@@ -771,9 +778,13 @@ class BaseStore(ABC):
         """Asynchronously increment the miss counter."""
         await anyio.to_thread.run_sync(self.record_memo_miss)
 
-    async def async_update_memo_outcome(self, signature: str, outcome: float, verified: bool = False) -> bool:
+    async def async_update_memo_outcome(
+        self, signature: str, outcome: float, verified: bool = False, *,
+        only_if: tuple[str | None, list[str]] | None = None,
+    ) -> bool:
         """Asynchronously update memo outcome."""
-        return await anyio.to_thread.run_sync(self.update_memo_outcome, signature, outcome, verified)
+        return await anyio.to_thread.run_sync(
+            partial(self.update_memo_outcome, signature, outcome, verified, only_if=only_if))
 
     # ------------------------------------------------------------------
     # Whisper queue

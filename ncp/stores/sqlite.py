@@ -1920,11 +1920,17 @@ class SQLiteStore(BaseStore):
             "estimated_tokens_saved": int(row["tokens_saved"]),
         }
 
-    def update_memo_outcome(self, signature: str, outcome: float, verified: bool = False) -> bool:
+    def update_memo_outcome(
+        self, signature: str, outcome: float, verified: bool = False, *,
+        only_if: tuple[str | None, list[str]] | None = None,
+    ) -> bool:
+        matches, expected = "", ()  # type: tuple[str, tuple[str | None, ...]]
+        if only_if is not None:
+            matches, expected = " AND result_summary IS ? AND chunk_ids = ?", (only_if[0], json.dumps(only_if[1]))
         with self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE memo_entries SET outcome = ?, verified = ? WHERE signature = ?",
-                (outcome, 1 if verified else 0, signature),
+                f"UPDATE memo_entries SET outcome = ?, verified = ? WHERE signature = ?{matches}",
+                (outcome, 1 if verified else 0, signature, *expected),
             )
             return cursor.rowcount > 0
 

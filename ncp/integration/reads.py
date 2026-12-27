@@ -5,7 +5,8 @@ lookup and streaming. Each read it offers returns only what the guard's
 principal may read now; a store method that is not listed here does not exist
 on it, so a reader that starts using a new one fails instead of leaking.
 
-Writes go to the store unchanged. They follow NCP's own rules.
+Writes go to the store and follow NCP's own rules, except that a chunk the
+caller may not read does not make a new one a duplicate.
 """
 
 from __future__ import annotations
@@ -17,10 +18,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from ncp.consistency.errors import AccessDenied, ConsistencyError
 from ncp.consistency.sources import revision_token
+from ncp.consistency.state import digest
 from ncp.context_policy import AccessFilter
 from ncp.insights.models import PolicyContextError
 from ncp.insights.snapshot import _reference_head as reference_head
 from ncp.integration.visibility import Resolution, VisibleRecord, intersect_filters
+from ncp.stores.consolidation import is_near_duplicate
 from ncp.stores.graph import parse_supersedes_ids
 from ncp.types import ChunkEdge, ConsciousBlock, SubconsciousChunk, TurnRecord, Whisper
 
@@ -29,11 +32,13 @@ if TYPE_CHECKING:
 
 # How many results a query asks for at most while it looks for ones to leave out.
 _MAX_PROBE = 1000
+# Similar chunks compared with one that was refused as a duplicate.
+_DUPLICATES = 20
 _TURN_REF = "r:sub/"
 
 _WRITES = frozenset({
-    "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost", "log_drift_history", "log_turn_record",
-    "record_memo", "record_memo_hit", "record_memo_miss", "write",
+    "acknowledge_whispers", "link_turn_chunks", "link_turn_sources", "log_conscious", "log_cost",
+    "add_chunk_edges", "log_drift_history", "log_turn_record", "record_memo", "record_memo_hit", "record_memo_miss",
 })
 # Reads that name no chunk.
 _NEUTRAL = frozenset({"config", "get_pipeline_goal_versions", "retrieval_fallback_count", "retrieval_policy"})
@@ -178,7 +183,7 @@ class ProtectedStore:
         """The readable ones of ``chunks``, scrubbed; their version is the one in ``chunks``, not a later one."""
         kept = [c for c in chunks if c.chunk_id in readable]
         for chunk in kept:
-            version = (revision_token(chunk).rpartition("@")[2], readable.records[chunk.chunk_id].stale)
+            version = (_digits(revision_token(chunk)), readable.records[chunk.chunk_id].stale)
             self._returned.setdefault(chunk.chunk_id, set()).add(version)
         return [scrub(c, readable) for c in kept]
 
@@ -223,6 +228,22 @@ class ProtectedStore:
         readable = self.guard.resolve({i for c in found for i in (c.chunk_id, *chunk_references(c))}, as_of)
         return self._return(found, readable)
 
+    def write(self, chunk: SubconsciousChunk, **options: Any) -> bool:
+        """``store.write``, without treating the chunk as a duplicate of one the caller may not read.
+
+        Refusing it would drop new evidence in favour of a chunk nobody sees,
+        and tell the caller what a held text says.
+        """
+        if self._store.write(chunk, **options):
+            return True
+        corrected = parse_supersedes_ids(chunk.supersedes)
+        similar = self.query(chunk.content, k=_DUPLICATES, pipeline_id=chunk.pipeline_id, layer=chunk.layer)
+        if any(is_near_duplicate(chunk.content, c.content) for c in similar
+               if c.zone == chunk.zone and c.chunk_id not in (chunk.chunk_id, *corrected)):
+            return False
+        written: bool = self._store.write(chunk, **{**options, "allow_duplicate": True})
+        return written
+
     def get_chunk_edges(self, chunk_ids: Sequence[str], *, limit: int | None = 200, **options: Any) -> list[ChunkEdge]:
         """``store.get_chunk_edges``; edges that may not be read do not use up ``limit``."""
         edges: list[ChunkEdge] = self._store.get_chunk_edges(chunk_ids, limit=None, **options)
@@ -252,14 +273,36 @@ class ProtectedStore:
         self._returned_turns.setdefault(record.turn_id, []).append(sources[record.turn_id])
         return record
 
+    def recent_turns(self, *, pipeline_id: str | None, limit: int = 20) -> list[TurnRecord]:
+        """``store.recent_turns``, oldest first, without turns that may not be read.
+
+        Those do not use up ``limit``, but only the newest ``8 * limit`` turns,
+        and at least 64, are looked at.
+        """
+        self._require_pipeline(pipeline_id)
+        for asked in (limit, max(8 * limit, 64)):
+            found: list[TurnRecord] = self._store.recent_turns(pipeline_id=self.guard.scope.pipeline_id, limit=asked)
+            recorded = self._store.get_turn_sources([record.turn_id for record in found]) if found else {}
+            # All at once first, so that hidden turns cost little.
+            readable = self.guard.resolve({i for sources in recorded.values() for i in sources})
+            kept: list[TurnRecord] = []
+            for record in reversed(found):
+                sources = recorded.get(record.turn_id)
+                if len(kept) < limit and sources and _unchanged(sources, readable) and (
+                        self.resolve_recent_ref(_TURN_REF + record.turn_id) == record):
+                    kept.insert(0, record)
+            if len(kept) >= limit or len(found) < asked:
+                break
+        return kept
+
     def record_sources(self, turn_id: str, sources: Mapping[str, str], *, retrieved: Iterable[str] = (),
-                       wrote: Iterable[str] = ()) -> None:
+                       wrote: Iterable[str] = ()) -> bool:
         """Record what a turn rests on: ``sources``, the ids it ``retrieved`` besides, and those it ``wrote``.
 
         What it retrieved counts in the version this store returned, which may
         not be the present one. If that is not known, or there were several,
         nothing is recorded and the turn stays unreadable. The same if
-        something it wrote cannot be read.
+        something it wrote cannot be read. False then, or if there is nothing to record.
         """
         revisions = dict(sources)
         for chunk_id in retrieved:
@@ -267,16 +310,34 @@ class ProtectedStore:
             if chunk_id in sources:
                 seen.add(sources[chunk_id])
             if len(seen) != 1:
-                return
+                return False
             revisions[chunk_id] = seen.pop()
         written = [chunk_id for chunk_id in wrote if chunk_id not in revisions]
         try:
             readable = self.guard.resolve(written)
         except ConsistencyError:
-            return  # The answer has been checked and is delivered. Later turns cannot use it.
-        if all(chunk_id in readable for chunk_id in written):
-            revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in written)
-            self._store.link_turn_sources(turn_id, revisions)
+            return False  # The answer has been checked and is delivered. Later turns cannot use it.
+        if not all(chunk_id in readable for chunk_id in written):
+            return False
+        revisions.update((chunk_id, _revision(readable, chunk_id)) for chunk_id in written)
+        self._store.link_turn_sources(turn_id, revisions)
+        return bool(revisions)
+
+    def recorded_sources(self, turn_id: str) -> dict[str, str] | None:
+        """What ``record_sources`` recorded, if all of it can still be read in that revision."""
+        sources = self._sources_as_recorded([turn_id])
+        return None if sources is None or self._turn_sources(sources) is None else sources[turn_id]
+
+    def sources_of_chunks(self, chunks: Iterable[SubconsciousChunk]) -> dict[str, str]:
+        """``{chunk_id: revision}`` of chunks about to be shown.
+
+        Raises :class:`ReadInterrupted` if one was held or rewritten since it was read.
+        """
+        shown = {chunk.chunk_id: chunk.content for chunk in chunks}
+        readable = self.guard.resolve(shown)
+        if any(i not in readable or readable.records[i].chunk.content != text for i, text in shown.items()):
+            raise ReadInterrupted()
+        return {i: _revision(readable, i) for i in shown}
 
     def _sources_as_recorded(self, turn_ids: Iterable[str]) -> dict[str, dict[str, str]] | None:
         """``{turn_id: {chunk_id: revision}}``; None if the list of one is missing or incomplete."""
@@ -289,11 +350,8 @@ class ProtectedStore:
     ) -> dict[str, VisibleRecord] | None:
         """All chunks these turns rest on; None if one is changed, outdated or hidden."""
         readable = self.guard.resolve({chunk_id for sources in recorded.values() for chunk_id in sources}, as_of)
-        for sources in recorded.values():
-            for chunk_id, revision in sources.items():
-                if (chunk_id not in readable or readable.records[chunk_id].stale
-                        or _revision(readable, chunk_id) != revision):
-                    return None
+        if not all(_unchanged(sources, readable) for sources in recorded.values()):
+            return None
         return dict(readable.records)
 
     # -- whispers --------------------------------------------------------
@@ -345,6 +403,48 @@ class ProtectedStore:
                 return None
         return memo
 
+    def record_sourced_memo(self, signature: str, task: str, sources: Mapping[str, str], result_summary: str | None,
+                            output_tokens_est: int | None = None) -> str | None:
+        """A memo with the revision of each source, for a signature that does not name them itself.
+
+        Answer, sources and revisions are one row. So a replacement is stored
+        as a whole or not at all, a reader gets one version of it, and a
+        verification ends when any of them changes. Returns that version, for
+        :meth:`verify_sourced_memo`, or None if nothing was recorded.
+        """
+        if not sources:
+            return None
+        stored = _encode_sources(sources)
+        recorded = self._store.record_memo(signature, task, stored, result_summary, output_tokens_est)
+        return _memo_version(result_summary, stored) if recorded else None
+
+    def verify_sourced_memo(self, signature: str, version: str, outcome: float) -> bool:
+        """Mark the answer verified that has this ``version``; not one that replaced it, and not one held or outdated."""
+        found = self.peek_sourced_memo(signature)
+        if found is None or found[0]["version"] != version:
+            return False
+        # The store compares again while it writes: a replacement may come in between.
+        updated: bool = self._store.update_memo_outcome(
+            signature, outcome, verified=True, only_if=(found[0]["result_summary"], _encode_sources(found[1])))
+        return updated
+
+    def peek_sourced_memo(self, signature: str) -> tuple[dict[str, Any], dict[str, str]] | None:
+        """``(memo, {chunk_id: revision})`` if every source is readable, current and still in that revision.
+
+        The memo has a ``version``, for :meth:`verify_sourced_memo`.
+        """
+        memo: dict[str, Any] | None = self._store.peek_memo(signature)
+        sources = None if memo is None else _decode_sources(memo.get("chunk_ids"))
+        if memo is None or not sources:
+            return None
+        records = self.guard.resolve(sources).records
+        for chunk_id, revision in sources.items():
+            record = records.get(chunk_id)
+            if record is None or record.stale or record.revision != f"{chunk_id}@{revision}":
+                return None
+        version = _memo_version(memo.get("result_summary"), _encode_sources(sources))
+        return {**memo, "chunk_ids": json.dumps(list(sources)), "version": version}, sources
+
     # -- one answer ------------------------------------------------------
 
     def check_agent(self, agent: ConsciousBlock) -> ConsciousBlock:
@@ -386,7 +486,7 @@ class ProtectedStore:
                    for seen, was_stale in self._returned.get(chunk_id, ())):
                 return None
         records = {**readable.records, **earlier}
-        return Basis({i: r.revision.rpartition("@")[2] for i, r in records.items()},
+        return Basis({i: _digits(r.revision) for i, r in records.items()},
                      frozenset(i for i, r in records.items() if r.stale))
 
     def readable_ids(self, chunk_ids: Iterable[str]) -> set[str]:
@@ -401,8 +501,38 @@ class ProtectedStore:
             raise PolicyContextError("pipeline_id does not match the guard")
 
 
+def _encode_sources(revisions: Mapping[str, str]) -> list[str]:
+    """Each id, by which a deletion finds the memo, followed by its revision token."""
+    return [part for chunk_id in sorted(revisions) for part in (chunk_id, f"{chunk_id}@{revisions[chunk_id]}")]
+
+
+def _memo_version(result_summary: str | None, stored: list[str]) -> str:
+    return digest("sourced-memo/1", result_summary, stored)[:32]
+
+
+def _decode_sources(stored: object) -> dict[str, str] | None:
+    try:
+        parts = json.loads(stored) if isinstance(stored, str) else stored
+    except ValueError:
+        return None
+    if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+        return None
+    sources = {chunk_id: _digits(token) for chunk_id, token in zip(parts[::2], parts[1::2])}
+    return sources if _encode_sources(sources) == parts else None
+
+
+def _digits(revision: str) -> str:
+    return revision.rpartition("@")[2]
+
+
+def _unchanged(sources: Mapping[str, str], readable: Resolution) -> bool:
+    """Whether each source can be read in this revision, and was not superseded and did not expire."""
+    return all(chunk_id in readable and not readable.records[chunk_id].stale and _revision(readable, chunk_id) == revision
+               for chunk_id, revision in sources.items())
+
+
 def _revision(readable: Resolution, chunk_id: str) -> str:
-    return readable.records[chunk_id].revision.rpartition("@")[2]
+    return _digits(readable.records[chunk_id].revision)
 
 
 class Emission:

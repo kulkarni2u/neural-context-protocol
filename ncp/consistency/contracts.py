@@ -360,12 +360,13 @@ class ContractRegistry:
 
     # -- validate --------------------------------------------------------
 
-    def validate(self, contract_id: str, revision: int, *, scope: Scope) -> Validation:
+    def validate(self, contract_id: str, revision: int, *, scope: Scope, record: bool = True) -> Validation:
         """Re-read every source and report VALID, STALE, UNKNOWN or EXPIRED.
 
         ``revision`` is the contract revision the caller holds. An older one is
         STALE: something (a hold, a renewal) happened since. Drift found here is
-        recorded as a hold, so it cannot fade if the source changes back.
+        recorded as a hold, so it cannot fade if the source changes back; with
+        ``record=False`` it is only reported.
         """
         now = self.clock.now()
 
@@ -395,7 +396,7 @@ class ContractRegistry:
             reasons.insert(0, Reason("contract_revision_superseded"))
         reasons.extend(Reason("active_hold") for _ in holds)
         current = contract.revision
-        if check.drift:
+        if check.drift and record:
             current = self._record_drift(contract, check, scope)
         if any(reason.code in _STALE_CODES for reason in reasons):
             status = ContractStatus.STALE

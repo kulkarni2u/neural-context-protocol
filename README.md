@@ -717,7 +717,7 @@ ncp_overview         — ranked, token-bounded summary across active pipelines (
 ncp_ontology_*       — opt-in domain graph: capabilities / query / explain / assert / revoke / evidence
 ```
 
-The `[tools] profile` setting picks the advertised surface: `minimal` (`ncp_get_context` and `ncp_write_memory` only; also available per connection with `?profile=minimal`), `core` (5 per-turn lifecycle tools), `standard` (the default: core plus `ncp_record_outcome`, the decision tools and `ncp_wait_whispers`) or `full` (everything). `ncp_overview`, `ncp_remember`, `ncp_recall`, `ncp_improve`, `ncp_task` and the memo tools require `profile = "full"` (`ncp_task` also needs `[tasks].enabled = true`); the six `ncp_ontology_*` tools need `[ontology].enabled = true` and a non-`core` profile. See [the ontology guide](./docs/NCP_ONTOLOGY.md).
+The `[tools] profile` setting picks the advertised surface: `minimal` (`ncp_get_context` and `ncp_write_memory` only; also available per connection with `?profile=minimal`), `core` (5 per-turn lifecycle tools), `standard` (the default: core plus `ncp_record_outcome`, the decision tools and `ncp_wait_whispers`) or `full` (everything). `ncp_overview`, `ncp_remember`, `ncp_recall`, `ncp_improve`, `ncp_task` and the memo tools require `profile = "full"` (`ncp_task` also needs `[tasks].enabled = true`); the six `ncp_ontology_*` tools need `[ontology].enabled = true` and a non-`core` profile. The three `ncp_knowledge_*` tools need `[knowledge].enabled = true` and the `standard` or `full` profile; that setting also limits the other tools to [protected reads](./docs/integration/README.md). See [the ontology guide](./docs/NCP_ONTOLOGY.md).
 
 The core agent-to-agent protocol is still: read context, publish memory, signal peers, and record outcomes. The memory facade (`ncp_remember` / `ncp_recall` / `ncp_improve`) is an ergonomic layer over the same trust-aware chunks and graph edges.
 
@@ -920,6 +920,7 @@ ncp explain --cwd /path/to/project
 | `[tasks]`        | Task ledger (off by default): `enabled`, lease defaults and limits, `default_max_attempts`, `stale_open_seconds` |
 | `[principals.<name>]` | Opt-in authenticated principals: a bearer token (`token_sha256` or `token_env`) bound to an `agent_id`, a `pipelines` allowlist and `admin`/`verify`/`record_outcome` capabilities. See "Principals" in [the HTTP API](./docs/NCP_HTTP_API.md) |
 | `[ontology]`     | Domain ontology (off by default): `enabled`, `packs`, `pack_versions`, `retrieval_mode`, traversal and token ceilings, timeouts, `fail_mode`. See [the ontology guide](./docs/NCP_ONTOLOGY.md#configuration-reference-ontology) |
+| `[knowledge]`    | Protected reads for the whole project (experimental, off by default): `enabled`, `sidecar`, `principal_scope`, `access_policy`, `principal`. See [protected reads](./docs/integration/README.md#a-whole-project) |
 
 Pgvector schema changes are managed with versioned, checksummed migrations that support rollback:
 

@@ -142,11 +142,20 @@ class ConfigDirectory:
         self._policy = None if access_policy is None else Path(access_policy)
         self._seen: list[tuple[int, int, int]] | None = None
         self._known = StaticDirectory()
+        self._registry: PrincipalRegistry | None = None
         self._lock = threading.Lock()
 
     def check(self) -> None:
         """Raise :class:`InvalidInput` with the reason if the files cannot be used."""
         self._load()
+
+    def registry(self) -> PrincipalRegistry | None:
+        """The configured principals with their tokens, as of now; None while the files cannot be used."""
+        try:
+            self._load()
+        except InvalidInput:
+            return None
+        return self._registry
 
     def lookup(self, principal_scope: str, principal: str) -> Grant | None:
         try:
@@ -184,6 +193,7 @@ class ConfigDirectory:
         directory = StaticDirectory()
         for principal in registry.principals:
             directory.grant(self._scope, principal, access_filter=policies.get(principal.name))
+        self._registry = registry
         return directory
 
 

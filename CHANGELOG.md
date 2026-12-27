@@ -28,6 +28,16 @@ All notable changes to Neural Context Protocol will be documented in this file.
   changes meanwhile; `task_id` requires a valid task contract. The same guard
   works in regret replay, cached reports and the debt report, which now also
   ranks open holds and unresolved impacts.
+- `[knowledge]` in the project configuration puts the MCP server behind these
+  guards and adds `ncp knowledge status|coverage|debt|bind` and the MCP tools
+  `ncp_knowledge_status`, `ncp_knowledge_coverage` and `ncp_knowledge_debt`.
+  While it is enabled, tools, `/api/*`, `/events` and `ncp handoff`, which read
+  the bare store, are switched off; calls act as the configured or
+  authenticated principal on stdio and HTTP alike; every answer that shows
+  chunks has a `context_id` that `ncp_post_turn` takes in `context_ids`,
+  `ncp_record_memo` needs a `turn_id`, and `ncp_verify_memo` the `version` of the
+  answer that was checked. Off by default, with no change to any
+  tool list or response. `benchmarks/integration/` measures cost and leaks.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
   `async_get_pipeline_goal_versions`; every store records what a turn rests on:
   `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as

@@ -52,6 +52,7 @@ from ncp.types import SubconsciousChunk
 if TYPE_CHECKING:
     from ncp.integration.findings import Findings
     from ncp.integration.reads import ProtectedStore
+    from ncp.principals import Principal
 
 # Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
 MAX_LINKS = 64
@@ -341,12 +342,14 @@ class Visibility:
             frontier -= loaded
         return Facts(records, aliases, frozenset(loaded), held)
 
-    def validate(self, scope: Scope, task_id: str, revision: int | None = None) -> TaskValidation:
+    def validate(self, scope: Scope, task_id: str, revision: int | None = None, *,
+                 record: bool = True) -> TaskValidation:
         """Re-check every active contract this principal has for a task; the worst one counts.
 
         ``revision`` is the revision of the newest contract the caller holds;
         an older one is STALE. Drift found here is recorded as a hold on the
-        contract, as :meth:`ncp.consistency.Consistency.validate` does.
+        contract, as :meth:`ncp.consistency.Consistency.validate` does, unless
+        ``record`` is False.
         """
         require_token(task_id, "task_id")
         authorize(self.directory, scope)
@@ -355,7 +358,8 @@ class Visibility:
             active = contracts.active_for_task(task_id, scope)
             checks = [
                 contracts.validate(
-                    contract_id, current if revision is None or index < len(active) - 1 else revision, scope=scope)
+                    contract_id, current if revision is None or index < len(active) - 1 else revision, scope=scope,
+                    record=record)
                 for index, (contract_id, current) in enumerate(active)
             ]
         now = self.clock.now()
@@ -374,7 +378,9 @@ class Visibility:
     def require_store(self, store: Any) -> None:
         """Refuse to judge the rows of another store than the one the sidecar is bound to."""
         with _unavailable():
-            if store is not self.own_store and store_identity(store) != self._binding["store"]:
+            if store is self.own_store or store is self.sources.store:
+                return
+            if store_identity(store) != self._binding["store"]:
                 raise StateError("the guard belongs to another store")
 
     @contextmanager
@@ -445,6 +451,11 @@ class ReadGuard:
         """Internal: every id that is held in this scope."""
         return self.visibility.held_ids(self.scope)
 
+    def principal(self) -> Principal:
+        """The authenticated caller, as the directory has it now, and only while the sidecar can be read."""
+        self.visibility.recorded_holds(self.scope)
+        return authorize(self.visibility.directory, self.scope).principal
+
     def store(self) -> ProtectedStore:
         """The store, limited to what this scope may read."""
         from ncp.integration.reads import ProtectedStore
@@ -456,8 +467,11 @@ class ReadGuard:
 
     @property
     def own_store(self) -> Any:
-        """The store itself, for trusted code that applies this guard. Unguarded."""
-        return self.visibility.own_store
+        """The store itself, for trusted code that applies this guard. Unguarded.
+
+        For an async-native store it works only in the worker threads of ``AsyncReadGuard.call``.
+        """
+        return self.visibility.sources.store
 
     def findings(self) -> Findings:
         """Open holds and unresolved impacts this principal may know of, for ``rank_issues``."""
@@ -465,8 +479,8 @@ class ReadGuard:
 
         return load_findings(self)
 
-    def validate(self, task_id: str, revision: int | None = None) -> TaskValidation:
-        return self.visibility.validate(self.scope, task_id, revision)
+    def validate(self, task_id: str, revision: int | None = None, *, record: bool = True) -> TaskValidation:
+        return self.visibility.validate(self.scope, task_id, revision, record=record)
 
 
 class AsyncVisibility:
@@ -509,7 +523,7 @@ class AsyncReadGuard:
 
     @property
     def own_store(self) -> Any:
-        return self.sync.own_store
+        return self.sync.visibility.own_store
 
     async def findings(self) -> Findings:
         return await anyio.to_thread.run_sync(self.sync.findings)

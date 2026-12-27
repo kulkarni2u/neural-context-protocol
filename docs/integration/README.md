@@ -7,8 +7,9 @@ quarantined through the sidecar still counted as evidence in
 [insights](../insights/a1_evidence_independence.md), because snapshots only
 looked at a marker in the chunk's own metadata.
 
-It is off unless you pass a guard. Nothing in NCP uses it by default, and
-importing it opens no file and starts no thread.
+It is off unless you pass a guard or enable `[knowledge]` for a project
+([below](#a-whole-project)). Nothing in NCP uses it by default, and importing
+it opens no file and starts no thread.
 
 ## One decision
 
@@ -153,6 +154,130 @@ against holds.
   affects. A dependency that cannot be read is shown as `task:<id>`. Unfinished
   impact walks are listed as incomplete coverage.
 
+## A whole project
+
+`[knowledge]` puts the project's MCP server behind guards and adds three
+reports. It needs [principals](../NCP_HTTP_API.md) and names, for each of them,
+an access filter:
+
+```toml
+[knowledge]
+enabled = true
+sidecar = ".ncp/consistency.db"          # relative to the project
+principal_scope = "team"
+access_policy = ".ncp/access.toml"       # one table per principal, or "none"
+principal = "alice"                      # who stdio and the CLI read as
+
+[principals.alice]
+token_sha256 = "..."
+agent_id = "alice"
+pipelines = ["pipe"]
+
+[principals.rita]
+token_sha256 = "..."
+agent_id = "rita"
+capabilities = ["verify"]                # a reviewer
+```
+
+Then a reviewer binds the sidecar, once:
+
+```bash
+ncp knowledge bind --principal rita --pipeline pipe --create
+```
+
+`--create` makes a new, empty sidecar. Leave it out if you already have one, and
+never use it to replace a lost one: restore a backup.
+
+A half-configured `[knowledge]` stops the start. Changes to the principals, the
+access filters or the sidecar apply from the next request.
+
+### Reports
+
+| Python (`ncp.integration.service`) | CLI | MCP |
+|---|---|---|
+| `status(guard=, task_id=)` | `ncp knowledge status --pipeline P [--task T]` | `ncp_knowledge_status` |
+| `coverage(requirements, guard=)` | `ncp knowledge coverage --pipeline P --requirements FILE` | `ncp_knowledge_coverage` |
+| `debt(guard=, limit=)` | `ncp knowledge debt --pipeline P [--limit N]` | `ncp_knowledge_debt` |
+
+`KnowledgeService(config, store).guard(pipeline_id)` builds the guard in Python.
+All three give the same JSON:
+
+- `complete: false` means that something may be missing: an impact walk is not
+  finished, there are more than 1,000 readable chunks, or `debt` could not read
+  all tasks. A report never presents that as "nothing found".
+- Entries are in a fixed order. At most 100 requirements or issues and about
+  16 KiB are returned; `truncated` says that there are more.
+- If protected knowledge cannot be checked, the answer is
+  `{"available": false, "error": "visibility_unavailable"}` (or `access_denied`,
+  `read_interrupted`). Do not read it as "nothing is held". The CLI exits with 1;
+  with 2 for invalid input or if `[knowledge]` is not enabled.
+- They only read. A changed source that nobody ingested shows as
+  `requires_revalidation`, but `status` does not record it; running the task or
+  ingesting the change does. Quarantine, release and merge approvals stay with
+  `ncp.consistency` and its reviewers.
+
+The MCP tools are listed in the `standard` and `full` profiles.
+
+### The existing MCP tools
+
+`ncp_get_context`, `ncp_fetch`, `ncp_recall`, `ncp_wait_whispers`,
+`ncp_post_turn`, `ncp_record_outcome`, the memo tools, `ncp_write_memory`,
+`ncp_remember` and `ncp_emit_whisper` keep their names and profiles. All other
+tools, `/api/*`, `/events` and `POST /skills` use the bare store and are switched
+off, and so are `ncp handoff` and other code that assembles context without a
+guard. `stream` and `delta` in `ncp_get_context` are ignored.
+
+**Who is calling.** Reads and writes are made as the authenticated principal, over
+stdio as the configured one. The agent and pipeline in the arguments have to be
+its own, and `pipeline_id` is required. Capabilities apply on stdio too:
+`verify` for `ncp_verify_memo` and `src: user_verified`, `record_outcome` for
+`ncp_record_outcome`. Tokens, grants and the sidecar are checked on each call. If
+the sidecar cannot be read, writes are refused as well.
+
+**What a turn rests on.** The server records what it showed, by context, so that a
+later hold or correction withdraws the turns made from it.
+
+- `ncp_get_context`, `ncp_fetch`, `ncp_recall` and `ncp_lookup_memo` return a
+  `context_id` with what they show. Pass the ids to `ncp_post_turn` as
+  `context_ids`: all that the answer uses, earlier ones that are still in the
+  agent's transcript included.
+- The turn is recorded with everything these contexts showed, and with
+  everything else the principal has open in that pipeline. Only naming a context
+  closes it. Naming too few therefore loses nothing for 6 hours in the same
+  server process, but turns may then depend on more than they used, and one held
+  chunk hides all of them. Use one principal per concurrent worker to avoid that.
+- `sources_recorded: false` in the answer means that the turn is stored, but that
+  guarded reads leave it out. That happens if `context_ids` is missing, or names a
+  context this server process does not know: after a restart, after 6 hours, or
+  after 256 newer ones. The same if these contexts showed two versions of a chunk. A fetch from before that, which the turn does not name,
+  cannot be noticed.
+- `ncp_record_memo` needs the `turn_id` of the posted turn it is about. Otherwise
+  nothing is recorded (`"reason": "sources_unknown"`). The same if `chunk_ids`
+  names one that the turn does not rest on. The answer, its sources and their
+  revisions are one row: a replacement is stored as a whole or not at all, and
+  it needs a new verification if any of them differs. `ncp_record_memo` and
+  `ncp_lookup_memo` return the `version` of the answer, and `ncp_verify_memo`
+  needs it: it does not verify an answer that has replaced the one you checked,
+  or one that rests on something held or outdated. Memos belong to one
+  principal, so only a principal with `verify` can verify its own; others reuse
+  theirs only with `[memoization] allow_unverified = true`.
+
+**What a write tells.** `supersedes`, `contradicts` edges, the `ref` of a dissent
+and `chunk_ids` of an outcome must be readable; a held chunk, one of another
+pipeline and an unknown one get the same refusal. A new chunk is not dropped as a
+duplicate of one the caller cannot read. If a chosen `chunk_id` or `turn_id` is
+taken by something the caller may not read or change, the answer is only that it is not
+available. This does tell that the id exists, so do not put anything
+confidential into ids. `ncp_record_outcome` needs `pipeline_id` and `chunk_ids`,
+and does not take a `decision_id`. `tried` and `failed` notes are not carried over
+from earlier turns, because they are free text.
+
+An answer that is longer than `result_full` may be is cut without keeping the
+original in raw chunks.
+
+The other CLI commands are operator tools on the bare store. Do not give them,
+or the store's credentials, to an agent.
+
 ## When the sidecar is not there
 
 A missing, unreadable, damaged, outdated or wrongly bound sidecar, or one with
@@ -162,8 +287,9 @@ and no empty sidecar is created. The file is checked on each read, so reads
 work again once it is back.
 
 A sidecar that is older than one the process has already read is refused, since
-it would lift the holds placed in between. A new process cannot tell: after you
-restore a backup, place the later holds again before protected work resumes.
+it would lift the holds placed in between. A new process cannot tell, and each
+`ncp knowledge` command is one: after you restore a backup, place the later
+holds again before protected work resumes.
 
 The binding names the store by its connection target, so the DSN must contain
 the host and the database name. It is a row in the sidecar's audit trail, not a new schema version. An
@@ -177,7 +303,9 @@ older NCP version can still open the file.
 | `capture_snapshot_sync`, `capture_snapshot_async`, and consensus, coverage and evaluation computed from their snapshots | with `guard=` |
 | `get_context`, `run`, `stream`, `Assembler(guard=...)`, `ReadGuard.store()`, the memos they use | with `guard=` |
 | `missed`, `AccessCheckedCache`, `recheck_access_before_export`, `rank_issues(findings=...)` | with `guard=` or its findings |
-| MCP tools, the CLI, `assess_support(store=...)`, `coverage(store=...)`, ontology | no |
+| `ncp knowledge`, `ncp_knowledge_*`, and the MCP tools listed [above](#the-existing-mcp-tools) | with `[knowledge]` enabled |
+| other MCP tools, `/api/*`, `/events`, `POST /skills`, ontology, `ncp handoff` | switched off with `[knowledge]` enabled, otherwise not guarded |
+| other CLI commands, `assess_support(store=...)`, `coverage(store=...)` | no |
 
 - A hold belongs to one principal scope and pipeline. A global chunk held in one
   pipeline can still be read in another.
@@ -200,9 +328,17 @@ older NCP version can still open the file.
 
 ## Turning it off again
 
-Stop the workers that rely on protected reads first. Keep the sidecar, its
-events and its audit trail; they are the only record of what is held. Then stop
-passing guards or go back to the earlier package version. Reads without a guard
-return held chunks, so turning protection off never means that held knowledge
-was cleared. Before protected work resumes, compare the open holds with what
-changed in between.
+1. Pause the workers that rely on protected reads and whatever changes
+   dependencies: `python -m ncp.consistency pause`.
+2. Keep the sidecar, its pending events and its audit trail. They are the only
+   record of what is held.
+3. Then set `[knowledge] enabled = false`, stop passing guards, or go back to the
+   earlier package version. Leave protected work paused: reads without a guard
+   return held chunks. Turning protection off never means that held knowledge
+   was cleared.
+4. Before protected work resumes, compare the open holds with what changed in
+   between. Turns and memos made meanwhile stay unreadable for guarded readers.
+
+## Cost
+
+`benchmarks/integration/` has the commands, the raw results and what they mean.
