@@ -101,19 +101,23 @@ the task has, before it reads any text: what it saw is not held against a contra
 that was registered, renewed or revalidated since.
 
 What a check never read is not held: a change that is made and undone between two
-checks, or while the context is assembled. If the change cannot be recorded, that
+checks, or while the context is assembled. If the record of what an earlier turn
+rested on is already different, the strict path stops before it reads anything else, so
+it may hold less than the new one. If the change cannot be recorded, that
 error stops the answer instead of `ReadInterrupted`.
 
 ## Results
 
-Measured at `669b603`; the tables are in
+Measured at `669b603`, before the fixes to what a stopped check records. While an
+answer goes on, the new path sends the same statements since then, and the strict path
+one more with a task. The tables are in
 [benchmarks/integration/README.md](../../benchmarks/integration/README.md).
 
 | Target | Result |
 |---|---|
 | p95 at least 50% lower | pgvector: met, 55 to 61%. SQLite: met for 500 pieces and with other writers (58 to 60%), **missed for 21 pieces alone: 42%** |
 | At least 50% fewer statements | met: 14+39 → 5+19, 55% |
-| At most 10% slower without holds | met: 26 to 62% lower with a task. Without a task the check is unchanged |
+| At most 10% slower without holds | met: 26 to 62% lower with a task. Without a task the time is the same within the noise |
 | Same records, references and stop boundaries | met in the parity tests, but for the limit above |
 | Interrupted answers never finished or memoized | met |
 

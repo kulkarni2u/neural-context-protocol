@@ -95,7 +95,8 @@ Reports at p50, in ms, no holds:
 
 The tables above were made before a check read each fact only once.
 `streams.py` compares that change (`669b603`) with main before it (`7a729d3`) on
-the same data, five times in alternating order, every stream with `task_id`:
+the same data. Later fixes add work only to a check that stops, and one statement to a
+strict check with a task. It runs five times in alternating order, every stream with `task_id`:
 
 ```bash
 git worktree add /tmp/ncp-main 7a729d3
