@@ -1,0 +1,17 @@
+{
+  "schema_version": "v1",
+  "graph": "two_independent_sources",
+  "scope_id": "pipe_indep",
+  "policy_revision": "pol-v1",
+  "as_of": "2026-12-25T12:00:00+00:00",
+  "nodes": [
+    {"id": "reading_alpha", "source_event": "evt_alpha_100", "provider": "telemetry_cli", "parent_ids": []},
+    {"id": "reading_beta", "source_event": "evt_beta_200", "provider": "admin_api", "parent_ids": []}
+  ],
+  "expected": {
+    "roots": ["reading_alpha", "reading_beta"],
+    "independent_count": 2,
+    "status": "INDEPENDENT",
+    "incomplete": false
+  }
+}

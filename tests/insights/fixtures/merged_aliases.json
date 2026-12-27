@@ -1,0 +1,18 @@
+{
+  "schema_version": "v1",
+  "graph": "merged_aliases",
+  "scope_id": "pipe_alias",
+  "policy_revision": "pol-v1",
+  "as_of": "2026-12-25T12:00:00+00:00",
+  "nodes": [
+    {"id": "keeper_obs", "source_event": "evt_keeper", "parent_ids": []},
+    {"id": "loser_obs_1", "source_event": "evt_loser_1", "aliased_to": "keeper_obs", "tombstoned": true},
+    {"id": "loser_obs_2", "source_event": "evt_loser_2", "aliased_to": "keeper_obs", "tombstoned": true}
+  ],
+  "expected": {
+    "roots": ["keeper_obs"],
+    "independent_count": 1,
+    "status": "CORRELATED",
+    "incomplete": false
+  }
+}
