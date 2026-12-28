@@ -77,7 +77,7 @@ def bind_sidecar(
     the store itself has moved, because existing holds name its chunks.
     """
     authorize(directory, scope, reviewer=True)
-    wanted = expected_binding(store, project)
+    wanted: dict[str, Any] = expected_binding(store, project)
     with state.read() as connection:
         current = read_binding(connection, scope.principal_scope)
     if current == wanted:

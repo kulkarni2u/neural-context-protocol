@@ -24,6 +24,7 @@ in a response, a report or a log a caller can read.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -43,7 +44,10 @@ from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.contracts import ContractRegistry, ContractStatus
 from ncp.consistency.errors import ConsistencyError, StateError
 from ncp.consistency.sources import AsyncStoreBridge, Sources, revision_token
-from ncp.consistency.state import Sidecar, digest
+from ncp.consistency.state import Sidecar, digest, dumps
+from ncp.consistency.witness import (
+    Position, Record, Standing, StoreWitness, Witness, position, read_enrolment, read_record, recovery_pending, standing,
+)
 from ncp.context_policy import AccessFilter
 from ncp.insights.snapshot import QUARANTINE_MARKERS, UNRESOLVED_REFERENCE
 from ncp.integration.binding import expected_binding, read_binding, store_identity
@@ -54,8 +58,12 @@ if TYPE_CHECKING:
     from ncp.integration.reads import ProtectedStore
     from ncp.principals import Principal
 
+logger = logging.getLogger(__name__)
+
 # Longest alias or raw_ref chain that is followed. A chunk at the end of a longer one is never returned.
 MAX_LINKS = 64
+# Refusals kept next to the witness record, for whoever reviews them.
+MAX_REFUSALS = 50
 
 
 class VisibilityUnavailable(ConsistencyError):
@@ -259,7 +267,10 @@ class Visibility:
     :class:`VisibilityUnavailable`. It is never created or migrated here, and
     there is no fallback to the bare store. A file that is older than one this
     object has already read is refused too; after restoring a backup, compare
-    its holds with what happened since and start again.
+    its holds with what happened since and start again. A sidecar that is enrolled
+    with a ``witness`` (default: the store) is compared with it on every read, so
+    an older copy is refused by a new process as well. After ``Sidecar.restore``
+    nothing is read until a reviewer has closed the recovery.
 
     ``strict`` makes the checks of a running answer read every fact each time a
     rule asks for it, as before ``ncp.integration.checks``. The rules are the same,
@@ -269,6 +280,7 @@ class Visibility:
     def __init__(
         self, sidecar: str | Path, *, store: Any, project: str | Path, directory: PrincipalDirectory,
         clock: Clock | None = None, config: NCPConfig | None = None, strict: bool = False,
+        witness: Witness | None = None,
     ) -> None:
         self.path = Path(sidecar).expanduser().absolute()
         self.directory = directory
@@ -276,9 +288,15 @@ class Visibility:
         self.strict = strict
         self.sources = Sources(store, config=config)
         self.own_store = store
+        self._witness = witness
         self._binding = expected_binding(store, project)
         self._opened: tuple[tuple[int, ...], Sidecar] | None = None
         self._newest = 0
+
+    @property
+    def witness(self) -> Witness:
+        """Looked up when it is used: ``AsyncVisibility`` replaces ``sources`` after this object is built."""
+        return self._witness or StoreWitness(self.sources.store)
 
     def guard(self, scope: Scope, *, access_filter: AccessFilter | None = None) -> ReadGuard:
         """This policy for one scope. ``access_filter`` narrows the principal's own; it cannot widen it."""
@@ -389,11 +407,61 @@ class Visibility:
                 raise StateError("the guard belongs to another store")
 
     @contextmanager
-    def reading(self, scope: Scope) -> Iterator[sqlite3.Connection]:
-        """Internal: one read of the checked sidecar, so binding and rows are from the same moment."""
-        with _unavailable(), self._open().read() as connection:
-            self._check(connection, scope)
-            yield connection
+    def reading(self, scope: Scope, *, witnessed: bool = True) -> Iterator[sqlite3.Connection]:
+        """Internal: one read of the checked sidecar, so binding and rows are from the same moment.
+
+        ``witnessed=False`` is for a caller that ends with a witnessed read before it relies on this one.
+        """
+        with _unavailable():
+            # Before the sidecar is opened, because an open read keeps others from writing.
+            record = self._recorded() if witnessed else None
+            with self._open().read() as connection:
+                at = self._check(connection, scope)
+                # The second time for a writer that finished in between. No other can commit now.
+                if not witnessed or self._standing(connection, at, record).ok or self._standing(
+                        connection, at, self._recorded()).ok:
+                    yield connection
+                    return
+            self._settle(scope)
+            with self._open().read() as connection:
+                self._check(connection, scope)
+                yield connection
+
+    def _recorded(self) -> Record | None:
+        return read_record(self.witness, self._binding["project"])[1]
+
+    def _standing(self, connection: sqlite3.Connection, at: Position, record: Record | None) -> Standing:
+        return standing(read_enrolment(connection), at, record, self.witness)
+
+    def _settle(self, scope: Scope) -> None:
+        """Compare again while no writer is between its reservation and its commit, and refuse if it is no better."""
+        with self._open().exclusive() as connection:
+            at = self._check(connection, scope)
+            record = self._recorded()
+            found = self._standing(connection, at, record)
+        if not found.ok:
+            self._note(found, at, record)
+            raise StateError(f"the sidecar does not match its witness: {found.value}")
+
+    def _note(self, found: Standing, at: Position, record: Record | None) -> None:
+        """Leave a trace of a refusal: numbers only, each refusal once. It never gets in the way of the refusal."""
+        refusal = {
+            "standing": found.value, "seq": at.seq, "intended": None if record is None else record.intended.seq,
+            "confirmed": None if record is None else record.confirmed.seq,
+        }
+        logger.warning("protected reads refused: sidecar %s (seq=%s, intended=%s, confirmed=%s)", *refusal.values())
+        key = f"refused:{self._binding['project']}"
+        try:
+            for _ in range(3):
+                raw = self.witness.read(key)
+                noted = [] if raw is None else json.loads(raw)
+                if any({**entry, "at": None} == {**refusal, "at": None} for entry in noted):
+                    return
+                noted.append({"at": self.clock.now(), **refusal})
+                if self.witness.advance(key, raw, dumps(noted[-MAX_REFUSALS:])):
+                    return
+        except Exception as exc:
+            logger.warning("the refusal could not be noted (%s)", type(exc).__name__)
 
     def _sidecar(self, scope: Scope) -> Sidecar:
         """The checked and correctly bound sidecar."""
@@ -405,17 +473,20 @@ class Visibility:
         seen = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_uid)
         opened = self._opened  # one read: other threads may replace it
         if opened is None or opened[0] != seen:
-            opened = self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False))
+            opened = self._opened = (seen, Sidecar(self.path, clock=self.clock, create=False, witness=self.witness))
         return opened[1]
 
-    def _check(self, connection: sqlite3.Connection, scope: Scope) -> None:
+    def _check(self, connection: sqlite3.Connection, scope: Scope) -> Position:
         if read_binding(connection, scope.principal_scope) != self._binding:
             raise StateError("the sidecar is not bound to this project and store")
         # Nobody can write during this read (rollback journal), so a lower number is an older file.
-        newest = int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0])
-        if newest < self._newest:
+        at = position(connection)
+        if at.seq < self._newest:
             raise StateError("the sidecar was replaced by an older copy")
-        self._newest = newest
+        self._newest = at.seq
+        if recovery_pending(connection) is not None:
+            raise StateError("the sidecar was restored and has not been reviewed")
+        return at
 
 
 _SEVERITY = [ContractStatus.VALID, ContractStatus.UNKNOWN, ContractStatus.STALE, ContractStatus.EXPIRED]

@@ -325,7 +325,10 @@ def test_a_check_reads_each_fact_once(deployment, monkeypatch) -> None:
             assert len(loaded) == 1, "the holds are taken apart once"
             assert len(transactions) == 2, "one read of the sidecar before the store, one after"
             assert max(store.ids.values()) == 1, "no id is asked for twice"
-            assert Counter(store.calls) == {"get_chunk_records_by_ids": 1, "get_chunk_aliases_for": 3}
+            assert Counter(store.calls) == {
+                "get_chunk_records_by_ids": 1, "get_chunk_aliases_for": 3,
+                "get_sidecar_witness": 1,  # also without enrolment: only outside the file can an older copy be told
+            }
 
     anyio.run(main)
 

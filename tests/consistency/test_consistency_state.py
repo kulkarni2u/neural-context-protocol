@@ -15,7 +15,9 @@ import pytest
 
 from ncp.consistency import Assumption, ContractStatus, ManualClock, Scope, Sidecar
 from ncp.consistency.errors import StateBusy, StateError
+from ncp.consistency.__main__ import _scopes
 from ncp.consistency.schema import MIGRATIONS
+from ncp.consistency.witness import RECOVERY, position, recovery_pending, sidecar_scope
 
 SCOPE = Scope("team", "pipe", "alice")
 V2 = (*MIGRATIONS, (2, ("CREATE TABLE extra (x TEXT)",)))
@@ -302,7 +304,7 @@ def test_exclusive_lock_that_stays_makes_a_read_state_busy(tmp_path: Path) -> No
     ],
     ids=["update", "delete", "replace"],
 )
-def test_audit_rows_cannot_be_rewritten(tmp_path: Path, statement: str) -> None:
+def testats_cannot_be_rewritten(tmp_path: Path, statement: str) -> None:
     state = Sidecar(tmp_path / "s.db")
     _audit(state)
     before = state.timeline(SCOPE, "thing", "e1")
@@ -402,3 +404,81 @@ def test_restore_of_a_missing_backup_creates_nothing(tmp_path: Path) -> None:
     with pytest.raises(StateError):
         Sidecar.restore(tmp_path / "none.db", tmp_path / "restored.db")
     assert _listing(tmp_path) == []
+
+
+def test_a_restored_contract_is_unknown_until_the_recovery_is_closed(
+    make_world: Callable[..., Any], tmp_path: Path
+) -> None:
+    world = make_world()
+    world.write("cust", {"version": 42})
+    alice = world.as_("alice")
+    expiry = world.clock.now() + 3600
+    contract = alice.register("migrate", [Assumption("schema", "cust")], expiry)
+    assert alice.validate(contract.contract_id, 1).status is ContractStatus.VALID
+    world.state = Sidecar.restore(world.state.backup(tmp_path / "b.db"), tmp_path / "r.db", clock=world.clock)
+    again = world.as_("alice")
+    before = world.rows("audit")
+    for result in (again.validate(contract.contract_id, 1), again.renew(contract.contract_id, 1, expiry + 60)):
+        assert result.status is ContractStatus.UNKNOWN
+        assert [r.code for r in result.reasons] == ["recovery_pending"]
+    assert world.rows("audit") == before and world.rows("contracts")[0]["expires_at"] == expiry
+    # Other results stay as they are.
+    assert [r.code for r in again.validate(contract.contract_id, 0).reasons] == ["contract_revision_superseded"]
+
+    with world.state.transaction() as connection:
+        world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
+    assert again.validate(contract.contract_id, 1).status is ContractStatus.VALID
+    assert again.renew(contract.contract_id, 1, expiry + 60).status is ContractStatus.VALID
+
+
+def test_restore_refuses_a_path_with_the_journal_of_another_sidecar(tmp_path: Path) -> None:
+    """SQLite would roll the new file back with it."""
+    backup = Sidecar(tmp_path / "s.db").backup(tmp_path / "b.db")
+    (tmp_path / "r.db-journal").write_bytes(b"left over")
+    before = _listing(tmp_path)
+    with pytest.raises(StateError, match="left over"):
+        Sidecar.restore(backup, tmp_path / "r.db")
+    assert _listing(tmp_path) == before
+
+
+def test_rows_about_the_file_are_not_listed_as_a_pipeline(tmp_path: Path) -> None:
+    state = Sidecar(tmp_path / "s.db")
+    restored = Sidecar.restore(state.backup(tmp_path / "b.db"), tmp_path / "r.db")
+    with restored.read() as connection:
+        assert recovery_pending(connection) is not None
+    assert _scopes(restored, None, None) == []
+
+
+# -- the write lock and explicit sequence numbers --------------------------
+
+
+def test_exclusive_keeps_writers_out_and_changes_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "s.db"
+    state = Sidecar(path)
+    _audit(state)
+    before = path.read_bytes()
+    with state.exclusive() as connection:
+        at = position(connection)
+        state.audit(connection, SCOPE, "noted", "thing", "e2")
+        with pytest.raises(StateBusy):
+            _audit(Sidecar(path, create=False, lock_attempts=1, lock_wait_ms=10))
+    assert path.read_bytes() == before
+    with state.read() as connection:
+        assert position(connection) == at
+    with pytest.raises(StateError):
+        with Sidecar(path, read_only=True).exclusive():
+            pass
+
+
+def test_an_audit_row_can_leave_a_gap_but_not_go_back(tmp_path: Path) -> None:
+    state = Sidecar(tmp_path / "s.db")
+    _audit(state)
+    with state.transaction() as connection:
+        state.audit(connection, SCOPE, "noted", "thing", "e1", seq=9)
+    _audit(state)
+    with state.read() as connection:
+        assert [r["seq"] for r in connection.execute("SELECT seq FROM audit ORDER BY seq")] == [1, 9, 10]
+    for seq in (5, 10):
+        with pytest.raises(StateError):
+            with state.transaction() as connection:
+                state.audit(connection, SCOPE, "noted", "thing", "e1", seq=seq)

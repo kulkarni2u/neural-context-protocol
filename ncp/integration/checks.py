@@ -148,8 +148,9 @@ class _Remembered(Visibility):
         self._task_id = task_id
 
     @contextmanager
-    def reading(self, scope: Scope) -> Iterator[sqlite3.Connection]:
-        with self._visibility.reading(scope) as connection:  # it knows the newest sidecar seen, a copy would not
+    def reading(self, scope: Scope, *, witnessed: bool = True) -> Iterator[sqlite3.Connection]:
+        # It knows the newest sidecar seen, a copy would not.
+        with self._visibility.reading(scope, witnessed=witnessed) as connection:
             if self.contracts is None and self._task_id is not None:
                 self.contracts = active_contracts(connection, scope, self._task_id)
             yield connection
@@ -219,7 +220,8 @@ def still_supported(
         return hold_rows(connection, scope), active_contracts(connection, scope, task_id), _incomplete(connection, scope)
 
     authorize(visibility.directory, scope)
-    with visibility.reading(scope) as connection:
+    # Without the witness: True is only ever returned from the last read, which asks it.
+    with visibility.reading(scope, witnessed=False) as connection:
         before = recorded(connection)
         holds, active, unfinished = before
         facts = FactsOnce(visibility.sources, frozenset(ids_of_holds(holds)))

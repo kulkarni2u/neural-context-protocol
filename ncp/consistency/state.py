@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
+import secrets
 import sqlite3
 import stat
 import time
@@ -22,12 +24,17 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ncp.consistency.access import Scope
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.errors import StateBusy, StateError
 from ncp.consistency.schema import APPLICATION_ID, MIGRATIONS
+
+if TYPE_CHECKING:
+    from ncp.consistency.witness import Reservation, Reserve, Witness
+
+logger = logging.getLogger(__name__)
 
 Guard = Callable[[sqlite3.Connection], None]
 Migrations = Sequence[tuple[int, Sequence[str]]]
@@ -76,17 +83,22 @@ class Sidecar:
         lock_attempts: int = 60,
         lock_wait_ms: int = 100,
         migrations: Migrations = MIGRATIONS,
+        witness: Witness | None = None,
     ) -> None:
         """Open the sidecar at ``path``.
 
         ``create=False`` opens an existing, current file for reading and writing
         and refuses otherwise. No later connection brings a removed file back:
         an empty new sidecar would silently report that nothing is held.
+
+        ``witness`` is needed to write to a sidecar that was enrolled with one;
+        see :mod:`ncp.consistency.witness`.
         """
         self.path = Path(path).expanduser().absolute()
         self.clock = clock or SystemClock()
         self.read_only = read_only
         self.create = create and not read_only
+        self.witness = witness
         self.lock_attempts = max(1, int(lock_attempts))
         self.lock_wait_ms = max(1, int(lock_wait_ms))
         self._migrations = tuple(migrations)
@@ -143,23 +155,74 @@ class Sidecar:
         raise AssertionError("unreachable")
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """One explicit write transaction: all of it commits, or none of it."""
+    def exclusive(self) -> Iterator[sqlite3.Connection]:
+        """The write lock, to look at the file while no writer is between its reservation and its commit.
+
+        Rolled back at the end, unless the block has committed.
+        """
         if self.read_only:
             raise StateError("sidecar is open read-only")
         with self._connection() as connection:
             self._retry(lambda: connection.execute("BEGIN IMMEDIATE"))
             try:
-                guard = _GUARD.get()
-                if guard is not None:
-                    guard(connection)
                 yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    @contextmanager
+    def transaction(self, *, reserve: Reserve | None = None) -> Iterator[sqlite3.Connection]:
+        """One explicit write transaction: all of it commits, or none of it.
+
+        If the sidecar has a witness and the transaction appends audit rows, the
+        witness is told before the commit and again after it. ``reserve`` replaces
+        the usual rule for what it is told, to enrol a sidecar or to reopen it.
+        """
+        from ncp.consistency.witness import Reservation, continuing, position, read_enrolment
+
+        reservation: Reservation | None = None
+        with self.exclusive() as connection:
+            guard = _GUARD.get()
+            if guard is not None:
+                guard(connection)
+            enrolment = read_enrolment(connection)
+            before = position(connection)
+            try:
+                yield connection
+                after = position(connection)
+                if after != before and (reserve is not None or enrolment is not None):
+                    if self.witness is None:
+                        raise StateError("this sidecar has a witness; open it together with its store")
+                    reservation = Reservation(self.witness, before, after)
+                    if reserve is None:
+                        assert enrolment is not None
+                        reserve = continuing(self.witness, enrolment)
+                    reservation.take(reserve)
                 # A reader can hold the commit back; the transaction stays open meanwhile.
                 self._retry(lambda: connection.execute("COMMIT"))
             except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
+                if reservation is not None:
+                    if connection.in_transaction:
+                        reservation.undo()  # nothing is committed, and nobody else can write before the rollback
+                    else:
+                        self._find_out(reservation)
                 raise
+            if reservation is not None:
+                reservation.confirm()
+
+    def _find_out(self, reservation: Reservation) -> None:
+        """After a commit that raised and left no transaction: only the file knows whether it happened."""
+        from ncp.consistency.witness import position
+
+        try:
+            with self.exclusive() as connection:
+                at = position(connection)
+                if at == reservation.before:
+                    reservation.undo()
+                elif at == reservation.after:
+                    reservation.confirm()
+        except Exception as exc:  # the reservation stays, so reads pause until somebody has looked
+            logger.warning("sidecar: the outcome of a commit is unknown (%s)", type(exc).__name__)
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
@@ -244,13 +307,27 @@ class Sidecar:
         to_state: str | None = None,
         reason: str | None = None,
         evidence_id: str | None = None,
+        seq: int | None = None,
         **detail: object,
     ) -> None:
-        """Append one audit row in the caller's transaction (never updated or deleted)."""
+        """Append one audit row in the caller's transaction (never updated or deleted).
+
+        ``seq`` leaves a gap, for a row that has to come after everything a witness knows of.
+        """
+        if seq is not None and seq <= connection.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0]:
+            raise StateError("an audit row can only be appended")
+        self._append(connection, scope, action, entity_kind, entity_id, from_state, to_state, reason, evidence_id,
+                     detail, seq)
+
+    def _append(
+        self, connection: sqlite3.Connection, scope: Scope, action: str, entity_kind: str, entity_id: str,
+        from_state: str | None, to_state: str | None, reason: str | None, evidence_id: str | None,
+        detail: dict[str, Any], seq: int | None = None,
+    ) -> None:
         connection.execute(
-            "INSERT INTO audit (principal_scope, pipeline_id, at, actor, action, entity_kind, entity_id,"
-            " from_state, to_state, reason, evidence_id, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (*scope.key, self.clock.now(), scope.principal, action, entity_kind, entity_id,
+            "INSERT INTO audit (seq, principal_scope, pipeline_id, at, actor, action, entity_kind, entity_id,"
+            " from_state, to_state, reason, evidence_id, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (seq, *scope.key, self.clock.now(), scope.principal, action, entity_kind, entity_id,
              from_state, to_state, reason, evidence_id, dumps(detail)),
         )
 
@@ -303,7 +380,19 @@ class Sidecar:
         released and their tokens bumped, so a worker that outlived the
         restore cannot commit. Follow with a poll: sources may have moved
         since the backup was taken.
+
+        The copy says that it was restored, and protected reads pause until a
+        reviewer has closed that. It appears at ``destination`` complete, with
+        that row, or not at all.
         """
+        from ncp.consistency.witness import RECOVERY, position, sidecar_scope
+
+        target = Path(destination).expanduser().absolute()
+        if os.path.lexists(target):
+            raise StateError(f"{target} already exists")
+        if os.path.lexists(f"{target}-journal"):
+            # SQLite would roll the restored file back with what a crashed writer left there.
+            raise StateError(f"{target}-journal is left over from another sidecar; move it away first")
         source_path = Path(backup).expanduser().absolute()
         saved = cls(source_path, clock=clock, read_only=True)
         with saved.read() as connection:
@@ -311,13 +400,25 @@ class Sidecar:
                 raise StateError("backup failed its integrity check")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise StateError("backup failed its foreign key check")
-        saved.backup(destination)
-        restored = cls(destination, clock=clock)
-        with restored.transaction() as connection:
-            connection.execute(
-                "UPDATE jobs SET holder=NULL, lease_expires_at=NULL, lease_token=lease_token+1"
-            )
-        return restored
+        working = target.with_name(f".restore-{secrets.token_hex(16)}.tmp")
+        try:
+            copy = cls(saved.backup(working), clock=clock, create=False)
+            with copy.exclusive() as connection:  # not a transaction(): the witness is not to follow a copy
+                connection.execute(
+                    "UPDATE jobs SET holder=NULL, lease_expires_at=NULL, lease_token=lease_token+1"
+                )
+                copy._append(connection, sidecar_scope("restore"), "recovery_pending", *RECOVERY, None, "pending",
+                             "restored from a backup", None, position(connection)._asdict())
+                connection.execute("COMMIT")
+            os.link(working, target)
+        except FileExistsError as exc:
+            raise StateError(f"{target} already exists") from exc
+        except OSError as exc:
+            raise StateError(f"cannot create {target}: {exc.strerror}") from exc
+        finally:
+            working.unlink(missing_ok=True)
+        _sync_directory(target.parent)
+        return cls(target, clock=clock, create=False)
 
 
 def hold_rows(connection: sqlite3.Connection, scope: Scope) -> list[str]:
@@ -344,6 +445,20 @@ def _create_file(path: Path) -> None:
         raise StateError(f"{path} already exists") from exc
     except OSError as exc:
         raise StateError(f"cannot create {path}: {exc.strerror}") from exc
+
+
+def _sync_directory(path: Path) -> None:
+    """Make a new name in ``path`` survive a power loss, where the system can do that."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def _check_file(path: Path) -> None:

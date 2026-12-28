@@ -27,6 +27,7 @@ from ncp.consistency.errors import (
 )
 from ncp.consistency.sources import SourceState, Sources, is_held, read_value
 from ncp.consistency.state import Sidecar, dumps
+from ncp.consistency.witness import recovery_pending
 
 MAX_ASSUMPTIONS = 256
 MAX_UPSTREAM = 256
@@ -404,6 +405,7 @@ class ContractRegistry:
             with self.state.read() as connection:
                 latest = self._load(connection, scope, contract_id)
                 incomplete = _incomplete(connection, scope)
+                pending = recovery_pending(connection)
             if latest is None:
                 return unknown("contract_unavailable")
             if latest[0].revision != contract.revision:
@@ -411,6 +413,8 @@ class ContractRegistry:
                               revision=latest[0].revision, warnings=check.warnings)
             if incomplete:
                 return result(ContractStatus.UNKNOWN, [Reason("impact_incomplete")], warnings=check.warnings)
+            if pending:  # holds may be missing from a restored copy
+                return result(ContractStatus.UNKNOWN, [Reason("recovery_pending")], warnings=check.warnings)
             status = ContractStatus.VALID
         return result(status, reasons, revision=current, warnings=check.warnings,
                       observed_revisions=check.observed)
@@ -552,6 +556,7 @@ class ContractRegistry:
         with self.state.read() as connection:
             loaded = self._load(connection, scope, contract_id)
             incomplete = _incomplete(connection, scope)
+            pending = recovery_pending(connection)
         if loaded is None:
             raise NotFound("contract not found")
         contract, holds = loaded
@@ -559,11 +564,12 @@ class ContractRegistry:
             raise RevisionConflict(f"contract is at revision {contract.revision}")
         check = self._check(contract, scope, grant)
         reasons = [*check.reasons, *(Reason("active_hold") for _ in holds)]
-        if reasons or incomplete:
+        if reasons or incomplete or pending:
             stale = any(r.code in _STALE_CODES for r in reasons)
             return Validation(
                 ContractStatus.STALE if stale else ContractStatus.UNKNOWN, contract_id, contract.revision,
-                now, tuple(reasons) or (Reason("impact_incomplete"),), check.warnings, check.observed,
+                now, tuple(reasons) or (Reason("impact_incomplete" if incomplete else "recovery_pending"),),
+                check.warnings, check.observed,
             )
         with self.state.transaction() as connection:
             latest = self._load(connection, scope, contract_id)

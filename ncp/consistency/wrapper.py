@@ -31,6 +31,7 @@ from ncp.consistency.quarantine import (
 )
 from ncp.consistency.sources import SourceState, Sources
 from ncp.consistency.state import Sidecar
+from ncp.consistency.witness import StoreWitness, Witness
 from ncp.types import Whisper
 
 
@@ -42,13 +43,17 @@ class Consistency:
         clock: Clock | None = None, config: NCPConfig | None = None, limits: WalkLimits | None = None,
         transport: Transport | None = None, delivery: DeliveryPolicy | None = None,
         ontology: OntologyPaths | None = None, quarantine_policy: QuarantinePolicy | None = None,
-        publishing: bool = True,
+        publishing: bool = True, witness: Witness | None = None,
     ) -> None:
         self.state = state
         self.scope = scope
         self.directory = directory
         self.clock = clock or state.clock
         self.sources = Sources(store, config=config)
+        if witness is not None:
+            state.witness = witness
+        elif state.witness is None and store is not None:
+            state.witness = StoreWitness(self.sources.store)
         self.contracts = ContractRegistry(state, self.sources, directory, self.clock)
         self.notifier = Notifier(state, self.sources, directory, self.clock, transport=transport,
                                  policy=delivery, ontology=ontology)
