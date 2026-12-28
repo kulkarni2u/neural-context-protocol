@@ -330,6 +330,11 @@ CREATE TABLE IF NOT EXISTS outcome_applications (
     PRIMARY KEY (outcome_id, chunk_id)
 );
 
+CREATE TABLE IF NOT EXISTS sidecar_witness (
+    project TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chunk_aliases (
     alias_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL,
@@ -628,6 +633,7 @@ class SQLiteStore(BaseStore):
         "decisions",
         "turn_chunks",
         "outcome_applications",
+        "sidecar_witness",
         "chunk_aliases",
         "improvement_problems",
         "improvement_attempts",
@@ -5451,6 +5457,26 @@ class SQLiteStore(BaseStore):
             if row is not None and row["pipeline_id"] == owner_pipeline:
                 targets.append((row, "raw_ref"))
         return targets
+
+    def get_sidecar_witness(self, project: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute("SELECT record FROM sidecar_witness WHERE project = ?", (project,)).fetchone()
+        return None if row is None else str(row["record"])
+
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+        with self._connect() as connection:
+            # NORMAL in WAL can lose the last commit on power loss.
+            connection.execute("PRAGMA synchronous=FULL")
+            if old is None:
+                cursor = connection.execute(
+                    "INSERT INTO sidecar_witness (project, record) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    (project, new),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE sidecar_witness SET record = ? WHERE project = ? AND record = ?", (new, project, old)
+                )
+        return cursor.rowcount == 1
 
     def forget_candidates(
         self,

@@ -983,6 +983,34 @@ class AsyncPgvectorStore(BaseStore):
                 rows = await self._afetchall(cur)
         return [str(r["chunk_id"]) for r in rows]
 
+    async def async_get_sidecar_witness(self, project: str) -> str | None:
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
+                    (project,),
+                )
+                rows = await self._afetchall(cur)
+        return str(rows[0]["record"]) if rows else None
+
+    async def async_swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+        if old is None:
+            statement = (
+                "INSERT INTO {schema}.{prefix}sidecar_witness (project, record) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING"
+            )
+            params: tuple[str, ...] = (project, new)
+        else:
+            statement = "UPDATE {schema}.{prefix}sidecar_witness SET record = %s WHERE project = %s AND record = %s"
+            params = (new, project, old)
+        async with self._aconnect() as conn:
+            async with conn.cursor() as cur:
+                # The server or role default may be off.
+                await cur.execute("SET LOCAL synchronous_commit = on")
+                await cur.execute(self._sql(statement), params)
+                changed = cur.rowcount == 1
+        return changed
+
     async def async_get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
         unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
         if not unique_ids:
@@ -4717,6 +4745,14 @@ class AsyncPgvectorStore(BaseStore):
     def get_chunk_aliases_for(self, ids: Sequence[str]) -> dict[str, str]:
         self._not_implemented("get_chunk_aliases_for")
         return {}  # unreachable
+
+    def get_sidecar_witness(self, project: str) -> str | None:
+        self._not_implemented("get_sidecar_witness")
+        return None  # unreachable
+
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+        self._not_implemented("swap_sidecar_witness")
+        return False  # unreachable
 
     def consolidate(self, **kwargs: Any) -> Any:  # type: ignore[override]
         self._not_implemented("consolidate")

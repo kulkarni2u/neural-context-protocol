@@ -498,6 +498,11 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_improvement_attempts_problem
     ON {schema}.{prefix}improvement_attempts (problem_id);
 CREATE INDEX IF NOT EXISTS {prefix}idx_improvement_attempts_candidate
     ON {schema}.{prefix}improvement_attempts (candidate_chunk_id);
+
+CREATE TABLE IF NOT EXISTS {schema}.{prefix}sidecar_witness (
+    project TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+);
 """
 
 
@@ -5676,6 +5681,40 @@ class PgvectorStore(BaseStore):
                 if row["pipeline_id"] == owner_pipeline:
                     targets.append((row, "raw_ref"))
         return targets
+
+    def get_sidecar_witness(self, project: str) -> str | None:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
+                    (project,),
+                )
+                rows = self._fetchall(cursor)
+            finally:
+                self._close_cursor(cursor)
+        return str(rows[0]["record"]) if rows else None
+
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+        if old is None:
+            statement = (
+                "INSERT INTO {schema}.{prefix}sidecar_witness (project, record) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING"
+            )
+            params: tuple[str, ...] = (project, new)
+        else:
+            statement = "UPDATE {schema}.{prefix}sidecar_witness SET record = %s WHERE project = %s AND record = %s"
+            params = (new, project, old)
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            try:
+                # The server or role default may be off.
+                cursor.execute("SET LOCAL synchronous_commit = on")
+                cursor.execute(self._sql(statement), params)
+                changed = cursor.rowcount == 1
+            finally:
+                self._close_cursor(cursor)
+        return changed
 
     def forget_candidates(
         self,
