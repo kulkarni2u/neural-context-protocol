@@ -447,7 +447,8 @@ A command that only reads cannot clear up after a killed writer. It says so; run
    ```
 
 5. Every task now has to be [revalidated](../consistency/contracts.md) with fresh
-   evidence. Start the workers again. A process that ran throughout a restore of a
+   evidence, and every [branch](../consistency/branches.md) that was not fully merged
+   has to be approved again. Start the workers again. A process that ran throughout a restore of a
    sidecar that was never enrolled has to be restarted if it had read a newer one.
 
 Exit status: 0 closed, 1 still open (`still_open` says why; always after a dry run),
@@ -455,7 +456,8 @@ Exit status: 0 closed, 1 still open (`still_open` says why; always after a dry r
 of the audit rows the file lacks: `null` if it lacks none, and `null` in place of a number
 that is not known. `scopes` lists for each pipeline what is on hold, and what was
 placed, had changed and was held for this incident. The counts are complete; ids are
-listed up to 100, and only of chunks that you may see. If the store cannot be reached,
+listed up to 100, and only of chunks that you may see. `approvals_withdrawn`
+counts the branch approvals that closing took back. If the store cannot be reached,
 the error is `store_unavailable` and the exit status 2. In Python: `witness_status`,
 `enrol` and `reopen` of `ncp.integration`; a refusal has the report as `exc.report`.
 
@@ -470,8 +472,10 @@ What `reopen` does, in this order:
   walks, and opens a hold for each required assumption of each active contract.
   That covers a source that was changed and changed back meanwhile. Holds and
   contracts of the copy are never cleared.
-- It closes the recovery, unless something is left over. Both rows stay in the audit
-  trail, with reason and evidence. Evidence that is older than this does not
+- It closes the recovery, unless something is left over. In the same step it
+  withdraws every branch approval that is not used up, in all pipelines, with an
+  audit row for each. Both rows of the recovery stay in the audit trail, with reason
+  and evidence. Evidence that is older than this does not
   revalidate a task and does not release a hold.
 
 A run that was refused, interrupted or killed can be repeated with the same
@@ -538,8 +542,11 @@ with its data, and the sidecar is in step, reads go on right after the bind.
 - An older copy put in place by hand if the sidecar was never enrolled, or was enrolled
   with a witness file and the key says `store` now.
 - Whoever can write to both the sidecar and the witness.
-- An approval of a branch that is in the restored copy. Until it expires it can be
-  applied after reopening, also if the branch was abandoned in the part that is missing.
+- A branch merge that was published after a backup from before `propose_merge`. The
+  restored sidecar does not know that proposal, so an added entry can be stored a
+  second time if somebody proposes the branch again and a reviewer approves it. Check
+  for the entry before approving, and abandon the branch if it is there. A published
+  entry that has since been removed is likewise not recognised under another request id.
 - Two copies of a project, if a reviewer reopens the copy and afterwards the original:
   both go on, each on its own.
 - An older NCP version ignores the witness and the mark of `restore`, and lets an

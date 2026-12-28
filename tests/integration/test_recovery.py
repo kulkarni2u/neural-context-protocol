@@ -47,6 +47,7 @@ from ncp.integration import (
     witness_status,
 )
 from ncp.integration.binding import expected_binding
+from ncp.integration.service import knowledge_directory
 from ncp.context_policy import AccessFilter
 from ncp.principals import Principal
 from ncp.stores.base import NCPStoreUnavailableError
@@ -194,7 +195,7 @@ def _outcome(scene: Scene) -> dict[str, Any]:
 
 UNDISTURBED = {
     "last": "recovery_closed",
-    "closed": {"holds_placed": [[PIPE, HELD_LATER]], "drift": 1, "contracts_held": 2},
+    "closed": {"holds_placed": [[PIPE, HELD_LATER]], "drift": 1, "contracts_held": 2, "approvals_withdrawn": 0},
     "holds": [(TASK, "basis", "incident", "open"), (OTHER, "other", "poll", "open")],
     "items": [(HELD_LATER, "quarantined"), (HELD_BEFORE, "quarantined")], "incomplete": [],
 }
@@ -223,7 +224,8 @@ async def _elsewhere(scene: Scene, action: str, kill: Any = None, **options: Any
 
 
 def child(text: str) -> None:
-    """Dies at ``kill``: ``["before" | "after", n]`` is around the n-th change of the witness, ``"link"`` after its file is made."""
+    """Dies at ``kill``: ``["before" | "after", n]`` is around the n-th change of the witness, ``"link"`` after its file
+    is made, ``"written"`` after the first chunk that is written to the store."""
     spec = json.loads(text)
     changes = [0]
 
@@ -246,13 +248,17 @@ def child(text: str) -> None:
     if spec["kill"] == "link":
         link = os.link
         setattr(os, "link", lambda *args: (link(*args), os._exit(9)))
+    if spec["kill"] == "written":
+        write = api.write_memory
+        setattr(api, "write_memory", lambda *args, **kwargs: (write(*args, **kwargs), os._exit(9)))
     config = load_config(cwd=spec["project"])
 
     def run(store: Any) -> dict[str, Any]:
         try:
-            found = getattr(recovery, spec["action"])(config, store, **spec["options"])
+            action = _apply_here if spec["action"] == "apply" else getattr(recovery, spec["action"])
+            found = action(config, store, **spec["options"])
         except ConsistencyError as exc:
-            found = {"error": exc.code}
+            found = {"error": exc.code, "message": str(exc)}
         return {**found, "changes": changes[0]}
 
     if spec["kind"] != "pgvector-async":
@@ -1834,5 +1840,642 @@ def test_a_recovery_that_is_closed_leaves_both_rows(deployment) -> None:
             assert held == [(f"stated as missing in {report['incident']}", "proof", "rita")]
             with d.state.read() as connection:
                 assert recovery_pending(connection) is None
+
+    anyio.run(main)
+
+
+# -- approvals of branches ----------------------------------------------------------------
+
+TEXTS = {"a": "slow database writes cause the lag", "b": "skewed partition keys overload a few consumers"}
+
+
+def _bridged(d: Any) -> Any:
+    return AsyncStoreBridge(d.store) if d.is_async else d.store
+
+
+def _apply_here(
+    config: Any, store: Any, *, pipeline_id: str, principal: str, approval_id: str, request_id: str,
+) -> dict[str, Any]:
+    """``apply`` as a new process makes it."""
+    store = AsyncStoreBridge(store) if hasattr(store, "async_get_chunk_records_by_ids") else store
+    guarded = Consistency.open(
+        config.project_root / config.knowledge.sidecar, store=store, directory=knowledge_directory(config),
+        scope=Scope("team", pipeline_id, principal), config=config, witness=configured_witness(config, store))
+    return guarded.apply(approval_id, request_id).to_dict()
+
+
+async def _apply(
+    scene: Scene, approval_id: str, request_id: str = "r1", *, kill: Any = None, who: str = "alice",
+) -> dict[str, Any]:
+    return await _elsewhere(scene, "apply", kill, principal=who, approval_id=approval_id, request_id=request_id)
+
+
+async def _as(scene: Scene, scope: Scope, method: str, *args: Any, **kwargs: Any) -> Any:
+    """Like ``Scene.act``, in any principal scope."""
+    guarded: Any = await AsyncConsistency.open(
+        scene.d.state.path, store=scene.d.store, directory=scene.d.directory, clock=scene.d.clock, scope=scope,
+        witness=configured_witness(scene.config, _bridged(scene.d)))
+    return await getattr(guarded, method)(*args, **kwargs)
+
+
+async def _approve(scene: Scene, proposal: Any, scope: Scope | None = None) -> Any:
+    return await _as(scene, scope or scene.d.scope("rita"), "approve", proposal.proposal_id, proposal.digest, "checked")
+
+
+async def _proposed(
+    scene: Scene, *keys: str, scope: Scope | None = None, replaces: str | None = None,
+) -> tuple[Any, str]:
+    """An approvable proposal of one entry per key, and its branch. The first entry may replace a source."""
+    d, scope = scene.d, scope or scene.d.scope("alice")
+    base = {}
+    if replaces:
+        await d.write(replaces, f"{replaces} is not known")
+        base[replaces] = (await _as(scene, scope, "source", replaces)).revision
+    branch = await _as(scene, scope, "fork", base, name="-".join(keys))
+    for revision, key in enumerate(keys, start=1):
+        evidence = await d.write(f"ev_{scope.principal_scope}_{scope.pipeline_id}_{key}", f"measured {key}",
+                                 pipeline_id=scope.pipeline_id)
+        await _as(scene, scope, "put_entry", branch.branch_id, revision, BranchEntry(
+            key, TEXTS[key], evidence_ids=(evidence,), base_source_id=replaces if revision == 1 else None))
+    proposal = await _as(scene, scope, "propose_merge", branch.branch_id, base)
+    assert proposal.status == "pending", proposal.conflicts
+    return proposal, branch.branch_id
+
+
+def _stored(d: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    """Every chunk and edge in the store, asked for directly."""
+    chunks = "SELECT chunk_id, content FROM {}chunks ORDER BY 1"
+    edges = "SELECT src_chunk_id, dst_chunk_id, edge_type FROM {}chunk_edges ORDER BY 1, 2, 3"
+    if not hasattr(d.store, "dsn"):
+        connection = sqlite3.connect(d.store.path)
+        try:
+            return tuple(connection.execute(sql.format("")).fetchall() for sql in (chunks, edges))  # type: ignore
+        finally:
+            connection.close()
+    import psycopg
+
+    with psycopg.connect(d.store.dsn) as connection:
+        return tuple(  # type: ignore
+            connection.execute(sql.format(f"{d.store.schema}.t_")).fetchall() for sql in (chunks, edges))
+
+
+def _copies(d: Any) -> list[int]:
+    """How often each text of an entry is stored."""
+    contents = [content for _, content in _stored(d)[0]]
+    return [contents.count(text) for text in TEXTS.values()]
+
+
+def _left(scene: Scene) -> tuple[Any, ...]:
+    """What a refused ``apply`` has to leave as it was."""
+    return (_stored(scene.d), scene.rows("SELECT * FROM proposals ORDER BY proposal_id"),
+            scene.rows("SELECT * FROM audit ORDER BY seq"))
+
+
+async def _withdrawn(scene: Scene, approval_id: str, proposal: Any, request_id: str = "r1") -> None:
+    """The old id gets a plain refusal, in a new process, and nothing is written."""
+    before = _left(scene)
+    found = await _apply(scene, approval_id, request_id)
+    assert found.get("error") == "transition_refused", found
+    for part in ("withdrawn", "approve", proposal.proposal_id, "new approval id"):
+        assert part in found["message"], found
+    assert _left(scene) == before
+
+
+async def _refused_apply(scene: Scene, approval_id: str, request_id: str = "r1") -> None:
+    """Refused one way or another: an older file may never have heard of this id."""
+    before = _left(scene)
+    found = await _apply(scene, approval_id, request_id)
+    assert found.get("error") in ("transition_refused", "not_found"), found
+    assert _left(scene) == before
+
+
+@pytest.mark.parametrize("how, enrolled", [("restore", False), ("restore", True), ("copy", True)],
+                         ids=["restored-legacy", "restored", "copied"])
+def test_an_approval_from_before_a_recovery_publishes_nothing(deployment, kind, how, enrolled) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=enrolled)
+            proposal, branch = await _proposed(scene, "a")
+            old = await _approve(scene, proposal)
+            backup = d.state.backup(d.project / "approved.db")
+            await scene.act("alice", "abandon", branch, 2, "wrong idea")
+            _replace(scene, backup, how)
+            assert await scene.paused()
+            d.clock.advance(60)
+            await scene.close()
+            assert d.clock.now() < old.expires_at
+            await _withdrawn(scene, old.approval_id, proposal)
+            await _withdrawn(scene, old.approval_id, proposal, "r2")
+
+            fresh = await _approve(scene, proposal)
+            assert fresh.approval_id != old.approval_id
+            await _withdrawn(scene, old.approval_id, proposal)
+            done = await _apply(scene, fresh.approval_id)
+            assert (done["status"], done["replayed"]) == ("applied", False), done
+            again = await _apply(scene, fresh.approval_id)
+            assert (again["status"], again["replayed"]) == ("applied", True), again
+            assert _copies(d) == [1, 0]
+            await _withdrawn(scene, old.approval_id, proposal)
+
+    anyio.run(main)
+
+
+def test_every_recovery_withdraws_the_approvals_again(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a")
+            first = await _approve(scene, proposal)
+            backups = [d.state.backup(d.project / "first.db")]
+
+            async def recover(backup: Path, proof: str) -> None:
+                _replace(scene, backup, "restore")
+                await scene.close(proof)
+
+            await recover(backups[0], "proof1")
+            second = await _approve(scene, proposal)
+            await recover(d.state.backup(d.project / "second.db"), "proof2")
+            await _withdrawn(scene, first.approval_id, proposal)
+            await _withdrawn(scene, second.approval_id, proposal)
+            third = await _approve(scene, proposal)
+            assert len({first.approval_id, second.approval_id, third.approval_id}) == 3
+
+            await recover(backups[0], "proof3")  # the first backup once more
+            await _withdrawn(scene, first.approval_id, proposal)
+            for stale in (second, third):
+                await _refused_apply(scene, stale.approval_id)
+            last = await _approve(scene, proposal)
+            assert (await _apply(scene, last.approval_id))["status"] == "applied"
+            assert _copies(d) == [1, 0]
+            for stale in (first, second, third):
+                await _refused_apply(scene, stale.approval_id)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("backup_when, then", [("interrupted", "nothing"), ("approved", "killed"),
+                                               ("approved", "applied")])
+def test_a_merge_that_began_before_a_recovery_is_published_once(deployment, kind, backup_when, then) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a", "b", replaces="cause")
+            old = await _approve(scene, proposal)
+            if backup_when == "interrupted":
+                assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            backup = d.state.backup(d.project / "merge.db")
+            if then == "killed":
+                assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            elif then == "applied":
+                assert (await _apply(scene, old.approval_id))["status"] == "applied"
+            published = [1, 1] if then == "applied" else [1, 0]
+            assert _copies(d) == published
+            _replace(scene, backup, "restore")
+            await scene.close()
+
+            await _withdrawn(scene, old.approval_id, proposal, "r2" if backup_when == "approved" else "r1")
+            fresh = await _approve(scene, proposal)
+            if backup_when == "approved":  # the restored file does not know the request id
+                before = _left(scene)
+                found = await _apply(scene, fresh.approval_id, "r2")
+                assert found.get("error") == "change_conflict" and "request r1 " in found["message"], found
+                assert "apply it with that request id" in found["message"]
+                assert _left(scene) == before and _copies(d) == published
+            done = await _apply(scene, fresh.approval_id)
+            assert done["status"] == "applied", done
+            assert _copies(d) == [1, 1]
+            assert (await _apply(scene, fresh.approval_id))["replayed"] and _copies(d) == [1, 1]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("approved_again", [False, True], ids=["withdrawn", "approved-again"])
+@pytest.mark.parametrize("when", ["before_the_claim", "before_the_write", "after_the_first_write"])
+def test_an_apply_under_way_writes_nothing_after_a_recovery(
+    deployment, kind, monkeypatch, when, approved_again
+) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a", "b")
+            old = await _approve(scene, proposal)
+            backup = d.state.backup(d.project / "approved.db")
+            fresh: list[Any] = []
+            done: list[tuple[Any, ...]] = []
+
+            async def recover() -> None:
+                _replace(scene, backup, "restore")
+                await scene.close()
+                if approved_again:
+                    fresh.append(await _approve(scene, proposal))
+
+            def meanwhile() -> None:
+                if not done:
+                    done.append(())
+                    anyio.from_thread.run(recover)
+                    done[0] = _stored(d)
+
+            def apply() -> None:
+                store = _bridged(d)
+                guarded = Consistency.open(
+                    d.state.path, store=store, directory=d.directory, scope=d.scope("alice"), clock=d.clock,
+                    witness=configured_witness(scene.config, store))
+                owner, name = {
+                    "before_the_claim": (guarded.branches, "_claim"),
+                    "before_the_write": (guarded.branches, "_evidence"),
+                    "after_the_first_write": (api, "write_memory"),
+                }[when]
+                real = getattr(owner, name)
+
+                def watched(*args: Any, **kwargs: Any) -> Any:
+                    if when == "before_the_claim":
+                        meanwhile()
+                        return real(*args, **kwargs)
+                    found = real(*args, **kwargs)
+                    meanwhile()
+                    return found
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(owner, name, watched)
+                    guarded.apply(old.approval_id, "r1")
+
+            with pytest.raises(TransitionRefused, match="withdrawn"):
+                await anyio.to_thread.run_sync(apply)
+            assert _stored(d) == done[0], "nothing is written once the recovery is closed"
+            assert _copies(d) == ([1, 0] if when == "after_the_first_write" else [0, 0])
+
+            approval = fresh[0] if fresh else await _approve(scene, proposal)
+            assert (await _apply(scene, approval.approval_id))["status"] == "applied"
+            assert _copies(d) == [1, 1]
+
+    anyio.run(main)
+
+
+def test_a_merge_left_applying_can_be_abandoned_after_a_recovery(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, branch = await _proposed(scene, "a", "b")
+            old = await _approve(scene, proposal)
+            assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            _replace(scene, d.state.backup(d.project / "applying.db"), "restore")
+            await scene.close()
+            await scene.act("alice", "abandon", branch, 3, "wrong idea")
+            assert scene.rows("SELECT status FROM proposals") == [("stale",)]
+            await _withdrawn(scene, old.approval_id, proposal)
+            assert _copies(d) == [1, 0]
+
+    anyio.run(main)
+
+
+def test_a_recovery_withdraws_the_approvals_of_every_scope(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            for name in ("rita", "alice"):
+                d.grant(name, reviewer=name == "rita", pipelines=(PIPE, "second"))
+            scene = await _scene(d, kind)
+            for name in ("rita", "alice"):
+                d.directory.grant("other", Principal(
+                    name, name, None, frozenset({"verify"} if name == "rita" else ())))
+            scopes = [d.scope(), d.scope(pipeline="second"), Scope("other", PIPE, "alice")]
+            waiting = []
+            for scope in scopes:
+                proposal, _ = await _proposed(scene, "a", scope=scope)
+                reviewer = Scope(scope.principal_scope, scope.pipeline_id, "rita")
+                waiting.append((scope, reviewer, proposal, await _approve(scene, proposal, reviewer)))
+            applied, _ = await _proposed(scene, "b")
+            used = await _approve(scene, applied)
+            assert (await _apply(scene, used.approval_id, "done"))["status"] == "applied"
+            _replace(scene, d.state.backup(d.project / "all.db"), "restore")
+            report = await scene.close()
+
+            for scope, reviewer, _, approval in waiting:
+                for who in (scope, reviewer):
+                    with pytest.raises(TransitionRefused, match="withdrawn"):
+                        await _as(scene, who, "apply", approval.approval_id, "r1")
+
+            assert [(s["principal_scope"], s["pipeline"], s["approvals_withdrawn"]) for s in report["scopes"]] == [
+                ("other", PIPE, 1), ("team", PIPE, 1), ("team", "second", 1)]
+            assert scene.recoveries()[-1][1]["approvals_withdrawn"] == 3
+            rows = scene.rows("SELECT principal_scope, pipeline_id, actor, entity_kind, entity_id, from_state,"
+                              " to_state, detail_json FROM audit WHERE action='approval_withdrawn'")
+            assert sorted((*row[:7], json.loads(row[7])) for row in rows) == sorted(
+                (scope.principal_scope, scope.pipeline_id, "rita", "proposal", proposal.proposal_id, "approved",
+                 "pending", {"approval": approval.approval_id, "incident": report["incident"]})
+                for scope, _, proposal, approval in waiting)
+            assert scene.rows("SELECT approval_id, approver, approval_expires_at, status FROM proposals"
+                              " WHERE proposal_id<>?", applied.proposal_id) == [(None, None, None, "pending")] * 3
+            replay = await _apply(scene, used.approval_id, "done")
+            assert (replay["status"], replay["replayed"]) == ("applied", True), "it keeps its id"
+
+            d.grant("bob", pipelines=(PIPE,))
+            before = _left(scene)
+            found = await _apply(scene, waiting[0][3].approval_id, who="bob")
+            assert found["error"] == "not_found" and "withdrawn" not in found["message"], found
+            assert _left(scene) == before
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("then", ["applied", "killed"])
+@pytest.mark.parametrize("taken_after", ["approve", "propose_merge"])
+def test_another_proposal_of_the_branch_does_not_publish_again(deployment, kind, taken_after, then) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            first, branch = await _proposed(scene, "a", "b")
+            if taken_after == "approve":
+                old = await _approve(scene, first)
+            backup = d.state.backup(d.project / "branch.db")
+            if taken_after == "propose_merge":
+                old = await _approve(scene, first)
+            if then == "killed":
+                assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            else:
+                assert (await _apply(scene, old.approval_id))["status"] == "applied"
+            published = [1, 1] if then == "applied" else [1, 0]
+            _replace(scene, backup, "restore")
+            await scene.close()
+
+            second = await scene.act("alice", "propose_merge", branch, {})
+            other = await _approve(scene, second)
+            before = _left(scene)
+            found = await _apply(scene, other.approval_id, "r2")
+            assert found.get("error") == "transition_refused", found
+            assert f"started as request r1 of proposal {first.proposal_id} before the recovery" in found["message"]
+            assert "finish that one first" in found["message"]
+            assert _left(scene) == before and _copies(d) == published
+
+            fresh = await _approve(scene, first)
+            done = await _apply(scene, fresh.approval_id)
+            assert done["status"] == "applied", done
+            assert _copies(d) == [1, 1]
+            late = await _apply(scene, other.approval_id, "r2")
+            assert late["status"] == "stale", late
+            assert _copies(d) == [1, 1]
+            assert scene.rows("SELECT status FROM proposals WHERE proposal_id=?", second.proposal_id) == [("stale",)]
+
+    anyio.run(main)
+
+
+def test_a_merge_published_under_two_request_ids_can_only_be_abandoned(deployment, kind) -> None:
+    """As a write that passed its last check can leave it: going on with either id stores the other one's entries again."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, branch = await _proposed(scene, "a", "b")
+            old = await _approve(scene, proposal)
+            backup = d.state.backup(d.project / "twice.db")
+            assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            evidence = f"ev_team_{PIPE}_b"
+            await d.write(Branches._chunk_id(d.scope(), proposal.proposal_id, "r2", "b"), TEXTS["b"],
+                          source_refs=["r2", evidence], caused_by=evidence)
+            _replace(scene, backup, "restore")
+            await scene.close()
+
+            fresh = await _approve(scene, proposal)
+            before = _left(scene)
+            for request in ("r1", "r2", "r3"):
+                found = await _apply(scene, fresh.approval_id, request)
+                assert found.get("error") == "change_conflict", found
+                assert "several request ids" in found["message"] and "abandoned" in found["message"], found
+            assert _left(scene) == before and _copies(d) == [1, 1]
+            await scene.act("alice", "abandon", branch, 3, "published twice")
+            assert scene.rows("SELECT status FROM branches") == [("abandoned",)]
+            assert _copies(d) == [1, 1]
+
+    anyio.run(main)
+
+
+def test_a_merge_bound_to_one_request_id_and_published_under_another_can_only_be_abandoned(deployment, kind) -> None:
+    """The id that published is no way out either, as the file refuses it."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, branch = await _proposed(scene, "a", "b")
+            old = await _approve(scene, proposal)
+            await _bind_request(scene, old.approval_id)
+            backup = d.state.backup(d.project / "bound.db")
+            evidence = f"ev_team_{PIPE}_b"
+            await d.write(Branches._chunk_id(d.scope(), proposal.proposal_id, "r2", "b"), TEXTS["b"],
+                          source_refs=["r2", evidence], caused_by=evidence)
+            _replace(scene, backup, "restore")
+            await scene.close()
+
+            fresh = await _approve(scene, proposal)
+            before = _left(scene)
+            found = await _apply(scene, fresh.approval_id)
+            assert found.get("error") == "change_conflict" and "abandoned" in found["message"], found
+            assert "apply it with that request id" not in found["message"]
+            assert _left(scene) == before and _copies(d) == [0, 1]
+            await scene.act("alice", "abandon", branch, 3, "published twice")
+            assert _copies(d) == [0, 1]
+
+    anyio.run(main)
+
+
+def test_a_call_whose_approval_was_withdrawn_does_not_end_the_merge(deployment, kind, monkeypatch) -> None:
+    """It comes to its own, expired approval only after a recovery and a fresh approval."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a")
+            old = await _approve(scene, proposal)
+            backup = d.state.backup(d.project / "expired.db")
+            fresh: list[Any] = []
+
+            async def recover() -> None:
+                d.clock.advance(old.expires_at - d.clock.now() + 1)
+                _replace(scene, backup, "restore")
+                await scene.close()
+                fresh.append(await _approve(scene, proposal))
+
+            def apply() -> None:
+                store = _bridged(d)
+                guarded = Consistency.open(
+                    d.state.path, store=store, directory=d.directory, scope=d.scope("alice"), clock=d.clock,
+                    witness=configured_witness(scene.config, store))
+                real = guarded.branches._participants
+
+                def meanwhile(*args: Any) -> Any:  # the first thing after the first transaction
+                    if not fresh:
+                        anyio.from_thread.run(recover)
+                    return real(*args)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(guarded.branches, "_participants", meanwhile)
+                    guarded.apply(old.approval_id, "r1")
+
+            with pytest.raises(TransitionRefused, match="withdrawn"):
+                await anyio.to_thread.run_sync(apply)
+            assert scene.rows("SELECT status, approval_id FROM proposals") == [("approved", fresh[0].approval_id)]
+            assert scene.rows("SELECT count(*) FROM audit WHERE action='merge_applied'") == [(0,)]
+            assert _copies(d) == [0, 0]
+            assert (await _as(scene, d.scope(), "apply", fresh[0].approval_id, "r1")).status == "applied"
+            assert _copies(d) == [1, 0]
+
+    anyio.run(main)
+
+
+async def _bind_request(scene: Scene, approval_id: str) -> None:
+    """An ``apply`` as r1 that publishes nothing, since publishing is off. The file knows the request id from then on."""
+    def apply() -> Any:
+        store = _bridged(scene.d)
+        guarded = Consistency.open(
+            scene.d.state.path, store=store, directory=scene.d.directory, scope=scene.d.scope("alice"),
+            clock=scene.d.clock, witness=configured_witness(scene.config, store))
+        guarded.branches.publishing = False
+        return guarded.apply(approval_id, "r1")
+
+    assert (await anyio.to_thread.run_sync(apply)).reason == "publication_unavailable"
+
+
+def test_a_bound_proposal_that_published_after_the_backup_blocks_the_others(deployment, kind) -> None:
+    """The restored file knows the request id, and that nothing had been published under it."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            first, branch = await _proposed(scene, "a")
+            old = await _approve(scene, first)
+
+            await _bind_request(scene, old.approval_id)
+            backup = d.state.backup(d.project / "bound.db")
+            assert (await _apply(scene, old.approval_id))["status"] == "applied"
+            _replace(scene, backup, "restore")
+            await scene.close()
+
+            second = await scene.act("alice", "propose_merge", branch, {})
+            other = await _approve(scene, second)
+            before = _left(scene)
+            found = await _apply(scene, other.approval_id, "r2")
+            assert found.get("error") == "transition_refused", found
+            assert f"request r1 of proposal {first.proposal_id}" in found["message"], found
+            assert _left(scene) == before and _copies(d) == [1, 0]
+            fresh = await _approve(scene, first)
+            assert (await _apply(scene, fresh.approval_id))["status"] == "applied"
+            assert _copies(d) == [1, 0]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("approved_again", [False, True], ids=["withdrawn", "approved-again"])
+@pytest.mark.parametrize("when", ["before_the_edges", "before_the_supersede"])
+def test_a_retry_under_way_completes_nothing_after_a_recovery(
+    deployment, kind, monkeypatch, when, approved_again
+) -> None:
+    """The chunk is there already; its edges and the retiring of what it replaces are writes too."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a", "b", replaces="cause")
+            old = await _approve(scene, proposal)
+            assert await _apply(scene, old.approval_id, kill="written") == {"killed": True}
+            backup = d.state.backup(d.project / "killed.db")
+            fresh: list[Any] = []
+            done: list[tuple[Any, ...]] = []
+
+            async def seen() -> tuple[Any, ...]:
+                replaced = (await d.raw("get_chunk_records_by_ids", ["cause"]))["cause"]["chunk"].superseded_by
+                return _stored(d), replaced, scene.rows("SELECT * FROM impacts ORDER BY 1, 2, 3")
+
+            async def recover() -> None:
+                _replace(scene, backup, "restore")
+                await scene.close()
+                if approved_again:
+                    fresh.append(await _approve(scene, proposal))
+                done.append(await seen())
+
+            def apply() -> None:
+                store = _bridged(d)
+                guarded = Consistency.open(
+                    d.state.path, store=store, directory=d.directory, scope=d.scope("alice"), clock=d.clock,
+                    witness=configured_witness(scene.config, store))
+                owner, name = ((guarded.branches, "_participants") if when == "before_the_edges"
+                               else (store, "add_chunk_edges"))
+                real = getattr(owner, name)
+
+                def watched(*args: Any, **kwargs: Any) -> Any:
+                    found = real(*args, **kwargs)
+                    if not done:
+                        anyio.from_thread.run(recover)
+                    return found
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(owner, name, watched)
+                    guarded.apply(old.approval_id, "r1")
+
+            with pytest.raises(TransitionRefused, match="withdrawn"):
+                await anyio.to_thread.run_sync(apply)
+            assert await seen() == done[0], "nothing is written once the recovery is closed"
+            assert done[0][1] is None and _copies(d) == [1, 0]
+
+            approval = fresh[0] if fresh else await _approve(scene, proposal)
+            assert (await _apply(scene, approval.approval_id))["status"] == "applied"
+            (_, edges), replaced, _ = await seen()
+            chunk = Branches._chunk_id(d.scope(), proposal.proposal_id, "r1", "a")
+            assert replaced == chunk and _copies(d) == [1, 1]
+            assert [e for e in edges if e[0] == chunk and e[2] == "derived_from"] != []
+
+    anyio.run(main)
+
+
+def test_the_store_is_asked_before_the_sidecar_is_locked(deployment, kind, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            proposal, _ = await _proposed(scene, "a")
+            _replace(scene, d.state.backup(d.project / "asked.db"), "restore")
+            await scene.close()
+            approval = await _approve(scene, proposal)
+            locked: list[bool] = []
+
+            def apply() -> str:
+                store = _bridged(d)
+                guarded = Consistency.open(
+                    d.state.path, store=store, directory=d.directory, scope=d.scope("alice"), clock=d.clock,
+                    witness=configured_witness(scene.config, store))
+                real = store.get_chunk_edges
+
+                def asked(*args: Any, **kwargs: Any) -> Any:
+                    if "caused_by" in kwargs.get("edge_types", ()):
+                        other = sqlite3.connect(d.state.path, timeout=0, isolation_level=None)
+                        try:
+                            other.execute("BEGIN IMMEDIATE")
+                            other.execute("ROLLBACK")
+                            locked.append(False)
+                        except sqlite3.OperationalError:
+                            locked.append(True)
+                        finally:
+                            other.close()
+                    return real(*args, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(store, "get_chunk_edges", asked)
+                    with pytest.raises(NotFound):
+                        guarded.apply("apr_unknown", "r1")
+                    assert locked == [], "an id that is not there costs no store read"
+                    return guarded.apply(approval.approval_id, "r1").status
+
+            assert await anyio.to_thread.run_sync(apply) == "applied"
+            assert locked == [False]
+
+    anyio.run(main)
+
+
+def test_what_cannot_be_a_request_id_is_not_taken_for_one(deployment) -> None:
+    """A chunk refuses whitespace itself, but not a length that no ``apply`` would take."""
+    first = "r" * 257
+
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            proposal, _ = await _proposed(scene, "a")
+            evidence = f"ev_team_{PIPE}_a"
+            await d.write(Branches._chunk_id(d.scope(), proposal.proposal_id, first, "a"), "something else",
+                          source_refs=[first, evidence], caused_by=evidence)
+            _replace(scene, d.state.backup(d.project / "odd.db"), "restore")
+            await scene.close()
+            approval = await _approve(scene, proposal)
+            assert (await _apply(scene, approval.approval_id))["status"] == "applied"
 
     anyio.run(main)

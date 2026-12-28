@@ -216,7 +216,7 @@ class Consistency:
     def apply(self, approval_id: str, request_id: str) -> MergeResult:
         return self.branches.apply(approval_id, request_id, self.scope)
 
-    def unfinished_merges(self) -> list[dict[str, str]]:
+    def unfinished_merges(self) -> list[dict[str, str | None]]:
         return self.branches.unfinished(self.scope)
 
     # -- maintenance (feature 12) --------------------------------------------

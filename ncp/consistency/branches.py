@@ -8,6 +8,8 @@ id, and a retry looks for that chunk before writing anything.
 
 While the sidecar is a restored one that nobody has reviewed, nothing is
 proposed, approved or published: a hold on a base or on evidence may be missing.
+Closing that review withdraws every approval that was not used up, since the
+file may also have lost that the branch was abandoned or published.
 """
 
 from __future__ import annotations
@@ -131,6 +133,35 @@ _DONE = frozenset({"published", "reconciled"})
 _WAS_PUBLISHED = _DONE | {"withdrawn", "not_linked"}
 # Overlapping attempts keep the higher outcome of an entry; anything else counts 0.
 _RANK = {"not_linked": 1, "published": 2, "reconciled": 2, "withdrawn": 3}
+
+
+def withdraw_approvals(state: Sidecar, connection: sqlite3.Connection, scope: Scope, **detail: Any) -> int:
+    """Take back every approval in the file, in the caller's transaction, with the reviewer of ``scope`` as actor.
+
+    For the close of a recovery: what the file lost may be that the branch was
+    abandoned or already published. Request ids and results stay, and so do the
+    ids of ended merges, which only ever replay. Returns how many were withdrawn.
+    """
+    rows = connection.execute(
+        "SELECT principal_scope, pipeline_id, proposal_id, status, approval_id FROM proposals"
+        " WHERE status IN ('approved', 'applying', 'partial') AND approval_id IS NOT NULL").fetchall()
+    for row in rows:
+        theirs = Scope(row["principal_scope"], row["pipeline_id"], scope.principal)
+        status = "pending" if row["status"] == "approved" else "partial"
+        connection.execute(
+            "UPDATE proposals SET status=?, approver=NULL, approval_id=NULL, approval_expires_at=NULL, updated_at=?"
+            " WHERE principal_scope=? AND pipeline_id=? AND proposal_id=?",
+            (status, state.clock.now(), *theirs.key, row["proposal_id"]),
+        )
+        state.audit(connection, theirs, "approval_withdrawn", "proposal", row["proposal_id"],
+                    from_state=row["status"], to_state=status, approval=row["approval_id"], **detail)
+    return len(rows)
+
+
+def _withdrawn(proposal_id: str) -> TransitionRefused:
+    return TransitionRefused(
+        "the approval was withdrawn when the sidecar was recovered; a reviewer has to approve proposal"
+        f" {proposal_id} again, and apply has to use the new approval id")
 
 
 class Branches:
@@ -466,7 +497,8 @@ class Branches:
         """A reviewer other than the proposer accepts exactly this content on this base.
 
         Approving a partial merge again renews its approval, for the entries that
-        are still outstanding. The approval and request ids stay the same.
+        are still outstanding. The approval and request ids stay the same, except
+        after a recovery: what it withdrew gets a new approval id.
         """
         grant = authorize(self.directory, scope, reviewer=True)
         require_text(reason, "reason", limit=300)
@@ -513,15 +545,21 @@ class Branches:
         """Publish an approved proposal, or finish one that was interrupted.
 
         ``request_id`` is bound to the approval on first use. Call again with
-        the same one after any interruption; nothing is published twice.
+        the same one after any interruption; nothing is published twice. A closed
+        recovery withdraws the approval, also of a call that is under way.
         """
         grant = authorize(self.directory, scope)
         require_token(request_id, "request_id")
         now = self.clock.now()
+        published = self._published_before_recovery(approval_id, scope, grant)
         with self.state.transaction() as connection:
             require_reviewed(connection)
             self.state.require_in_step(connection)  # the store is written before the first audit row
-            row = self._proposal(connection, scope, "approval_id", approval_id)
+            try:
+                row = self._proposal(connection, scope, "approval_id", approval_id)
+            except NotFound:
+                self._refuse_withdrawn(connection, approval_id, scope, grant)
+                raise
             if row["proposer"] != scope.principal and not grant.is_reviewer:
                 raise NotFound("proposal not found")
             if row["request_id"] not in (None, request_id):
@@ -535,6 +573,7 @@ class Branches:
             ).fetchone()
             if self._merging(connection, scope, row["branch_id"], ("applying", "partial"), row["proposal_id"]):
                 raise TransitionRefused("another merge of this branch is unfinished; finish that one first")
+            self._require_first_request(published, row, request_id)
             connection.execute(
                 "UPDATE proposals SET request_id=?, status='applying', updated_at=? WHERE principal_scope=?"
                 " AND pipeline_id=? AND proposal_id=?", (request_id, now, *scope.key, row["proposal_id"]),
@@ -583,9 +622,9 @@ class Branches:
                 record = self.sources.records([chunk_id]).get(chunk_id)
             assert approver is not None
             try:
-                state = self._publish(entry, chunk_id, pins, scope, approver, author, request_id, record)
+                state = self._publish(row, entry, chunk_id, pins, scope, approver, author, request_id, record)
             except ConsistencyError as exc:
-                self._require_reviewed()  # a refusal of the whole merge, not the outcome of this entry
+                self._require_reviewed(row, scope)  # a refusal of the whole merge, not the outcome of this entry
                 state = exc.code
             except Exception as exc:  # the store failed: report it and stop, a retry reconciles
                 logger.warning("promotion of %s failed", key, exc_info=True)
@@ -594,6 +633,82 @@ class Branches:
             if state == "uncertain":
                 break
         return finish("pending", reason or "some_entries_not_published")
+
+    @staticmethod
+    def _refuse_withdrawn(connection: sqlite3.Connection, approval_id: str, scope: Scope, grant: Grant) -> None:
+        """Tell the proposer or a reviewer that this id was withdrawn. To anyone else it is just unknown."""
+        row = connection.execute(
+            "SELECT p.proposal_id, p.proposer FROM audit a JOIN proposals p ON p.principal_scope=a.principal_scope"
+            " AND p.pipeline_id=a.pipeline_id AND p.proposal_id=a.entity_id WHERE a.principal_scope=?"
+            " AND a.pipeline_id=? AND a.action='approval_withdrawn' AND json_extract(a.detail_json, '$.approval')=?",
+            (*scope.key, approval_id),
+        ).fetchone()
+        if row is not None and (row["proposer"] == scope.principal or grant.is_reviewer):
+            raise _withdrawn(row["proposal_id"])
+
+    def _published_before_recovery(self, approval_id: str, scope: Scope, grant: Grant) -> dict[str, set[str]]:
+        """The request ids that open proposals of this approval's branch have published under, by proposal.
+
+        A restored file may not know them, or not know that anything was written, and
+        chunk ids follow from the request id: every entry would be stored again. The
+        chunks do know it. That holds for each proposal of the branch, as a branch is
+        promoted once. Only a file that was recovered asks the store, and without the
+        write lock: what counts was published before the recovery, and one that is
+        closed meanwhile withdraws this approval.
+        """
+        with self.state.read() as connection:
+            if require_reviewed(connection) is None:
+                return {}
+            row = connection.execute(
+                "SELECT branch_id, proposer, status FROM proposals WHERE principal_scope=? AND pipeline_id=?"
+                " AND approval_id=?", (*scope.key, approval_id),
+            ).fetchone()
+            if (row is None or row["status"] in ("applied", "stale")
+                    or (row["proposer"] != scope.principal and not grant.is_reviewer)):
+                return {}
+            unfinished = connection.execute(
+                "SELECT proposal_id, items_json FROM proposals WHERE principal_scope=? AND pipeline_id=?"
+                " AND branch_id=? AND status NOT IN ('applied', 'stale')", (*scope.key, row["branch_id"]),
+            ).fetchall()
+        # evidence id -> the entries that cite it first, which is what their chunks name in caused_by.
+        cited: dict[str, list[tuple[str, str]]] = {}
+        for proposal in unfinished:
+            for entry in _entries(proposal):
+                if entry.evidence_ids:
+                    cited.setdefault(entry.evidence_ids[0], []).append((proposal["proposal_id"], entry.item_key))
+        if not cited:
+            return {}
+        # All of them: ours may be older than any number of other chunks that rest on the same evidence.
+        edges = self.sources.store.get_chunk_edges(
+            list(cited), edge_types=["caused_by", "derived_from"], direction="in", limit=None)
+        records = self.sources.records(edge.src_chunk_id for edge in edges)
+        found: dict[str, set[str]] = {}
+        for edge in edges:
+            chunk = records.get(edge.src_chunk_id, {}).get("chunk")
+            if chunk is None or not chunk.source_refs:
+                continue
+            try:
+                first = require_token(chunk.source_refs[0], "request_id")
+            except InvalidInput:
+                continue  # no apply was ever made with that
+            for proposal_id, key in cited[edge.dst_chunk_id]:
+                if chunk.chunk_id == self._chunk_id(scope, proposal_id, first, key):
+                    found.setdefault(proposal_id, set()).add(first)
+        return found
+
+    @staticmethod
+    def _require_first_request(published: Mapping[str, set[str]], row: sqlite3.Row, request_id: str) -> None:
+        """Refuse what would publish again something this branch has published already."""
+        own = published.get(row["proposal_id"], set())
+        if not own <= {request_id}:
+            if len(own) > 1 or row["request_id"] is not None:  # bound to this id: the other is refused
+                raise ChangeConflict("this merge was applied under several request ids; going on would store"
+                                     " entries again, so the branch has to be abandoned")
+            raise ChangeConflict(f"this merge was started as request {min(own)} before the recovery;"
+                                 " apply it with that request id")
+        for other in sorted(published.keys() - {row["proposal_id"]}):
+            raise TransitionRefused(f"another merge of this branch was started as request {min(published[other])} of"
+                                    f" proposal {other} before the recovery; finish that one first")
 
     def _participants(
         self, row: sqlite3.Row, pins: Mapping[str, str], entries: Sequence[BranchEntry], scope: Scope
@@ -641,6 +756,7 @@ class Branches:
             current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
             if current["status"] in ("applied", "stale"):
                 return f"merge_{current['status']}"
+            self._require_approval(current, row)
             if self._merging(connection, scope, row["branch_id"], ("applying", "partial"), row["proposal_id"]):
                 return "another_merge_unfinished"
             connection.execute(
@@ -650,8 +766,8 @@ class Branches:
         return None
 
     def _publish(
-        self, entry: BranchEntry, chunk_id: str, pins: Mapping[str, str], scope: Scope, approver: Grant,
-        author: str, request_id: str, record: dict[str, Any] | None,
+        self, row: sqlite3.Row, entry: BranchEntry, chunk_id: str, pins: Mapping[str, str], scope: Scope,
+        approver: Grant, author: str, request_id: str, record: dict[str, Any] | None,
     ) -> str:
         """Write one entry and retire what it replaces. Returns its state."""
         base = entry.base_source_id
@@ -671,12 +787,13 @@ class Branches:
             # No higher than its weakest evidence (the store itself caps at the strongest).
             lowest = min(evidence, key=lambda c: c.base_trust)
             chunk, _ = clamp_chunk_to_sources(chunk, [lowest])
-            self._require_reviewed()  # last, so it speaks for the holds that were read above
+            self._require_reviewed(row, scope)  # last, so it speaks for the holds that were read above
             if not api.write_memory(chunk, store=self.sources.store, config=self.sources.config,  # type: ignore[arg-type]
                                     allow_duplicate=True):
                 return "refused_by_store"
         elif existing.content != entry.content or request_id not in existing.source_refs:
             return "identity_conflict"
+        self._require_reviewed(row, scope)  # these are writes too, also for a chunk that was there already
         self.sources.store.add_chunk_edges([
             ChunkEdge(src_chunk_id=chunk_id, dst_chunk_id=evidence_id, edge_type="derived_from",
                       created_by="ncp_consistency") for evidence_id in entry.evidence_ids
@@ -687,6 +804,7 @@ class Branches:
             if not self._still_at(current, pins[base], {chunk_id}):
                 return "not_linked"  # someone replaced the base after our write; both are visible
             if current.chunk is None or current.chunk.chunk_id != chunk_id:
+                self._require_reviewed(row, scope)
                 if not self.sources.store.supersede(old, chunk_id):
                     return "not_linked"
             new_revision = self._resolve(base, scope).revision
@@ -725,6 +843,7 @@ class Branches:
             results: dict[str, dict[str, str]] = json.loads(current["results_json"])
             if current["status"] == "applied":
                 return MergeResult("applied", row["proposal_id"], request_id, results, replayed=True)
+            self._require_approval(current, row)  # a withdrawn call does not say how the merge ends
             for key, chunk_id in ids.items():
                 results.setdefault(key, {"state": "not_attempted", "chunk_id": chunk_id})
             states = {result["state"] for result in results.values()}
@@ -765,10 +884,11 @@ class Branches:
                              items={key: value["state"] for key, value in results.items()})
         return MergeResult(status, row["proposal_id"], request_id, results, why)
 
-    def unfinished(self, scope: Scope, *, limit: int = 100) -> list[dict[str, str]]:
+    def unfinished(self, scope: Scope, *, limit: int = 100) -> list[dict[str, str | None]]:
         """Merges that stopped part way: the caller's own, or all of them for a reviewer.
 
-        Retry each with the same request id."""
+        Retry each with the same request id. ``approval_id`` is None after a
+        recovery, until a reviewer has approved the proposal again."""
         grant = authorize(self.directory, scope)
         with self.state.read() as connection:
             rows = connection.execute(
@@ -781,11 +901,18 @@ class Branches:
 
     # -- helpers ---------------------------------------------------------
 
-    def _require_reviewed(self) -> None:
-        """Also that the file is the newest one, as far as its witness knows."""
+    def _require_reviewed(self, row: sqlite3.Row, scope: Scope) -> None:
+        """Also that the file is the newest one, as far as its witness knows, and still has this call's approval."""
         with self.state.exclusive() as connection:
             require_reviewed(connection)
             self.state.require_in_step(connection)
+            self._require_approval(self._proposal(connection, scope, "proposal_id", row["proposal_id"]), row)
+
+    @staticmethod
+    def _require_approval(current: sqlite3.Row, started: sqlite3.Row) -> None:
+        # A recovery that was closed meanwhile withdrew it, also if a reviewer has approved again since.
+        if current["approval_id"] != started["approval_id"]:
+            raise _withdrawn(current["proposal_id"])
 
     @staticmethod
     def _chunk_id(scope: Scope, proposal_id: str, request_id: str, item_key: str) -> str:

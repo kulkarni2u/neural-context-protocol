@@ -3,9 +3,9 @@
 Both are decisions of a reviewer. ``enrol`` starts the record that a later
 rollback is noticed by. ``reopen`` ends the pause that follows one. It first makes
 sure that nothing the file has lost can look settled: the reviewer says which
-holds are missing, every watched source is read again, and every task has to be
-revalidated with fresh evidence. What cannot be cleared up stays paused, and a run
-that was cut short can be repeated.
+holds are missing, every watched source is read again, every task has to be
+revalidated with fresh evidence, and every branch approval is withdrawn. What
+cannot be cleared up stays paused, and a run that was cut short can be repeated.
 
 The functions are synchronous. With an async-native store call them from
 ``anyio.to_thread.run_sync``, as for the other protected reads.
@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from ncp.config import NCPConfig
 from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize, require_text
+from ncp.consistency.branches import withdraw_approvals
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.errors import (
     AccessDenied, ConsistencyError, EvidenceRejected, EvidenceUnavailable, InvalidInput, RevisionConflict,
@@ -614,13 +615,14 @@ def _close(
             return ["impact_incomplete"]
         if set(work.scopes(connection)) - {scope.key for scope in scopes}:
             return ["new_pipeline"]
+        withdrawn = withdraw_approvals(work.state, connection, work.scope, incident=seen.incident)
         done = _described(connection, scopes, seen)
         work.state.audit(
             connection, sidecar_scope(work.scope.principal), "recovery_closed", *RECOVERY, from_state="pending",
             to_state="closed", reason=reason, evidence_id=evidence_id, incident=seen.incident,
             holds_placed=[[scope["pipeline"], chunk_id] for scope in done for chunk_id in scope["holds_placed"]],
             drift=sum(len(scope["drifted"]) for scope in done),
-            contracts_held=sum(scope["contracts_held"] for scope in done),
+            contracts_held=sum(scope["contracts_held"] for scope in done), approvals_withdrawn=withdrawn,
         )
     return []
 
@@ -657,6 +659,7 @@ def _described(connection: sqlite3.Connection, scopes: Sequence[Scope], case: _C
             "drifted": column(f"SELECT DISTINCT json_extract(detail_json, '$.source_id') {since}'impact_recorded'"
                               " ORDER BY 1", first),
             "contracts_held": column(f"SELECT count(DISTINCT entity_id) {since}'hold_opened'", first)[0],
+            "approvals_withdrawn": column(f"SELECT count(*) {since}'approval_withdrawn'", first)[0],
         })
     return out
 

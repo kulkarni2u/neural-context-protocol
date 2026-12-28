@@ -54,7 +54,12 @@ latest recovery row, with `VisibilityUnavailable`. A reviewer ends it with
 4. places these holds, polls every watched source, and finishes impact walks;
 5. opens a hold for each required assumption of each active contract, also at a revision
    that was resolved before. Case E is a source that looks unchanged;
-6. writes `recovery_closed`, unless something is left over.
+6. writes `recovery_closed`, unless something is left over. In the same transaction it
+   withdraws every branch approval that is not used up: the copy may not know that the
+   branch was abandoned or published since. A new approval gets a new id. Because a copy
+   from before the first `apply` has lost the request id, `apply` then asks the chunks
+   that rest on the entries' evidence, and refuses another one, or another proposal of the
+   branch; one merge found under several ids can only be abandoned. A backup from before `propose_merge` cannot be recognised this way.
 
 Contracts do not become valid by this: each needs `revalidate` with evidence from after
 the recovery was closed. Older evidence does not release a hold either.
@@ -129,6 +134,8 @@ bound too; otherwise nobody could reopen store and sidecar restored on a new mac
 - An older store under a current sidecar (F), for chunks no contract depends on, if the
   witness is a file. With the witness in the store, the sidecar is ahead of it.
 - Whoever can write to both the sidecar and the witness.
+- A branch entry whose write had passed its last check when the recovery closed can
+  still land. Stop the workers first.
 
 ## Tests
 

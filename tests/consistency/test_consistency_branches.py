@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from ncp.consistency import Assumption, BranchEntry, ContractStatus
+from ncp.consistency.branches import withdraw_approvals
 from ncp.consistency.errors import (
     AccessDenied, ChangeConflict, ConsistencyError, EvidenceRejected, InvalidInput, NotFound, RevisionConflict,
     StateError, TransitionRefused,
@@ -480,6 +481,8 @@ def test_entry_on_a_quarantined_base_is_blocked(world: Any) -> None:
 def _recovery(world: Any, state: str) -> None:
     """What a restore, or the review of one, leaves in the file."""
     with world.state.transaction() as connection:
+        if state == "closed":
+            withdraw_approvals(world.state, connection, sidecar_scope("rita"))
         world.state.audit(connection, sidecar_scope("rita"), f"recovery_{state}", *RECOVERY, to_state=state)
 
 
@@ -489,7 +492,7 @@ def test_nothing_is_merged_from_a_restored_sidecar_until_it_was_reviewed(world: 
     alice, rita = world.as_("alice"), world.as_("rita")
     unproposed = _branch(world, base, _entry("other", DATABASE))
     waiting = alice.propose_merge(_branch(world, base, _entry("waiting", DATABASE)), base)
-    _, approval = _approved(world, base, _entry(base_source_id="s"))
+    proposal, approval = _approved(world, base, _entry(base_source_id="s"))
     backup = world.state.backup(tmp_path / "backup.db")
     rita.transition("s", 0, "measured wrong", to="quarantined")
     world.state = world.state.restore(backup, tmp_path / "restored.db", clock=world.clock)
@@ -504,7 +507,10 @@ def test_nothing_is_merged_from_a_restored_sidecar_until_it_was_reviewed(world: 
 
     rita.transition("s", 0, "measured wrong", to="quarantined")  # the reviewer places it again
     _recovery(world, "closed")
-    result = alice.apply(approval.approval_id, "req")
+    with pytest.raises(TransitionRefused, match="withdrawn"):
+        alice.apply(approval.approval_id, "req")
+    fresh = rita.approve(proposal.proposal_id, proposal.digest, "checked again")
+    result = alice.apply(fresh.approval_id, "req")
     assert result.items["cause"]["state"] == "base_held" and _copies(tmp_path, SKEW) == []
 
 
@@ -512,7 +518,7 @@ def test_nothing_is_merged_from_a_restored_sidecar_until_it_was_reviewed(world: 
 def test_a_merge_stops_if_the_sidecar_is_a_restored_one_by_then(
     world: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:
-    _, approval = _two(world)
+    proposal, approval = _two(world)
     alice = world.as_("alice")
     evidence, asked = alice.branches._evidence, []
 
@@ -535,7 +541,10 @@ def test_a_merge_stops_if_the_sidecar_is_a_restored_one_by_then(
     assert len(asked) == (1 if when == "between_entries" else 2)
 
     _recovery(world, "closed")
-    assert alice.apply(approval.approval_id, "req").status == "applied"
+    with pytest.raises(TransitionRefused, match="withdrawn"):
+        alice.apply(approval.approval_id, "req")
+    fresh = world.as_("rita").approve(proposal.proposal_id, proposal.digest, "checked again")
+    assert alice.apply(fresh.approval_id, "req").status == "applied"
     assert len(_copies(tmp_path, DATABASE)) == len(_copies(tmp_path, SKEW)) == 1
 
 

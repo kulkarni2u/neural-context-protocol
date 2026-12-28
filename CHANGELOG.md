@@ -16,7 +16,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - `python -m ncp.consistency restore` and `Sidecar.restore` now leave the copy
   pending: protected reads pause and contracts are not `VALID` until a reviewer
   has run `ncp knowledge reopen`. Upgrade every process that uses a sidecar
-  before you enrol it with a witness.
+  before you enrol it with a witness. Closing a recovery withdraws every branch
+  approval that is not used up: a reviewer approves again, and `apply` takes the
+  new approval id.
 - An audited write to a sidecar that is bound to a project now asks the store
   once whether that project has a witness record, also if it was never enrolled;
   if the store cannot be reached, the write is refused. After a recovery, only
@@ -57,7 +59,8 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `ncp knowledge witness --create` enrols it with a record of how far it has
   got, in the store or in a file (`[knowledge] witness`). `ncp knowledge reopen`
   lets reads go on: a reviewer of all its pipelines cites evidence and names the
-  missing holds, every source is read again, and every task needs revalidation.
+  missing holds, every source is read again, every task needs revalidation, and
+  branch approvals are withdrawn, so that none from a restored copy publishes.
   In Python: `enrol`, `reopen` and `witness_status` in `ncp.integration`.
   `python -m ncp.consistency pause|resume` take `--project` for an enrolled
   sidecar. An older package refuses the new key `witness`.
