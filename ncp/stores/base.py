@@ -251,15 +251,29 @@ class BaseStore(ABC):
         """The record kept here, outside the sidecar, of how far ``project``'s sidecar got."""
         raise NotImplementedError("get_sidecar_witness not implemented for this backend")
 
-    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
-        """Replace ``old`` (None: no record yet) with ``new``; True only if done, and then durably."""
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
+        """Replace ``old`` (None: no record yet) with ``new``; True only if done, and then durably.
+
+        ``new=None`` removes the record, which takes an ``old`` (else ``ValueError``).
+        """
         raise NotImplementedError("swap_sidecar_witness not implemented for this backend")
 
     async def async_get_sidecar_witness(self, project: str) -> str | None:
         return await anyio.to_thread.run_sync(self.get_sidecar_witness, project)
 
-    async def async_swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+    async def async_swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
         return await anyio.to_thread.run_sync(self.swap_sidecar_witness, project, old, new)
+
+    def get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        """``get_chunk_records_by_ids`` and ``get_sidecar_witness``, on one connection where the backend can."""
+        return self.get_chunk_records_by_ids(ids), self.get_sidecar_witness(project)
+
+    async def async_get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        return await anyio.to_thread.run_sync(self.get_chunk_records_and_witness, ids, project)
 
     def get_chunk_records_by_ids(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         """Fetch raw chunk records by id without filtering expired/superseded/tombstoned.

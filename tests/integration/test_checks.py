@@ -326,8 +326,8 @@ def test_a_check_reads_each_fact_once(deployment, monkeypatch) -> None:
             assert len(transactions) == 2, "one read of the sidecar before the store, one after"
             assert max(store.ids.values()) == 1, "no id is asked for twice"
             assert Counter(store.calls) == {
-                "get_chunk_records_by_ids": 1, "get_chunk_aliases_for": 3,
-                "get_sidecar_witness": 1,  # also without enrolment: only outside the file can an older copy be told
+                # With the witness record, also without enrolment: only outside the file can an older copy be told.
+                "get_chunk_records_and_witness": 1, "get_chunk_aliases_for": 3,
             }
 
     anyio.run(main)
@@ -799,15 +799,15 @@ def test_a_quarantine_during_the_last_check_keeps_the_answer_from_being_finished
         async with deployment() as d:
             await _seed(d)
             armed: list[int] = []
-            real = d.store.get_chunk_records_by_ids
+            real = d.store.get_chunk_records_and_witness
 
-            def slow(ids: Any) -> Any:
+            def slow(ids: Any, project: str) -> Any:
                 if armed:
                     armed.clear()
                     anyio.from_thread.run(_hold, d)
-                return real(ids)
+                return real(ids, project)
 
-            monkeypatch.setattr(d.store, "get_chunk_records_by_ids", slow)
+            monkeypatch.setattr(d.store, "get_chunk_records_and_witness", slow)
 
             async def last() -> None:
                 armed.append(1)

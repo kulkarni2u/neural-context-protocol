@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -26,19 +27,22 @@ import pytest
 from ncp.consistency import (
     Assumption, FileWitness, Scope, Sidecar, Standing, StaticDirectory, StoreWitness,
 )
+from ncp.consistency.contracts import ContractRegistry
 from ncp.consistency.errors import StateBusy, StateError
 from ncp.consistency.sources import AsyncStoreBridge
 from ncp.consistency.witness import (
-    ENROLMENT, Enrolment, Position, Record, position, read_enrolment, read_record, recovery_pending, sidecar_scope,
+    _MARKS, ENROLMENT, RECOVERY, Enrolment, Position, Record, position, read_enrolment, read_marks, read_record, recovery_pending, sidecar_scope,
     standing,
 )
 from ncp.integration import Visibility, VisibilityUnavailable
 from ncp.integration.binding import expected_binding
 from ncp.integration.checks import still_supported, strictly_supported
-from ncp.integration.visibility import MAX_REFUSALS
+from ncp.integration.reads import ShownParts
+from ncp.integration.visibility import MAX_REFUSALS, MAX_ROUNDS
 from ncp.principals import Principal
 
 from test_checks import Counting, _emission, _seed
+from test_reads import _read
 from test_visibility import _bind, _call, _visibility
 
 SCOPE = Scope("team", "pipe", "alice")
@@ -103,7 +107,7 @@ class Watched:
     def read(self, project: str) -> str | None:
         return self.inner.read(project)
 
-    def advance(self, project: str, old: str | None, new: str) -> bool:
+    def advance(self, project: str, old: str | None, new: str | None) -> bool:
         self.changes += 1
         number = self.changes
         self.hook("before", number)
@@ -141,7 +145,8 @@ async def _child(d: Any, kind: str, action: str, **extra: Any) -> dict[str, Any]
 
 def child(action: str, text: str) -> None:
     spec = json.loads(text)
-    run = partial({"read": _child_read, "write": _child_write, "restore": _child_restore}[action], spec)
+    run = partial({"read": _child_read, "write": _child_write, "restore": _child_restore,
+                   "keep_reading": _child_keep_reading}[action], spec)
     if spec["kind"] == "sqlite":
         from ncp.stores.sqlite import SQLiteStore
 
@@ -170,7 +175,7 @@ def child(action: str, text: str) -> None:
     anyio.run(main)
 
 
-def _child_read(spec: dict[str, Any], store: Any) -> dict[str, Any]:
+def _child_visibility(spec: dict[str, Any], store: Any) -> Visibility:
     directory = StaticDirectory()
     directory.grant("team", Principal("alice", "alice", frozenset({"pipe"}), frozenset()))
     bare = store._store if isinstance(store, AsyncStoreBridge) else store
@@ -178,6 +183,11 @@ def _child_read(spec: dict[str, Any], store: Any) -> dict[str, Any]:
                             witness=FileWitness(spec["file"]) if spec["file"] else None)
     if bare is not store:
         visibility.sources.store = store
+    return visibility
+
+
+def _child_read(spec: dict[str, Any], store: Any) -> dict[str, Any]:
+    visibility = _child_visibility(spec, store)
     found: dict[str, Any] = {}
     for name, ask in (("claim", lambda: "claim" in visibility.resolve(SCOPE, ["claim"]).records),
                       (TASK, lambda: visibility.validate(SCOPE, TASK).status.value)):
@@ -189,21 +199,38 @@ def _child_read(spec: dict[str, Any], store: Any) -> dict[str, Any]:
     return found
 
 
+def _child_keep_reading(spec: dict[str, Any], store: Any) -> dict[str, Any]:
+    visibility = _child_visibility(spec, store)
+    stop, answers = time.monotonic() + spec["seconds"], 0
+    refused: list[str] = []
+    while time.monotonic() < stop:
+        try:
+            assert "claim" in visibility.resolve(SCOPE, ["claim"]).records
+            assert visibility.validate(SCOPE, TASK).status.value == "VALID"
+            answers += 1
+        except VisibilityUnavailable as exc:
+            refused.append(str(exc.__cause__))
+    return {"answers": answers, "refused": refused}
+
+
 def _child_write(spec: dict[str, Any], store: Any) -> dict[str, Any]:
     def hook(when: str, number: int) -> None:
         if [when, number] == spec.get("kill"):
             os.kill(os.getpid(), signal.SIGKILL)
 
     failures: list[str] = []
+    written: list[str] = []
 
     def work(name: str) -> None:
         inner = FileWitness(spec["file"]) if spec["file"] else StoreWitness(store)
         state = Sidecar(spec["sidecar"], create=False, witness=Watched(inner, hook))
-        for _ in range(spec["times"]):
+        stop = time.monotonic() + spec.get("seconds", 0)
+        while written.count(name) < spec["times"] or time.monotonic() < stop:
             try:
                 _note(state, 3, name)
             except StateError as exc:
                 failures.append(str(exc))
+            written.append(name)
 
     if spec["threads"] == 1:
         work(f"{os.getpid()}")
@@ -301,6 +328,64 @@ def test_a_failing_store_surfaces_with_its_cause() -> None:
     with pytest.raises(StateError) as caught:
         StoreWitness(Broken()).read("p")
     assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+def test_one_statement_says_what_the_three_say(tmp_path) -> None:
+    """At every length of the audit, and by its indexes: it is part of every read."""
+    state = Sidecar(tmp_path / "s.db")
+    witness = FileWitness(tmp_path / "w.db").create()
+
+    def told(action: str) -> None:
+        with state.transaction() as connection:
+            state.audit(connection, sidecar_scope("rita"), action, *RECOVERY, reason="why", at_length=1.5)
+
+    def looks_alike() -> None:
+        with state.transaction() as connection:
+            state.audit(connection, SCOPE, "witness_enrolled", *ENROLMENT, sidecar_id="theirs")
+            state.audit(connection, SCOPE, "recovery_pending", *RECOVERY)
+            state.audit(connection, sidecar_scope("rita"), "noted", *RECOVERY)
+
+    steps = [looks_alike, partial(_note, state), partial(_enrol, state, witness, "p"), partial(_note, state),
+             lambda: told("recovery_pending"), partial(_note, state), lambda: told("recovery_closed"),
+             partial(_enrol, state, witness, "p", "sc_2"), partial(_note, state)]
+    with state.read() as connection:
+        assert read_marks(connection).at == position(connection) == Position(0, "")
+    seen = []
+    for step in steps:
+        step()
+        with state.read() as connection:
+            marks = read_marks(connection)
+            assert marks.at == position(connection) and marks.enrolment == read_enrolment(connection)
+            pending = recovery_pending(connection) is not None
+            if pending:
+                with pytest.raises(StateError, match="not been reviewed"):
+                    marks.require_reviewed()
+            else:
+                marks.require_reviewed()
+            seen.append((marks.at.seq, marks.enrolment and marks.enrolment.sidecar_id, pending))
+    assert seen == [(3, None, False), (4, None, False), (5, "sc_1", False), (6, "sc_1", False), (7, "sc_1", True),
+                    (8, "sc_1", True), (9, "sc_1", False), (10, "sc_2", False), (11, "sc_2", False)]
+    with state.read() as connection:
+        statement, values = _MARKS
+        plan = [row["detail"] for row in connection.execute(f"EXPLAIN QUERY PLAN {statement}", values)]
+    assert sum("idx_audit_entity" in step for step in plan) == 2 and not any("TEMP B-TREE" in step for step in plan)
+    assert not any(step.startswith("SCAN") for step in plan)
+
+
+def test_a_damaged_enrolment_is_refused_by_reads_and_writes(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            with d.state.exclusive() as connection:
+                d.state.audit(connection, sidecar_scope("rita"), "witness_enrolled", *ENROLMENT, sidecar_id="")
+                connection.execute("COMMIT")
+            with pytest.raises(StateError, match="enrolment is damaged"):
+                _note(d.state)
+            with pytest.raises(VisibilityUnavailable) as caught:
+                _visibility(d).resolve(d.scope(), [])
+            assert "enrolment is damaged" in str(caught.value.__cause__)
+
+    anyio.run(main)
 
 
 # -- an older copy (B and E of the design) -----------------------------------------
@@ -675,6 +760,171 @@ def test_readers_under_constant_writers_are_never_refused(deployment) -> None:
     anyio.run(main)
 
 
+def test_a_reader_among_writing_processes_is_never_refused(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("claim", "partitions are 250")
+            await d.write("basis", "lag is 7")
+            await d.do("alice", "register", TASK, [Assumption("lag", "basis")], d.clock.now() + 1e9)
+            witness, project = _witness(d), _project(d)
+            await _thread(_enrol, d.state, witness, project)
+            first = _at(d.state).seq
+
+            def together() -> list[dict[str, Any]]:
+                writer = _spec(d, kind, threads=1, times=1, seconds=3)
+                running = [_start(writer, "write"), _start(writer, "write"),
+                           _start(_spec(d, kind, seconds=3), "keep_reading")]
+                return [_finish(process) for process in running]
+
+            *writers, reader = await _thread(together)
+            assert writers == [{"failures": []}] * 2
+            assert reader["refused"] == [] and reader["answers"] > 5
+            assert _at(d.state).seq > first + 30
+            assert await _thread(_refusals, witness, project) == []
+            assert await _thread(_standing, d.state, witness, project) is Standing.CONFIRMED
+
+    anyio.run(main)
+
+
+def _watched_reads(monkeypatch: Any) -> list[int]:
+    """Not empty while a sidecar read is open."""
+    held: list[int] = []
+    real = Sidecar.read
+
+    @contextmanager
+    def read(self: Sidecar) -> Any:
+        with real(self) as connection:
+            held.append(1)
+            try:
+                yield connection
+            finally:
+                held.pop()
+
+    monkeypatch.setattr(Sidecar, "read", read)
+    return held
+
+
+@pytest.mark.parametrize("breaks, asked", [(_unresolved, 0), (_ahead, 1)])
+def test_a_reservation_is_not_waited_for_while_holding_back_its_writer(deployment, monkeypatch, breaks, asked) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            witness, project = _witness(d), _project(d)
+            _enrol(d.state, witness, project)
+            breaks(d, witness, project)
+            held = _watched_reads(monkeypatch)
+            meanwhile: list[int] = []
+
+            class Asked(Watched):
+                def read(self, key: str) -> str | None:
+                    meanwhile.extend(held)
+                    return super().read(key)
+
+            with pytest.raises(VisibilityUnavailable):
+                _visibility(d, witness=Asked(witness, lambda *step: None)).resolve(d.scope(), [])
+            assert len(meanwhile) == asked
+
+    anyio.run(main)
+
+
+def _after_settling(monkeypatch: Any, then: Any) -> list[int]:
+    """Run ``then`` when the sidecar was found in order under the lock, before it is opened again."""
+    real, rounds = Visibility._settle, []
+
+    def settle(self: Visibility, scope: Scope) -> Position:
+        at = real(self, scope)
+        rounds.append(1)
+        then(len(rounds))
+        return at
+
+    monkeypatch.setattr(Visibility, "_settle", settle)
+    return rounds
+
+
+def _reserved_only(d: Any, witness: Any, project: str) -> Any:
+    """What a reader finds that looks while somebody writes. Returns what finishes that write."""
+    kept = witness.read(project)
+    _unresolved(d, witness, project)
+    told = witness.read(project)
+    return lambda: witness.advance(project, told, kept)
+
+
+def test_another_file_after_settling_is_compared_too(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            witness, project = _witness(d), _project(d)
+            _enrol(d.state, witness, project)
+            finish = _reserved_only(d, witness, project)
+            exclusive = Sidecar.exclusive
+
+            @contextmanager
+            def after_the_writer(self: Sidecar) -> Any:
+                finish()
+                with exclusive(self) as connection:
+                    yield connection
+
+            monkeypatch.setattr(Sidecar, "exclusive", after_the_writer)
+            visibility = _visibility(d)
+            with visibility.reading(d.scope()):
+                pass  # the control: settled, and the same file
+            monkeypatch.undo()
+
+            finish = _reserved_only(d, witness, project)
+            monkeypatch.setattr(Sidecar, "exclusive", after_the_writer)
+            # As long as the right one, so the highest number does not give it away.
+            rounds = _after_settling(monkeypatch, lambda number: _forked(d, witness, project))
+            with pytest.raises(VisibilityUnavailable) as caught:
+                with visibility.reading(d.scope()):
+                    pass
+            assert str(caught.value.__cause__).endswith("forked") and rounds == [1]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("times", [2, None])
+def test_a_sidecar_that_moves_on_after_each_settling_is_asked_a_bounded_number_of_times(
+    deployment, monkeypatch, times,
+) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            _bind(d)
+            witness, project = _witness(d), _project(d)
+            _enrol(d.state, witness, project)
+            opened: list[int] = []
+            exclusive = Sidecar.exclusive
+            pending = [_reserved_only(d, witness, project)]
+
+            @contextmanager
+            def after_the_writer(self: Sidecar) -> Any:
+                if pending:
+                    pending.pop()()
+                with exclusive(self) as connection:
+                    yield connection
+
+            def writes_on(number: int) -> None:
+                opened.append(number)
+                _note(d.state)
+                if times is None or number < times:  # and the next writer has announced itself already
+                    pending.append(_reserved_only(d, witness, project))
+
+            monkeypatch.setattr(Sidecar, "exclusive", after_the_writer)
+            _after_settling(monkeypatch, writes_on)
+            visibility = _visibility(d)
+            if times is not None:
+                with visibility.reading(d.scope()) as connection:
+                    assert position(connection).seq == visibility._newest
+                assert len(opened) == times
+                return
+            with pytest.raises(VisibilityUnavailable):
+                with visibility.reading(d.scope()):
+                    pass
+            assert len(opened) == MAX_ROUNDS
+
+    anyio.run(main)
+
+
 def test_an_error_in_the_caller_of_a_read_is_its_own(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -746,18 +996,162 @@ def test_a_commit_that_raises_is_looked_up_in_the_file(enrolled, monkeypatch, co
 
 def test_a_confirmation_that_fails_does_not_fail_the_write(enrolled, caplog) -> None:
     state, witness = enrolled
+    broken = [1]
 
     def hook(when: str, number: int) -> None:
-        if (when, number) == ("before", 2):
+        if when == "before" and number >= 2 and broken:
             raise RuntimeError("password=secret")
 
     state.witness = Watched(witness, hook)
+    started = time.monotonic()
     _note(state)
+    assert 0.9 < time.monotonic() - started < 3, "it gives up after about a second"
+    broken.clear()
     assert len(state.timeline(SCOPE, "thing", "e")) == 1
     assert "confirmation failed" in caplog.text and "secret" not in caplog.text
     assert _standing(state, witness, "p") is Standing.UNCONFIRMED
     _note(state)
     assert _standing(state, witness, "p") is Standing.CONFIRMED
+
+
+def test_a_confirmation_or_an_undo_that_fails_for_a_moment_is_repeated(enrolled, caplog) -> None:
+    state, witness = enrolled
+    failing: list[int] = []
+
+    def hook(when: str, number: int) -> None:
+        if when == "before" and number in failing:
+            raise RuntimeError("gone for a moment")
+
+    failing[:] = [2, 3]
+    state.witness = Watched(witness, hook)
+    _note(state)
+    assert _standing(state, witness, "p") is Standing.CONFIRMED
+
+    kept = witness.read("p")
+    state.witness = Watched(witness, hook)
+    with state.read(), pytest.raises(StateBusy):
+        _note(state)
+    assert state.witness.changes == 4 and witness.read("p") == kept and "failed" not in caplog.text
+
+
+def test_the_undo_is_repeated_under_the_lock(enrolled) -> None:
+    """Else another writer could find the reservation and refuse, or be undone itself."""
+    state, witness = enrolled
+    shut: list[bool] = []
+
+    def hook(when: str, number: int) -> None:
+        if when == "before" and number >= 2:
+            try:
+                _note(Sidecar(state.path, witness=witness, lock_attempts=1, lock_wait_ms=5))
+            except StateBusy:
+                shut.append(True)
+            if number < 4:
+                raise RuntimeError("gone for a moment")
+
+    kept = witness.read("p")
+    state.witness = Watched(witness, hook)
+    with state.read(), pytest.raises(StateBusy):
+        _note(state)
+    assert shut == [True] * 3 and witness.read("p") == kept
+
+
+def test_an_undo_whose_answer_was_lost_is_not_done_twice(enrolled) -> None:
+    state, witness = enrolled
+    kept = witness.read("p")
+
+    def hook(when: str, number: int) -> None:
+        if (when, number) == ("after", 2):
+            raise RuntimeError("the connection broke after the change")
+
+    state.witness = Watched(witness, hook)
+    with state.read(), pytest.raises(StateBusy):
+        _note(state)
+    assert state.witness.changes == 3 and witness.read("p") == kept
+
+
+def test_an_enrolment_whose_commit_fails_leaves_nothing_behind(deployment, kind, tmp_path) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("claim", "partitions are 250")
+            state = Sidecar(d.state.path, lock_attempts=2, lock_wait_ms=10)
+            project = _project(d)
+
+            def fails(witness: Any) -> None:
+                with d.state.read(), pytest.raises(StateBusy):
+                    _enrol(state, witness, project)
+                assert witness.read(project) is None
+
+            await _thread(fails, _witness(d))
+            await _thread(fails, FileWitness(tmp_path / "w.db").create())
+            assert await _thread(_standing, state, _witness(d), project) is Standing.LEGACY
+            assert "claim" in (await _call(d, _visibility(d).resolve, d.scope(), ["claim"])).records
+            await _thread(_enrol, state, _witness(d), project)
+            assert await _thread(_standing, state, _witness(d), project) is Standing.CONFIRMED
+
+    anyio.run(main)
+
+
+def test_removing_a_record_takes_the_record(tmp_path) -> None:
+    for witness in (FileWitness(tmp_path / "w.db").create(), StoreWitness(None)):
+        with pytest.raises(ValueError):
+            witness.advance("p", None, None)
+    witness = FileWitness(tmp_path / "w.db")
+    assert witness.advance("p", None, "1") and not witness.advance("p", "0", None)
+    assert witness.read("p") == "1" and witness.advance("p", "1", None) and witness.read("p") is None
+
+
+# -- a request that is cancelled ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["pgvector-async"], indirect=True)
+@pytest.mark.parametrize("committed", [True, False])
+def test_a_cancelled_request_finishes_what_it_told_the_witness(deployment, kind, committed) -> None:
+    """The sibling is what keeps the cancellation coming: without it only the first call would be hit."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            _bind(d)
+            await d.write("claim", "partitions are 250")
+            witness, project = _witness(d), _project(d)
+            await _thread(_enrol, d.state, witness, project)
+            kept, before = await _thread(witness.read, project), _at(d.state)
+            over = anyio.Event()
+
+            def cancel(when: str, number: int) -> None:
+                if (when, number) == ("after", 1):
+                    anyio.from_thread.run_sync(group.cancel_scope.cancel)
+
+            def write() -> None:
+                state = Sidecar(d.state.path, lock_attempts=2, lock_wait_ms=10, witness=Watched(witness, cancel))
+                if committed:
+                    return _note(state)
+                with d.state.read(), pytest.raises(StateBusy):
+                    _note(state)
+
+            async def request() -> None:
+                try:
+                    await anyio.to_thread.run_sync(write)
+                finally:
+                    over.set()
+
+            async def sibling() -> None:
+                while not over.is_set():
+                    try:
+                        await anyio.sleep(0.01)
+                    except anyio.get_cancelled_exc_class():
+                        pass
+
+            with anyio.fail_after(30):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(sibling)
+                    group.start_soon(request)
+            assert group.cancel_scope.cancel_called
+            assert await _thread(_standing, d.state, witness, project) is Standing.CONFIRMED
+            assert _at(d.state).seq == before.seq + committed
+            assert (await _thread(witness.read, project) == kept) is not committed
+            assert "claim" in (await _call(d, _visibility(d).resolve, d.scope(), ["claim"])).records
+
+    anyio.run(main)
 
 
 def test_a_reservation_that_arrived_without_an_answer_is_undone(enrolled) -> None:
@@ -864,13 +1258,249 @@ def test_one_check_asks_the_witness_once_and_ends_with_it(deployment) -> None:
             rests_on = (emission._store, emission._shown, emission._basis)
             store.calls.clear()
             assert still_supported(*rests_on, task_id="size") is True
-            assert store.calls.count("get_sidecar_witness") == 1 and store.calls[-1] == "get_sidecar_witness"
-            assert "swap_sidecar_witness" not in store.calls
+            assert store.calls.count("get_chunk_records_and_witness") == 1
+            assert not {"get_sidecar_witness", "swap_sidecar_witness"} & set(store.calls)
 
             _older(d, _witness(d), _project(d))
             rests_on[0].guard.visibility._newest = 0  # as if it had not seen the newer file
             for check in (still_supported, strictly_supported):
                 with pytest.raises(VisibilityUnavailable):
                     check(*rests_on, task_id="size")
+
+    anyio.run(main)
+
+
+def test_a_check_uses_the_record_of_its_own_and_never_the_one_before(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _seed(d)
+            witness, project = _witness(d), _project(d)
+            await _thread(_enrol, d.state, witness, project)
+
+            def checks(*, guard: Any) -> None:
+                protected = guard.store()
+                shown = ShownParts(protected.get_chunks_by_ids(["topic"]), [], {"topic": "retrieval"})
+                rests_on = (protected, shown, protected.basis_of(shown))
+                assert still_supported(*rests_on, task_id="size") is True
+                kept = witness.read(project)
+                _unresolved(d, witness, project)  # only the witness changes
+                for _ in range(2):
+                    with pytest.raises(VisibilityUnavailable):
+                        still_supported(*rests_on, task_id="size")
+                assert witness.advance(project, witness.read(project), kept)
+                assert still_supported(*rests_on, task_id="size") is True
+
+            await _read(d, checks)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_an_older_copy_swapped_in_during_a_check_is_refused(deployment, monkeypatch, when) -> None:
+    """While the store answers, in a process that has not seen the newer file."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            _enrol(d.state, _witness(d), _project(d))
+            emission = _emission(d)
+            rests_on = (emission._store, emission._shown, emission._basis)
+            real, armed = d.store.get_chunk_records_and_witness, [1]
+
+            def swap() -> None:
+                armed.clear()
+                _older(d, None, "")
+                emission._store.guard.visibility._newest = 0
+
+            def slow(ids: Any, project: str) -> Any:
+                if armed and when == "before":
+                    swap()
+                found = real(ids, project)
+                if armed:
+                    swap()
+                return found
+
+            monkeypatch.setattr(d.store, "get_chunk_records_and_witness", slow)
+            refused = 0
+            for _ in range(2):
+                try:
+                    assert still_supported(*rests_on, task_id="size") is True
+                except VisibilityUnavailable:
+                    refused += 1
+            # If the write and the swap both came after the record was read, the next check is the one to notice.
+            assert refused == (2 if when == "before" else 1)
+
+    anyio.run(main)
+
+
+def test_a_record_that_came_along_damaged_or_not_at_all_is_a_refusal(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            witness, project = _witness(d), _project(d)
+            _enrol(d.state, witness, project)
+            emission = _emission(d)
+            rests_on = (emission._store, emission._shown, emission._basis)
+            kept = witness.read(project)
+            assert witness.advance(project, kept, "damaged")
+            with pytest.raises(VisibilityUnavailable, match="unavailable") as caught:
+                still_supported(*rests_on, task_id="size")
+            assert "damaged" in str(caught.value.__cause__)
+            assert witness.advance(project, "damaged", kept)
+
+            def fails(ids: Any, project: str) -> Any:
+                raise RuntimeError("gone")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(d.store, "get_chunk_records_and_witness", fails)
+                with pytest.raises(VisibilityUnavailable):
+                    still_supported(*rests_on, task_id="size")
+            assert still_supported(*rests_on, task_id="size") is True
+
+    anyio.run(main)
+
+
+def test_a_witness_of_its_own_is_asked_by_the_last_read(deployment, tmp_path) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            asked: list[str] = []
+
+            class Asked(Watched):
+                def read(self, project: str) -> str | None:
+                    asked.append(project)
+                    return super().read(project)
+
+            witness = Asked(FileWitness(tmp_path / "w.db").create(), lambda *step: None)
+            _enrol(d.state, witness, _project(d))
+            store = Counting(d.store)
+            emission = _emission(d, store, witness=witness)
+            asked.clear()
+            store.calls.clear()
+            emission.check()
+            assert asked == [_project(d)] and "get_chunk_records_and_witness" not in store.calls
+            witness.inner.path.unlink()
+            with pytest.raises(VisibilityUnavailable):
+                emission.check()
+
+    anyio.run(main)
+
+
+# -- a file that is swapped while a task is validated ------------------------------------------------
+
+
+@contextmanager
+def _between(validating: Any) -> Any:
+    """Run ``validating["read"]`` after the first sidecar read of a validation, ``["checked"]`` after each contract."""
+    armed: list[int] = []
+    validate, read, check = Visibility.validate, Sidecar.read, ContractRegistry.validate
+
+    def begin(self: Visibility, *args: Any, **kwargs: Any) -> Any:
+        armed.append(1)
+        return validate(self, *args, **kwargs)
+
+    @contextmanager
+    def noted(self: Sidecar) -> Any:
+        with read(self) as connection:
+            yield connection
+        if armed:
+            armed.clear()
+            validating.get("read", lambda: None)()
+
+    def checked(self: ContractRegistry, *args: Any, **kwargs: Any) -> Any:
+        found = check(self, *args, **kwargs)
+        validating.get("checked", lambda: None)()
+        return found
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Visibility, "validate", begin)
+        patch.setattr(Sidecar, "read", noted)
+        patch.setattr(ContractRegistry, "validate", checked)
+        yield
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["guard", "strict_check"])
+def test_a_task_is_not_valid_by_an_older_copy_swapped_in_meanwhile(deployment, strict) -> None:
+    """The hold is placed, and the file from before it put in its place, after the first read was in order."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            witness, project = _witness(d), _project(d)
+            _enrol(d.state, witness, project)
+            emission = _emission(d)
+            backup = d.state.backup(d.project / "backup.db")
+
+            def ask() -> Any:
+                if strict:
+                    return strictly_supported(emission._store, emission._shown, emission._basis, task_id="size")
+                return not emission._store.guard.validate("size").requires_revalidation
+
+            def swap() -> None:
+                anyio.from_thread.run(d.quarantine, "elsewhere")
+                os.replace(backup, d.state.path)
+
+            with _between({}):
+                assert ask() is True
+            with _between({"read": swap}), pytest.raises(VisibilityUnavailable):
+                await _thread(ask)
+
+    anyio.run(main)
+
+
+def test_a_task_is_not_valid_by_an_older_copy_that_is_gone_again(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            _enrol(d.state, _witness(d), _project(d))
+            older = d.state.backup(d.project / "older.db").read_bytes()
+            await d.quarantine("elsewhere")
+            newest = d.state.path.read_bytes()
+            guard = _visibility(d).guard(d.scope())
+            with _between({"read": lambda: d.state.path.write_bytes(older),
+                           "checked": lambda: d.state.path.write_bytes(newest)}):
+                found = guard.validate("size")
+            assert found.status.value == "UNKNOWN" and ("evidence_unavailable", "lag") in found.warnings
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("times, expected", [(1, "VALID"), (2, "UNKNOWN")])
+def test_a_task_is_asked_about_once_more_if_a_hold_was_placed_meanwhile(deployment, times, expected) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            for number in range(times):
+                await d.write(f"other{number}", f"nothing to do with the task {number}")
+            _enrol(d.state, _witness(d), _project(d))
+            guard = _visibility(d).guard(d.scope())
+            placed: list[int] = []
+
+            def hold() -> None:
+                if len(placed) < times:
+                    placed.append(1)
+                    anyio.from_thread.run(d.quarantine, f"other{len(placed) - 1}")
+
+            with _between({"checked": hold}):
+                found = await _thread(guard.validate, "size")
+            assert found.status.value == expected and found.registered
+            assert (("state_changed", None) in found.warnings) is (expected == "UNKNOWN")
+            assert guard.validate("size").status.value == "VALID"
+
+    anyio.run(main)
+
+
+def test_a_task_that_changed_is_still_held_and_reported_as_before(deployment) -> None:
+    """Recording that is a write of its own, and no reason to ask again."""
+    async def main() -> None:
+        async with deployment() as d:
+            await _seed(d)
+            _enrol(d.state, _witness(d), _project(d))
+            await d.write("elsewhere", "unrelated payroll note, corrected")
+            asked: list[int] = []
+            with _between({"checked": lambda: asked.append(1)}):
+                found = _visibility(d).guard(d.scope()).validate("size")
+            assert found.status.value == "STALE" and asked == [1]
+            assert ("state_changed", None) not in found.warnings
+            with d.state.read() as connection:
+                assert connection.execute("SELECT count(*) FROM holds WHERE status='open'").fetchone()[0] == 1
 
     anyio.run(main)

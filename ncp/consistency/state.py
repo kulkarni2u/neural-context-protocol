@@ -11,6 +11,7 @@ a byte on disk.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -35,6 +36,9 @@ if TYPE_CHECKING:
     from ncp.consistency.witness import Reservation, Reserve, Witness
 
 logger = logging.getLogger(__name__)
+
+# What os.link reports on a file system without hard links; Linux says EPERM.
+_NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
 
 Guard = Callable[[sqlite3.Connection], None]
 Migrations = Sequence[tuple[int, Sequence[str]]]
@@ -178,15 +182,15 @@ class Sidecar:
         witness is told before the commit and again after it. ``reserve`` replaces
         the usual rule for what it is told, to enrol a sidecar or to reopen it.
         """
-        from ncp.consistency.witness import Reservation, continuing, position, read_enrolment
+        from ncp.consistency.witness import Reservation, continuing, position, read_marks
 
         reservation: Reservation | None = None
         with self.exclusive() as connection:
             guard = _GUARD.get()
             if guard is not None:
                 guard(connection)
-            enrolment = read_enrolment(connection)
-            before = position(connection)
+            marks = read_marks(connection)
+            enrolment, before = marks.enrolment, marks.at
             try:
                 yield connection
                 after = position(connection)
@@ -411,7 +415,12 @@ class Sidecar:
                 copy._append(connection, sidecar_scope("restore"), "recovery_pending", *RECOVERY, None, "pending",
                              "restored from a backup", None, position(connection)._asdict())
                 connection.execute("COMMIT")
-            os.link(working, target)
+            try:
+                os.link(working, target)
+            except OSError as exc:
+                if exc.errno not in _NO_LINKS:
+                    raise
+                raise StateError(f"cannot create {target}: a restore needs a file system with hard links") from exc
         except FileExistsError as exc:
             raise StateError(f"{target} already exists") from exc
         except OSError as exc:

@@ -533,6 +533,21 @@ def _close_pool(pool: Any) -> None:
         pass
 
 
+def tombstones_statement(ids: Sequence[str], project: str | None) -> tuple[str, tuple[str, ...]]:
+    """Rows of ``(kind, value)``: which of ``ids`` are tombstoned, and the sidecar witness record of ``project``.
+
+    In one statement, because each one costs a round trip.
+    """
+    statement = (
+        "SELECT 'tombstone' AS kind, chunk_id AS value FROM {schema}.{prefix}tombstones"
+        f" WHERE chunk_id IN ({','.join(['%s'] * len(ids))})"
+    )
+    if project is None:
+        return statement, tuple(ids)
+    witness = "SELECT 'witness', record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"
+    return f"{statement} UNION ALL {witness}", (*ids, project)
+
+
 class PgvectorStore(BaseStore):
     """Postgres/pgvector-backed durable store for the 0.2.0 rollout."""
 
@@ -3127,34 +3142,48 @@ class PgvectorStore(BaseStore):
         unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
         if not unique_ids:
             return {}
+        with self._connect() as connection:
+            return (self._chunk_records(connection, unique_ids))[0]
+
+    def get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}, self.get_sidecar_witness(project)
+        with self._connect() as connection:
+            return self._chunk_records(connection, unique_ids, project)
+
+    def _chunk_records(
+        self, connection: Any, unique_ids: list[str], project: str | None = None
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        """The records, and the witness record of ``project`` if one is named."""
+        record: str | None = None
         out: dict[str, dict[str, Any]] = {}
         tombstoned_ids: set[str] = set()
         rows: list[dict[str, Any]] = []
-        with self._connect() as connection:
-            for offset in range(0, len(unique_ids), 500):
-                batch = unique_ids[offset : offset + 500]
-                placeholders = ",".join(["%s"] * len(batch))
-                cursor = connection.cursor()
-                try:
-                    cursor.execute(
-                        self._sql(
-                            f"SELECT chunk_id FROM {{schema}}.{{prefix}}tombstones"
-                            f" WHERE chunk_id IN ({placeholders})"
-                        ),
-                        tuple(batch),
-                    )
-                    for r in self._fetchall(cursor):
-                        tombstoned_ids.add(str(r["chunk_id"]))
-                    cursor.execute(
-                        self._sql(
-                            f"SELECT * FROM {{schema}}.{{prefix}}chunks"
-                            f" WHERE chunk_id IN ({placeholders})"
-                        ),
-                        tuple(batch),
-                    )
-                    rows.extend(self._fetchall(cursor))
-                finally:
-                    self._close_cursor(cursor)
+        for offset in range(0, len(unique_ids), 500):
+            batch = unique_ids[offset : offset + 500]
+            placeholders = ",".join(["%s"] * len(batch))
+            cursor = connection.cursor()
+            try:
+                statement, params = tombstones_statement(batch, project if offset == 0 else None)
+                cursor.execute(self._sql(statement), params)
+                for r in self._fetchall(cursor):
+                    if r["kind"] == "witness":
+                        record = str(r["value"])
+                    else:
+                        tombstoned_ids.add(str(r["value"]))
+                cursor.execute(
+                    self._sql(
+                        f"SELECT * FROM {{schema}}.{{prefix}}chunks"
+                        f" WHERE chunk_id IN ({placeholders})"
+                    ),
+                    tuple(batch),
+                )
+                rows.extend(self._fetchall(cursor))
+            finally:
+                self._close_cursor(cursor)
         for row in rows:
             chunk = self._row_to_chunk(row)
             out[chunk.chunk_id] = {
@@ -3164,7 +3193,7 @@ class PgvectorStore(BaseStore):
             }
         for cid in tombstoned_ids:
             out.setdefault(cid, {"chunk": None, "tombstoned": True})
-        return out
+        return out, record
 
     def get_chunk_copies(self, ids: Sequence[str]) -> list[str]:
         with self._connect() as connection:
@@ -5684,24 +5713,33 @@ class PgvectorStore(BaseStore):
 
     def get_sidecar_witness(self, project: str) -> str | None:
         with self._connect() as connection:
-            cursor = connection.cursor()
-            try:
-                cursor.execute(
-                    self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
-                    (project,),
-                )
-                rows = self._fetchall(cursor)
-            finally:
-                self._close_cursor(cursor)
+            return self._sidecar_witness(connection, project)
+
+    def _sidecar_witness(self, connection: Any, project: str) -> str | None:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
+                (project,),
+            )
+            rows = self._fetchall(cursor)
+        finally:
+            self._close_cursor(cursor)
         return str(rows[0]["record"]) if rows else None
 
-    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
+        params: tuple[str | None, ...]
         if old is None:
+            if new is None:
+                raise ValueError("removing a sidecar witness record takes the record to remove")
             statement = (
                 "INSERT INTO {schema}.{prefix}sidecar_witness (project, record) VALUES (%s, %s)"
                 " ON CONFLICT DO NOTHING"
             )
-            params: tuple[str, ...] = (project, new)
+            params = (project, new)
+        elif new is None:
+            statement = "DELETE FROM {schema}.{prefix}sidecar_witness WHERE project = %s AND record = %s"
+            params = (project, old)
         else:
             statement = "UPDATE {schema}.{prefix}sidecar_witness SET record = %s WHERE project = %s AND record = %s"
             params = (new, project, old)

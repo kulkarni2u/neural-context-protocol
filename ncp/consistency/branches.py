@@ -5,6 +5,9 @@ in the sidecar, so ordinary NCP reads never see them. Promotion goes
 proposal -> review by someone else -> policy-checked NCP writes. The sidecar
 and the NCP store cannot commit together: each promotion has a stable chunk
 id, and a retry looks for that chunk before writing anything.
+
+While the sidecar is a restored one that nobody has reviewed, nothing is
+proposed, approved or published: a hold on a base or on evidence may be missing.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from ncp.consistency.errors import (
 from ncp.consistency.impact import ImpactEngine
 from ncp.consistency.sources import SourceState, Sources, is_held, require_revision, token_head
 from ncp.consistency.state import Sidecar, digest, dumps
+from ncp.consistency.witness import require_reviewed
 from ncp.memory_policy import clamp_chunk_to_sources
 from ncp.stores.graph import may_supersede
 from ncp.types import ChunkEdge, ChunkLayer, SubconsciousChunk
@@ -396,6 +400,7 @@ class Branches:
         )
         now = self.clock.now()
         with self.state.transaction() as connection:
+            require_reviewed(connection)
             if self._load(connection, branch_id, scope, grant).revision != branch.revision:
                 raise RevisionConflict("the branch changed while the proposal was being prepared")
             connection.execute(
@@ -471,6 +476,7 @@ class Branches:
         if not self._sees_all(json.loads(row["base_json"]), _entries(row), scope, grant):
             raise NotFound("proposal not found")
         with self.state.transaction() as connection:
+            require_reviewed(connection)
             row = self._proposal(connection, scope, "proposal_id", proposal_id)
             if row["proposer"] == scope.principal:
                 raise AccessDenied("a proposal needs a reviewer other than its author")
@@ -513,6 +519,7 @@ class Branches:
         require_token(request_id, "request_id")
         now = self.clock.now()
         with self.state.transaction() as connection:
+            require_reviewed(connection)
             row = self._proposal(connection, scope, "approval_id", approval_id)
             if row["proposer"] != scope.principal and not grant.is_reviewer:
                 raise NotFound("proposal not found")
@@ -577,6 +584,7 @@ class Branches:
             try:
                 state = self._publish(entry, chunk_id, pins, scope, approver, author, request_id, record)
             except ConsistencyError as exc:
+                self._require_reviewed()  # a refusal of the whole merge, not the outcome of this entry
                 state = exc.code
             except Exception as exc:  # the store failed: report it and stop, a retry reconciles
                 logger.warning("promotion of %s failed", key, exc_info=True)
@@ -628,6 +636,7 @@ class Branches:
     def _claim(self, row: sqlite3.Row, scope: Scope) -> str | None:
         """Mark the merge as running again, unless another caller ended it meanwhile."""
         with self.state.transaction() as connection:
+            require_reviewed(connection)
             current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
             if current["status"] in ("applied", "stale"):
                 return f"merge_{current['status']}"
@@ -661,6 +670,7 @@ class Branches:
             # No higher than its weakest evidence (the store itself caps at the strongest).
             lowest = min(evidence, key=lambda c: c.base_trust)
             chunk, _ = clamp_chunk_to_sources(chunk, [lowest])
+            self._require_reviewed()  # last, so it speaks for the holds that were read above
             if not api.write_memory(chunk, store=self.sources.store, config=self.sources.config,  # type: ignore[arg-type]
                                     allow_duplicate=True):
                 return "refused_by_store"
@@ -769,6 +779,10 @@ class Branches:
         return [dict(row) for row in rows]
 
     # -- helpers ---------------------------------------------------------
+
+    def _require_reviewed(self) -> None:
+        with self.state.read() as connection:
+            require_reviewed(connection)
 
     @staticmethod
     def _chunk_id(scope: Scope, proposal_id: str, request_id: str, item_key: str) -> str:

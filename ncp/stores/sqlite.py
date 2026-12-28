@@ -2094,18 +2094,29 @@ class SQLiteStore(BaseStore):
         unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
         if not unique_ids:
             return {}
+        with self._connect() as connection:
+            return self._chunk_records(connection, unique_ids)
+
+    def get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        with self._connect() as connection:
+            records = self._chunk_records(connection, unique_ids) if unique_ids else {}
+            return records, self._sidecar_witness(connection, project)
+
+    def _chunk_records(self, connection: sqlite3.Connection, unique_ids: list[str]) -> dict[str, dict[str, Any]]:
         placeholders = ",".join("?" * len(unique_ids))
         out: dict[str, dict[str, Any]] = {}
-        with self._connect() as connection:
-            tomb_rows = connection.execute(
-                f"SELECT chunk_id FROM tombstones WHERE chunk_id IN ({placeholders})",
-                unique_ids,
-            ).fetchall()
-            tombstoned_ids = {str(r["chunk_id"]) for r in tomb_rows}
-            rows = connection.execute(
-                f"SELECT * FROM chunks WHERE chunk_id IN ({placeholders})",
-                unique_ids,
-            ).fetchall()
+        tomb_rows = connection.execute(
+            f"SELECT chunk_id FROM tombstones WHERE chunk_id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
+        tombstoned_ids = {str(r["chunk_id"]) for r in tomb_rows}
+        rows = connection.execute(
+            f"SELECT * FROM chunks WHERE chunk_id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
         for row in rows:
             chunk = self._row_to_chunk(row)
             out[chunk.chunk_id] = {
@@ -5460,10 +5471,16 @@ class SQLiteStore(BaseStore):
 
     def get_sidecar_witness(self, project: str) -> str | None:
         with self._connect() as connection:
-            row = connection.execute("SELECT record FROM sidecar_witness WHERE project = ?", (project,)).fetchone()
+            return self._sidecar_witness(connection, project)
+
+    @staticmethod
+    def _sidecar_witness(connection: sqlite3.Connection, project: str) -> str | None:
+        row = connection.execute("SELECT record FROM sidecar_witness WHERE project = ?", (project,)).fetchone()
         return None if row is None else str(row["record"])
 
-    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
+        if old is None and new is None:
+            raise ValueError("removing a sidecar witness record takes the record to remove")
         with self._connect() as connection:
             # NORMAL in WAL can lose the last commit on power loss.
             connection.execute("PRAGMA synchronous=FULL")
@@ -5471,6 +5488,10 @@ class SQLiteStore(BaseStore):
                 cursor = connection.execute(
                     "INSERT INTO sidecar_witness (project, record) VALUES (?, ?) ON CONFLICT DO NOTHING",
                     (project, new),
+                )
+            elif new is None:
+                cursor = connection.execute(
+                    "DELETE FROM sidecar_witness WHERE project = ? AND record = ?", (project, old)
                 )
             else:
                 cursor = connection.execute(

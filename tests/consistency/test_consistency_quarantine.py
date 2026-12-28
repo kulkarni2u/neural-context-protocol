@@ -13,11 +13,12 @@ from typing import Any
 
 import pytest
 
-from ncp.consistency import Assumption, ContractStatus
+from ncp.consistency import Assumption, ContractStatus, Sidecar
 from ncp.consistency.errors import (
     AccessDenied, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict,
-    TransitionRefused,
+    StateError, TransitionRefused,
 )
+from ncp.consistency.witness import RECOVERY, sidecar_scope
 from ncp.context_policy import AccessFilter
 
 TEAM = "team"
@@ -403,6 +404,25 @@ def test_memo_with_current_unheld_sources_is_returned(world: Any) -> None:
     _memo(world, ["a", "b"])
     memo = _lookup(world)
     assert memo is not None and memo["result_summary"] == "the answer"
+
+
+@pytest.mark.parametrize("ask", [
+    lambda alice: alice.read(["a"]), lambda alice: alice.read(["none"]), lambda alice: alice.search("alpha"),
+    lambda alice: alice.lookup_memo("sig"), lambda alice: alice.lookup_memo("none"),
+], ids=["read", "read_nothing", "search", "memo", "memo_miss"])
+def test_filtered_reads_are_refused_while_a_recovery_is_pending(world: Any, tmp_path: Path, ask: Any) -> None:
+    """The hold came after the backup, so the restored sidecar does not know it."""
+    world.write("a", "alpha")
+    _memo(world, ["a"])
+    backup = world.state.backup(tmp_path / "backup.db")
+    world.as_("rita").transition("a", 0, "measured wrong", to="quarantined")
+    assert not ask(world.as_("alice"))
+    world.state = Sidecar.restore(backup, tmp_path / "restored.db", clock=world.clock)
+    with pytest.raises(StateError, match="not been reviewed"):
+        ask(world.as_("alice"))
+    with world.state.transaction() as connection:
+        world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
+    ask(world.as_("alice"))
 
 
 def _memo_held(world: Any) -> None:

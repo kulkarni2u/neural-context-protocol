@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import anyio
 import anyio.from_thread
 
 from ncp.config import NCPConfig, load_config
@@ -89,7 +90,10 @@ class SourceStore(Protocol):
     def get_whisper(self, whisper_id: str) -> Whisper | None: ...
     def emit_whisper(self, whisper: Whisper) -> None: ...
     def get_sidecar_witness(self, project: str) -> str | None: ...
-    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool: ...
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool: ...
+    def get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]: ...
 
 
 class AsyncStoreBridge:
@@ -98,6 +102,9 @@ class AsyncStoreBridge:
     Each method runs ``async_<name>`` on the event loop that owns the store's
     connection pool, so one implementation of the rules serves all backends.
     Works only in threads started by ``anyio.to_thread.run_sync``.
+
+    A cancelled request may break off any call but a swap of the witness record:
+    the write it belongs to goes on in its thread, and has to know what is stored.
     """
 
     def __init__(self, store: Any) -> None:
@@ -111,7 +118,8 @@ class AsyncStoreBridge:
 
         def call(*args: Any, **kwargs: Any) -> Any:
             async def run() -> Any:
-                return await method(*args, **kwargs)
+                with anyio.CancelScope(shield=name == "swap_sidecar_witness"):
+                    return await method(*args, **kwargs)
 
             return anyio.from_thread.run(run)
 
@@ -131,8 +139,11 @@ class Sources:
         unique = [i for i in dict.fromkeys(ids) if i]
         out: dict[str, dict[str, Any]] = {}
         for start in range(0, len(unique), _BATCH):
-            out.update(self.store.get_chunk_records_by_ids(unique[start:start + _BATCH]))
+            out.update(self._fetch_records(unique[start:start + _BATCH]))
         return out
+
+    def _fetch_records(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        return self.store.get_chunk_records_by_ids(ids)
 
     def aliases(self, ids: Iterable[str]) -> dict[str, str]:
         unique = [i for i in dict.fromkeys(ids) if i]

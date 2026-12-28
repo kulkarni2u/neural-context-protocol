@@ -9,9 +9,10 @@ same rules:
 1. the sidecar, in one transaction, which ends before the store is asked
    because an open read keeps others from writing;
 2. the store: records first, then what was merged into what, so a merge that is
-   committed before that second read is noticed;
-3. the sidecar once more. If a hold or a contract of the task changed while the
-   store was being read, the strict path decides.
+   committed before that second read is noticed. The record of the sidecar's
+   witness comes with the first of these reads, if the store keeps it;
+3. the sidecar once more, compared with that record. If a hold or a contract of
+   the task changed while the store was being read, the strict path decides.
 
 A hold or a contract is therefore noticed up to the end of a check, like in the
 strict path. A change in the store that is committed after step 2 is noticed by
@@ -41,6 +42,7 @@ from ncp.consistency.access import Scope, authorize
 from ncp.consistency.contracts import Contract, ContractRegistry, _incomplete, active_contracts
 from ncp.consistency.sources import Sources, revision_token
 from ncp.consistency.state import Sidecar, hold_rows, ids_of_holds
+from ncp.consistency.witness import _surfaced
 from ncp.integration.visibility import Visibility, _unavailable
 
 if TYPE_CHECKING:
@@ -58,6 +60,9 @@ class FactsOnce(Sources):
         self._loaded_at: dict[str, float] = {}
         self._keepers: dict[str, str] = {}
         self._asked: dict[str, set[str]] = {"records": set(), "aliases": set()}
+        self._project: str | None = None
+        # The witness record that came with the first batch, as it is stored; None if it was not asked for.
+        self.witness_record: tuple[str | None] | None = None
 
     def _new(self, kind: str, ids: Iterable[str]) -> list[str]:
         new = [i for i in dict.fromkeys(ids) if i and i not in self._asked[kind]]
@@ -70,6 +75,15 @@ class FactsOnce(Sources):
         self._loaded_at.update(dict.fromkeys(new, time.time()))  # before the store is asked: rather too old than too young
         self._records.update(super().records(new))
         return {i: self._records[i] for i in wanted if i in self._records}
+
+    def _fetch_records(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        if self._project is None:
+            return super()._fetch_records(ids)
+        project, self._project = self._project, None
+        with _unavailable(), _surfaced():
+            records, record = self.store.get_chunk_records_and_witness(ids, project)
+        self.witness_record = (record,)
+        return records
 
     def keep(self, records: Mapping[str, dict[str, Any]]) -> None:
         """Take over what somebody else has read, so it is not asked for again."""
@@ -89,8 +103,13 @@ class FactsOnce(Sources):
                 merged = out[merged]
         return out
 
-    def load(self, ids: Sequence[str]) -> None:
-        """What is known to be needed, in as few queries as possible. The rules may still ask for more."""
+    def load(self, ids: Sequence[str], project: str | None = None) -> None:
+        """What is known to be needed, in as few queries as possible. The rules may still ask for more.
+
+        The first batch brings the witness record of ``project`` along, which saves a connection.
+        """
+        if hasattr(self.store, "get_chunk_records_and_witness"):
+            self._project = project
         self.records(ids)
         self.aliases([*ids, *self.recorded_holds])
 
@@ -148,9 +167,11 @@ class _Remembered(Visibility):
         self._task_id = task_id
 
     @contextmanager
-    def reading(self, scope: Scope, *, witnessed: bool = True) -> Iterator[sqlite3.Connection]:
+    def reading(
+        self, scope: Scope, *, witnessed: bool = True, recorded: tuple[str | None] | None = None,
+    ) -> Iterator[sqlite3.Connection]:
         # It knows the newest sidecar seen, a copy would not.
-        with self._visibility.reading(scope, witnessed=witnessed) as connection:
+        with self._visibility.reading(scope, witnessed=witnessed, recorded=recorded) as connection:
             if self.contracts is None and self._task_id is not None:
                 self.contracts = active_contracts(connection, scope, self._task_id)
             yield connection
@@ -220,7 +241,7 @@ def still_supported(
         return hold_rows(connection, scope), active_contracts(connection, scope, task_id), _incomplete(connection, scope)
 
     authorize(visibility.directory, scope)
-    # Without the witness: True is only ever returned from the last read, which asks it.
+    # Without the witness: True is only ever returned from the last read, which is compared with it.
     with visibility.reading(scope, witnessed=False) as connection:
         before = recorded(connection)
         holds, active, unfinished = before
@@ -228,7 +249,7 @@ def still_supported(
         registry = ContractRegistry(visibility._open(), facts, visibility.directory, visibility.clock)
         contracts = [registry._load(connection, scope, contract_id) for contract_id, _ in active]
     assumed = [a.source_id for loaded in contracts if loaded for a in loaded[0].assumptions]
-    facts.load([*basis.revisions, *assumed])
+    facts.load([*basis.revisions, *assumed], visibility.project_in(facts.store))
 
     now = _reading(store, _Loaded(visibility, facts)).basis_of(shown, as_of)
     valid = True
@@ -237,5 +258,5 @@ def still_supported(
             valid = _all_valid(registry, contracts, scope) and not unfinished
     if not valid or not basis.supported_by(now):
         return False
-    with visibility.reading(scope) as connection:
+    with visibility.reading(scope, recorded=facts.witness_record) as connection:
         return True if recorded(connection) == before else None

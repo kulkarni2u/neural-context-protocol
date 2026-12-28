@@ -61,6 +61,7 @@ from ncp.stores.pgvector import (
     _validate_identifier,
     calibration_lock_key,
     consolidation_lock_key,
+    tombstones_statement,
 )
 from ncp.stores.redis_coordination import AsyncRedisCoordination
 from ncp.stores.retrieval import (
@@ -935,31 +936,45 @@ class AsyncPgvectorStore(BaseStore):
         unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
         if not unique_ids:
             return {}
+        async with self._aconnect() as conn:
+            return (await self._async_chunk_records(conn, unique_ids))[0]
+
+    async def async_get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        unique_ids = [cid for cid in dict.fromkeys(ids) if cid]
+        if not unique_ids:
+            return {}, await self.async_get_sidecar_witness(project)
+        async with self._aconnect() as conn:
+            return await self._async_chunk_records(conn, unique_ids, project)
+
+    async def _async_chunk_records(
+        self, conn: Any, unique_ids: list[str], project: str | None = None
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        """The records, and the witness record of ``project`` if one is named."""
+        record: str | None = None
         out: dict[str, dict[str, Any]] = {}
         tombstoned_ids: set[str] = set()
         rows: list[dict[str, Any]] = []
-        async with self._aconnect() as conn:
-            for offset in range(0, len(unique_ids), 500):
-                batch = unique_ids[offset : offset + 500]
-                placeholders = ",".join(["%s"] * len(batch))
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        self._sql(
-                            f"SELECT chunk_id FROM {{schema}}.{{prefix}}tombstones"
-                            f" WHERE chunk_id IN ({placeholders})"
-                        ),
-                        tuple(batch),
-                    )
-                    for r in await self._afetchall(cur):
-                        tombstoned_ids.add(str(r["chunk_id"]))
-                    await cur.execute(
-                        self._sql(
-                            f"SELECT * FROM {{schema}}.{{prefix}}chunks"
-                            f" WHERE chunk_id IN ({placeholders})"
-                        ),
-                        tuple(batch),
-                    )
-                    rows.extend(await self._afetchall(cur))
+        for offset in range(0, len(unique_ids), 500):
+            batch = unique_ids[offset : offset + 500]
+            placeholders = ",".join(["%s"] * len(batch))
+            async with conn.cursor() as cur:
+                statement, params = tombstones_statement(batch, project if offset == 0 else None)
+                await cur.execute(self._sql(statement), params)
+                for r in await self._afetchall(cur):
+                    if r["kind"] == "witness":
+                        record = str(r["value"])
+                    else:
+                        tombstoned_ids.add(str(r["value"]))
+                await cur.execute(
+                    self._sql(
+                        f"SELECT * FROM {{schema}}.{{prefix}}chunks"
+                        f" WHERE chunk_id IN ({placeholders})"
+                    ),
+                    tuple(batch),
+                )
+                rows.extend(await self._afetchall(cur))
         for row in rows:
             chunk = self._row_to_chunk(row)
             out[chunk.chunk_id] = {
@@ -969,7 +984,7 @@ class AsyncPgvectorStore(BaseStore):
             }
         for cid in tombstoned_ids:
             out.setdefault(cid, {"chunk": None, "tombstoned": True})
-        return out
+        return out, record
 
     async def async_get_chunk_copies(self, ids: Sequence[str]) -> list[str]:
         async with self._aconnect() as conn:
@@ -985,21 +1000,30 @@ class AsyncPgvectorStore(BaseStore):
 
     async def async_get_sidecar_witness(self, project: str) -> str | None:
         async with self._aconnect() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
-                    (project,),
-                )
-                rows = await self._afetchall(cur)
+            return await self._async_sidecar_witness(conn, project)
+
+    async def _async_sidecar_witness(self, conn: Any, project: str) -> str | None:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                self._sql("SELECT record FROM {schema}.{prefix}sidecar_witness WHERE project = %s"),
+                (project,),
+            )
+            rows = await self._afetchall(cur)
         return str(rows[0]["record"]) if rows else None
 
-    async def async_swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+    async def async_swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
+        params: tuple[str | None, ...]
         if old is None:
+            if new is None:
+                raise ValueError("removing a sidecar witness record takes the record to remove")
             statement = (
                 "INSERT INTO {schema}.{prefix}sidecar_witness (project, record) VALUES (%s, %s)"
                 " ON CONFLICT DO NOTHING"
             )
-            params: tuple[str, ...] = (project, new)
+            params = (project, new)
+        elif new is None:
+            statement = "DELETE FROM {schema}.{prefix}sidecar_witness WHERE project = %s AND record = %s"
+            params = (project, old)
         else:
             statement = "UPDATE {schema}.{prefix}sidecar_witness SET record = %s WHERE project = %s AND record = %s"
             params = (new, project, old)
@@ -4750,9 +4774,15 @@ class AsyncPgvectorStore(BaseStore):
         self._not_implemented("get_sidecar_witness")
         return None  # unreachable
 
-    def swap_sidecar_witness(self, project: str, old: str | None, new: str) -> bool:
+    def swap_sidecar_witness(self, project: str, old: str | None, new: str | None) -> bool:
         self._not_implemented("swap_sidecar_witness")
         return False  # unreachable
+
+    def get_chunk_records_and_witness(
+        self, ids: Sequence[str], project: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        self._not_implemented("get_chunk_records_and_witness")
+        return {}, None  # unreachable
 
     def consolidate(self, **kwargs: Any) -> Any:  # type: ignore[override]
         self._not_implemented("consolidate")

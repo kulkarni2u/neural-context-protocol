@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import stat
@@ -304,7 +305,7 @@ def test_exclusive_lock_that_stays_makes_a_read_state_busy(tmp_path: Path) -> No
     ],
     ids=["update", "delete", "replace"],
 )
-def testats_cannot_be_rewritten(tmp_path: Path, statement: str) -> None:
+def test_audit_rows_cannot_be_rewritten(tmp_path: Path, statement: str) -> None:
     state = Sidecar(tmp_path / "s.db")
     _audit(state)
     before = state.timeline(SCOPE, "thing", "e1")
@@ -437,6 +438,23 @@ def test_restore_refuses_a_path_with_the_journal_of_another_sidecar(tmp_path: Pa
     (tmp_path / "r.db-journal").write_bytes(b"left over")
     before = _listing(tmp_path)
     with pytest.raises(StateError, match="left over"):
+        Sidecar.restore(backup, tmp_path / "r.db")
+    assert _listing(tmp_path) == before
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EOPNOTSUPP])
+def test_restore_says_so_if_the_file_system_has_no_hard_links(tmp_path: Path, monkeypatch, code: int) -> None:
+    backup = Sidecar(tmp_path / "s.db").backup(tmp_path / "b.db")
+    before = _listing(tmp_path)
+
+    def link(source: object, target: object) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(os, "link", link)
+    with pytest.raises(StateError, match="hard links"):
+        Sidecar.restore(backup, tmp_path / "r.db")
+    code = errno.ENOSPC  # any other failure keeps its own reason
+    with pytest.raises(StateError, match=os.strerror(errno.ENOSPC)):
         Sidecar.restore(backup, tmp_path / "r.db")
     assert _listing(tmp_path) == before
 

@@ -26,6 +26,7 @@ from ncp.consistency.errors import (
 )
 from ncp.consistency.sources import Sources, is_held, revision_token
 from ncp.consistency.state import Sidecar, dumps
+from ncp.consistency.witness import require_reviewed
 from ncp.stores.graph import parse_supersedes_ids
 from ncp.stores.memo import memo_ineligibility
 from ncp.types import SubconsciousChunk
@@ -307,7 +308,11 @@ class GuardedChunk:
 
 
 class GuardedReads:
-    """Reads that apply the caller's access and leave held items out."""
+    """Reads that apply the caller's access and leave held items out.
+
+    They raise :class:`~ncp.consistency.errors.StateError` while the sidecar is a
+    restored one that nobody has reviewed. They do not compare it with its witness.
+    """
 
     def __init__(
         self, state: Sidecar, sources: Sources, directory: PrincipalDirectory, clock: Clock
@@ -317,6 +322,13 @@ class GuardedReads:
         self.directory = directory
         self.clock = clock
 
+    def _held(self, scope: Scope) -> set[str]:
+        """As ``Sources.held``, from a sidecar that may be relied on in that same read."""
+        with self.state.read() as connection:
+            require_reviewed(connection)
+            held = self.state.held_ids(scope, connection)
+        return held | set(self.sources.aliases(held).values())
+
     def search(self, text: str, scope: Scope, *, k: int = 4, **options: Any) -> list[GuardedChunk]:
         """``store.query`` within the scope. ``options`` are the store's own query options."""
         grant = authorize(self.directory, scope)
@@ -325,7 +337,7 @@ class GuardedReads:
         reserved = {"pipeline_id", "access_filter", "as_of"} & set(options)
         if reserved:
             raise InvalidInput(f"{sorted(reserved)} are set by the wrapper")
-        held = self.sources.held(self.state, scope)
+        held = self._held(scope)
         if grant.access_filter is not None:
             options["access_filter"] = grant.access_filter  # applied before ranking, as in the baseline
         wanted = k + min(len(held), 200)  # room for the held items that will be dropped
@@ -339,13 +351,15 @@ class GuardedReads:
         states = self.sources.resolve_many(
             chunk_ids, lambda c: grant.can_see(c, scope.pipeline_id), now=self.clock.now()
         )
-        held = self.sources.held(self.state, scope)
+        held = self._held(scope)
         chunks = {s.chunk.chunk_id: s.chunk for s in states.values() if s.chunk is not None}
         return self._annotate([c for c in chunks.values() if not is_held(c, held)], scope, held)
 
     def lookup_memo(self, signature: str, scope: Scope) -> dict[str, object] | None:
         """A memo whose every source can be checked, is current, and is not held; else None."""
         grant = authorize(self.directory, scope)
+        with self.state.read() as connection:
+            require_reviewed(connection)  # a miss, too, is no answer then
         store = self.sources.store
         memo = store.peek_memo(signature)
         if memo is not None and self._memo_usable(memo, scope, grant):
@@ -374,7 +388,7 @@ class GuardedReads:
         states = self.sources.resolve_many(
             source_ids, lambda c: grant.can_see(c, scope.pipeline_id), now=self.clock.now()
         )
-        held = self.sources.held(self.state, scope)
+        held = self._held(scope)
         return all(
             s.chunk is not None and s.chunk.chunk_id == source_id and not is_held(s.chunk, held)
             for source_id, s in states.items()

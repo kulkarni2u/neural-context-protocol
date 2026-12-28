@@ -16,7 +16,8 @@ import logging
 import os
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 NAMESPACE = ("ncp.sidecar", "ncp.consistency.recovery")
 ENROLMENT = ("sidecar_witness", "witness")
 RECOVERY = ("sidecar_recovery", "sidecar")
+# Seconds between attempts to undo or confirm. Others wait for the sidecar meanwhile, so about one in total.
+PAUSES = (0.05, 0.15, 0.3, 0.5)
 
 
 def sidecar_scope(actor: str) -> Scope:
@@ -47,24 +50,64 @@ class Position(NamedTuple):
     digest: str
 
 
+_NEWEST = "SELECT MAX(seq) FROM audit"
+
+
+class _Kind:
+    """Rows about one entity of the file itself, of which the last one counts."""
+
+    def __init__(self, entity: tuple[str, str], *actions: str) -> None:
+        self.key, self.actions = (*NAMESPACE, *entity), actions
+        self.values = (*self.key, *actions)
+        self.last = ("SELECT MAX(seq) FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=?"
+                     f" AND entity_id=? AND action IN ({','.join('?' * len(actions))})")
+
+    def read(self, connection: sqlite3.Connection) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = connection.execute(
+            f"SELECT * FROM audit WHERE seq=({self.last})", self.values).fetchone()
+        return row
+
+    def among(self, rows: Sequence[sqlite3.Row]) -> sqlite3.Row | None:
+        """The last of ``rows``, which are in order, that is one of these."""
+        return next((row for row in reversed(rows) if row["action"] in self.actions and self.key == (
+            row["principal_scope"], row["pipeline_id"], row["entity_kind"], row["entity_id"])), None)
+
+
+_RECOVERIES = _Kind(RECOVERY, "recovery_pending", "recovery_closed")
+_ENROLMENTS = _Kind(ENROLMENT, "witness_enrolled")
+# One row can be all three. Without UNION, which takes SQLite longer to prepare than three statements.
+_MARKS = (f"SELECT * FROM audit WHERE seq IN (({_NEWEST}), ({_RECOVERIES.last}), ({_ENROLMENTS.last})) ORDER BY seq",
+          (*_RECOVERIES.values, *_ENROLMENTS.values))
+
+
 def position(connection: sqlite3.Connection) -> Position:
-    row = connection.execute("SELECT * FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
-    return Position(0, "") if row is None else Position(int(row["seq"]), digest(*row))
+    return _position(connection.execute(f"SELECT * FROM audit WHERE seq=({_NEWEST})").fetchone())
 
 
-def _latest(connection: sqlite3.Connection, entity: tuple[str, str], *actions: str) -> sqlite3.Row | None:
-    return connection.execute(
-        "SELECT * FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=? AND entity_id=?"
-        f" AND action IN ({','.join('?' * len(actions))}) ORDER BY seq DESC LIMIT 1", (*NAMESPACE, *entity, *actions),
-    ).fetchone()
+def _position(row: Sequence[Any] | None) -> Position:
+    return Position(0, "") if row is None else Position(int(row[0]), digest(*row))
 
 
 def recovery_pending(connection: sqlite3.Connection) -> dict[str, Any] | None:
     """The restore that nobody has reviewed yet, if there is one."""
-    row = _latest(connection, RECOVERY, "recovery_pending", "recovery_closed")
-    if row is None or row["action"] != "recovery_pending":
+    row = _RECOVERIES.read(connection)
+    if row is None or not _is_pending(row):
         return None
     return {"seq": row["seq"], "at": row["at"], "reason": row["reason"], "detail": json.loads(row["detail_json"])}
+
+
+def _is_pending(row: sqlite3.Row | None) -> bool:
+    return row is not None and row["action"] == "recovery_pending"
+
+
+def require_reviewed(connection: sqlite3.Connection) -> None:
+    """Refuse a restored sidecar until a reviewer has closed the recovery: holds may be missing from it."""
+    _require_reviewed(_RECOVERIES.read(connection))
+
+
+def _require_reviewed(row: sqlite3.Row | None) -> None:
+    if _is_pending(row):
+        raise StateError("the sidecar was restored and has not been reviewed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +120,10 @@ class Enrolment:
 
 
 def read_enrolment(connection: sqlite3.Connection) -> Enrolment | None:
-    row = _latest(connection, ENROLMENT, "witness_enrolled")
+    return _enrolment(_ENROLMENTS.read(connection))
+
+
+def _enrolment(row: sqlite3.Row | None) -> Enrolment | None:
     if row is None:
         return None
     try:
@@ -87,6 +133,28 @@ def read_enrolment(connection: sqlite3.Connection) -> Enrolment | None:
     if not all(isinstance(v, str) and v for v in (found.sidecar_id, found.project, found.location)):
         raise StateError("the sidecar's enrolment is damaged")
     return found
+
+
+@dataclass(frozen=True, slots=True)
+class Marks:
+    """What a read of the sidecar is judged by: :func:`position`, :func:`require_reviewed`, :func:`read_enrolment`."""
+
+    at: Position
+    _recovery: sqlite3.Row | None
+    _enrolled: sqlite3.Row | None
+
+    def require_reviewed(self) -> None:
+        _require_reviewed(self._recovery)
+
+    @property
+    def enrolment(self) -> Enrolment | None:
+        return _enrolment(self._enrolled)
+
+
+def read_marks(connection: sqlite3.Connection) -> Marks:
+    """All three in one statement, which is what every read and every write costs."""
+    rows = connection.execute(*_MARKS).fetchall()
+    return Marks(_position(rows[-1] if rows else None), _RECOVERIES.among(rows), _ENROLMENTS.among(rows))
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,18 +197,27 @@ class Witness(Protocol):
 
     def read(self, project: str) -> str | None: ...
 
-    def advance(self, project: str, old: str | None, new: str) -> bool:
-        """Replace ``old`` (None: nothing yet) by ``new``. False if something else is there. Durable on return."""
+    def advance(self, project: str, old: str | None, new: str | None) -> bool:
+        """Replace ``old`` (None: nothing yet) by ``new``. False if something else is there. Durable on return.
+
+        ``new=None`` removes ``old``. Only the undo of a first record asks for that.
+        """
 
 
 @contextmanager
 def _surfaced() -> Iterator[None]:
+    """Any failure of a witness as a :class:`StateError`, with its cause."""
     try:
         yield
     except StateError:
         raise
     except Exception as exc:
         raise StateError("the witness of the sidecar cannot be used") from exc
+
+
+def _require_one(old: str | None, new: str | None) -> None:
+    if old is None and new is None:
+        raise ValueError("removing a witness record takes the record to remove")
 
 
 class StoreWitness:
@@ -156,7 +233,8 @@ class StoreWitness:
         with _surfaced():
             return self._store.get_sidecar_witness(project)
 
-    def advance(self, project: str, old: str | None, new: str) -> bool:
+    def advance(self, project: str, old: str | None, new: str | None) -> bool:
+        _require_one(old, new)
         with _surfaced():
             return self._store.swap_sidecar_witness(project, old, new)
 
@@ -196,11 +274,14 @@ class FileWitness:
             row = connection.execute("SELECT record FROM witness WHERE project=?", (project,)).fetchone()
             return None if row is None else row[0]
 
-    def advance(self, project: str, old: str | None, new: str) -> bool:
+    def advance(self, project: str, old: str | None, new: str | None) -> bool:
+        _require_one(old, new)
         with _surfaced(), self._connection() as connection:
             if old is None:
                 changed = connection.execute(
                     "INSERT INTO witness VALUES (?, ?) ON CONFLICT DO NOTHING", (project, new))
+            elif new is None:
+                changed = connection.execute("DELETE FROM witness WHERE project=? AND record=?", (project, old))
             else:
                 changed = connection.execute(
                     "UPDATE witness SET record=? WHERE project=? AND record=?", (new, project, old))
@@ -324,18 +405,21 @@ class Reservation:
             self._replace(Record(record.sidecar_id, record.intended, record.intended).to_json(), "confirmation")
 
     def undo(self) -> None:
-        """Only while the sidecar is known to be where it was before."""
-        if self._told is None:
-            return
-        if self._told[1] is None:
-            logger.warning("the first record of a sidecar witness stays, but its enrolment was not committed")
-            return
-        self._replace(self._told[1], "undo")
+        """Only while the sidecar is known to be where it was before. A first record is removed again."""
+        if self._told is not None:
+            self._replace(self._told[1], "undo")
 
-    def _replace(self, new: str, what: str) -> None:
+    def _replace(self, new: str | None, what: str) -> None:
+        """Try for about a second: a reservation that stays pauses every read, a missing confirmation nothing."""
         assert self._told is not None
-        try:
-            # False: a later writer has confirmed this write, or the reservation never arrived.
-            self._witness.advance(self._told[0], self._told[2], new)
-        except Exception as exc:
-            logger.warning("sidecar witness: %s failed (%s)", what, type(exc).__name__)
+        until = time.monotonic() + sum(PAUSES)
+        for pause in (*PAUSES, None):
+            try:
+                # False: an earlier attempt or a later writer has done it, or the reservation never arrived.
+                self._witness.advance(self._told[0], self._told[2], new)
+                return
+            except Exception as exc:
+                if pause is None or time.monotonic() > until:  # a witness may also be slow to fail
+                    logger.warning("sidecar witness: %s failed (%s)", what, type(exc).__name__)
+                    return
+            time.sleep(pause)
