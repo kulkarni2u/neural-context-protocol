@@ -423,6 +423,7 @@ class KnowledgeConfig(BaseModel):
     ``access_policy`` is a TOML file with every principal's access filter, or
     ``"none"`` to confirm that no principal has one. ``principal`` is who a
     caller without an authenticated identity (stdio, CLI) reads as.
+    ``strict_checks`` goes back to the slower checks of a running answer.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -432,6 +433,7 @@ class KnowledgeConfig(BaseModel):
     principal_scope: str | None = None
     principal: str | None = None
     access_policy: str | None = None
+    strict_checks: bool = False
 
     @model_validator(mode="after")
     def _complete(self) -> KnowledgeConfig:

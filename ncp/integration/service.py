@@ -170,6 +170,7 @@ class KnowledgeService:
         self._visibility = Visibility(
             config.project_root / settings.sidecar, store=store, project=config.project_root,
             directory=directory or knowledge_directory(config), config=config, clock=clock,
+            strict=settings.strict_checks,
         )
 
     def guard(self, pipeline_id: object, principal: str | None = None) -> ReadGuard:

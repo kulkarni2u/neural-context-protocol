@@ -305,12 +305,7 @@ class ContractRegistry:
         """``(contract_id, revision)`` of this principal's active contracts for a task, oldest first."""
         authorize(self.directory, scope)
         with self.state.read() as connection:
-            rows = connection.execute(
-                "SELECT contract_id, revision FROM contracts WHERE principal_scope=? AND pipeline_id=?"
-                " AND principal=? AND task=? AND status='active' ORDER BY created_at, rowid",
-                (*scope.key, scope.principal, task),
-            ).fetchall()
-        return [(row["contract_id"], int(row["revision"])) for row in rows]
+            return active_contracts(connection, scope, task)
 
     def _load(
         self, connection: sqlite3.Connection, scope: Scope, contract_id: str
@@ -706,6 +701,16 @@ def _assumption(row: sqlite3.Row) -> Assumption:
         expected_revision=row["expected_revision"], max_age_seconds=row["max_age_seconds"],
         required=bool(row["required"]),
     )
+
+
+def active_contracts(connection: sqlite3.Connection, scope: Scope, task: str) -> list[tuple[str, int]]:
+    """``(contract_id, revision)`` of this principal's active contracts for a task, oldest first."""
+    rows = connection.execute(
+        "SELECT contract_id, revision FROM contracts WHERE principal_scope=? AND pipeline_id=?"
+        " AND principal=? AND task=? AND status='active' ORDER BY created_at, rowid",
+        (*scope.key, scope.principal, task),
+    ).fetchall()
+    return [(row["contract_id"], int(row["revision"])) for row in rows]
 
 
 def _incomplete(connection: sqlite3.Connection, scope: Scope) -> bool:

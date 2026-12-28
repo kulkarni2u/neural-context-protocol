@@ -38,6 +38,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `ncp_record_memo` needs a `turn_id`, and `ncp_verify_memo` the `version` of the
   answer that was checked. Off by default, with no change to any
   tool list or response. `benchmarks/integration/` measures cost and leaks.
+- `Visibility(..., strict=True)` and `[knowledge] strict_checks = true` go back to
+  the slower checks of a guarded stream (see below). An older package refuses the
+  new key.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
   `async_get_pipeline_goal_versions`; every store records what a turn rests on:
   `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as
@@ -63,6 +66,13 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Changed
 
+- The check a guarded `stream` makes before each piece no longer loads the same
+  holds, chunks and contracts again for every rule. The rules, and what is
+  checked, stay as they were. `docs/integration/README.md` says what a check
+  notices.
+- When a check of a guarded answer finds a source changed, the contracts of its task
+  that require this source get a hold, even if the change is undone right after.
+  Before, a source that the context also showed left none.
 - A derived chunk (`caused_by` / `derived_from`) can no longer carry more
   `base_trust` than its sources, or be `global` when a source is
   pipeline-scoped. This applies at write time, when an edge or a forward

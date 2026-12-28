@@ -260,15 +260,20 @@ class Visibility:
     there is no fallback to the bare store. A file that is older than one this
     object has already read is refused too; after restoring a backup, compare
     its holds with what happened since and start again.
+
+    ``strict`` makes the checks of a running answer read every fact each time a
+    rule asks for it, as before ``ncp.integration.checks``. The rules are the same,
+    and so is when a check is made; it is there to compare with and to go back to.
     """
 
     def __init__(
         self, sidecar: str | Path, *, store: Any, project: str | Path, directory: PrincipalDirectory,
-        clock: Clock | None = None, config: NCPConfig | None = None,
+        clock: Clock | None = None, config: NCPConfig | None = None, strict: bool = False,
     ) -> None:
         self.path = Path(sidecar).expanduser().absolute()
         self.directory = directory
         self.clock = clock or SystemClock()
+        self.strict = strict
         self.sources = Sources(store, config=config)
         self.own_store = store
         self._binding = expected_binding(store, project)

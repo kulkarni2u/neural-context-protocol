@@ -91,6 +91,60 @@ Reports at p50, in ms, no holds:
 | `coverage`, 20 keys | 69 / 479 / 616 | 106 / 856 / 898 |
 | `debt` | 63 / 492 / 619 | 96 / 805 / 879 |
 
+## Cheaper checks (Phase 4A)
+
+The tables above were made before a check read each fact only once.
+`streams.py` compares that change (`669b603`) with main before it (`7a729d3`) on
+the same data. Later fixes add work only to a check that stops, and one statement to a
+strict check with a task. It runs five times in alternating order, every stream with `task_id`:
+
+```bash
+git worktree add /tmp/ncp-main 7a729d3
+python -m benchmarks.integration.streams --baseline /tmp/ncp-main --output benchmarks/integration/phase4a/streams-sqlite.json
+python -m benchmarks.integration.streams --baseline /tmp/ncp-main --backend pgvector --output benchmarks/integration/phase4a/streams-pgvector.json
+```
+
+p95 between two pieces in ms, before → after, median of the five runs. That took
+23 minutes for SQLite and 28 for pgvector.
+
+| Backend | Dependencies, held | 21 pieces | 500 pieces | 21, others write | 500, others write | Statements per piece |
+|---|---|---|---|---|---|---|
+| SQLite | 100, none | 4.8 → 3.1 (−34%) | 4.8 → 2.5 (−48%) | 7.4 → 4.8 (−35%) | 7.7 → 5.0 (−36%) | 5+39 → 3+19 |
+| SQLite | 1,000, none | 6.3 → 2.5 (−60%) | 5.1 → 2.5 (−51%) | 8.5 → 4.9 (−42%) | 8.1 → 5.1 (−37%) | 5+39 → 3+19 |
+| SQLite | 10,000, none | 6.8 → 2.6 (−62%) | 4.8 → 3.6 (−26%) | 9.0 → 4.5 (−50%) | 8.4 → 4.7 (−44%) | 5+39 → 3+19 |
+| SQLite | 100, 10% | 9.4 → 2.6 (−72%) | 6.6 → 2.6 (−61%) | 10.4 → 5.1 (−51%) | 11.4 → 5.1 (−55%) | 8+39 → 3+19 |
+| SQLite | 1,000, 10% | 7.3 → 2.9 (−61%) | 7.1 → 2.8 (−60%) | 11.6 → 5.3 (−54%) | 11.1 → 5.1 (−54%) | 8+39 → 3+19 |
+| SQLite | 10,000, 10% | 17.2 → 10.0 (**−42%**) | 17.6 → 7.1 (−60%) | 24.9 → 10.3 (−59%) | 24.7 → 10.4 (−58%) | 14+39 → 5+19 |
+| pgvector | 100, none | 5.2 → 2.5 (−52%) | 5.0 → 2.4 (−51%) | 6.2 → 3.5 (−44%) | 6.1 → 3.2 (−48%) | 5+39 → 3+19 |
+| pgvector | 1,000, none | 5.2 → 2.8 (−46%) | 5.4 → 2.4 (−55%) | 6.6 → 3.7 (−44%) | 6.4 → 3.4 (−48%) | 5+39 → 3+19 |
+| pgvector | 10,000, none | 5.4 → 3.2 (−41%) | 5.5 → 2.7 (−50%) | 6.8 → 3.5 (−48%) | 6.7 → 3.5 (−47%) | 5+39 → 3+19 |
+| pgvector | 100, 10% | 6.3 → 2.7 (−57%) | 6.1 → 2.5 (−59%) | 7.7 → 3.6 (−53%) | 7.6 → 3.5 (−54%) | 8+39 → 3+19 |
+| pgvector | 1,000, 10% | 8.5 → 3.2 (−62%) | 7.9 → 3.0 (−61%) | 9.1 → 4.5 (−51%) | 9.4 → 4.3 (−54%) | 8+39 → 3+19 |
+| pgvector | 10,000, 10% | 25.3 → 11.4 (−55%) | 26.8 → 10.5 (−61%) | 31.6 → 13.4 (−57%) | 31.6 → 13.6 (−57%) | 14+39 → 5+19 |
+
+- **One target was missed.** With 10,000 dependencies and 1,000 holds, p95 was to
+  fall by at least 50%. SQLite, 21 pieces, alone: 42%. The five runs gave 7.1 to
+  11.2 ms, before the change 17.0 to 29.0. p50 fell from 16.4 to 6.8 ms and was the
+  same in all five. The machine is the likely reason: in a separate test, 850 of 905
+  slow checks came while a fixed CPU loop next to them was slow as well. While the
+  loop ran at normal speed, p95 was 8 ms, and 19 ms before the change.
+- **Without holds and without `task_id` nothing gets faster.** Such a check sends 3+12
+  statements as before and takes the same time within the noise.
+- An answer of 500 pieces over 1,000 holds takes 3.9 instead of 8.8 s on SQLite, 5.1
+  instead of 11.5 s on pgvector. The first piece comes at about the same time, because
+  the search dominates it.
+- Peak memory is the same. No stream was interrupted by unrelated writes, and none
+  went on after its source was corrected.
+- `run.py` gives the same results for both revisions, on both backends. Six more
+  runs of each on SQLite, in alternation, with 100 and 1,000 dependencies, show no
+  change outside of streams: +0.1% at the median of the guarded p50s. Single values
+  vary by a factor of 1.5 in both revisions.
+
+`phase4a/` has all raw results, with every run, p50, p99, the time to the first
+piece, totals, memory and a profile of a check. They come from 4 vCPUs of an Intel
+Xeon at 2.30 GHz, Linux, Python 3.13.18, SQLite 3.55.0, PostgreSQL 16.16 with
+pgvector 0.6.0 and Redis 7.0.15 on the same machine.
+
 ## Compared with the reviewed version
 
 The version before the review fixes (`526d81b`) was measured again right after,

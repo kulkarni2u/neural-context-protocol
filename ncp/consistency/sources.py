@@ -206,7 +206,7 @@ class Sources:
                         done[source_id] = (
                             SourceState(
                                 source_id, chunk, revision_token(chunk), tuple(chain),
-                                observed_at - chunk.age_seconds,
+                                self._read_at(chunk_id, observed_at) - chunk.age_seconds,
                             )
                             if _active(chunk, now)
                             else SourceState(source_id, chain=tuple(chain))
@@ -221,6 +221,10 @@ class Sources:
         for source_id in position:
             done[source_id] = SourceState(source_id, chain=tuple(chains[source_id]))
         return done
+
+    def _read_at(self, chunk_id: str, now: float) -> float:
+        """When the store computed the age of this record."""
+        return now
 
     def lineage(self, state: SourceState) -> frozenset[str]:
         """All known version ids of a source: the chain walked plus every predecessor."""

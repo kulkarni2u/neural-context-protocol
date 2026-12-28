@@ -123,12 +123,35 @@ In a guarded snapshot:
   neither memoized nor recorded as a turn. Changes to other knowledge do not
   interrupt it. Each piece costs a few store and sidecar reads, so pass on
   larger pieces if your provider sends single tokens and the store is remote.
+  [How a check is made](#how-a-check-is-made) has the details.
 - **Memos** belong to one principal, pipeline and access filter. One is reused
   only if it lists its sources and each can still be read, is current and was
   not merged away. An answer without sources is not memoized.
 - **`task_id`** requires that task's contract to be `VALID` before and after
   the call, otherwise `RevalidationRequired` is raised. An unregistered task
   is not valid. This is a check, not a lock.
+
+### How a check is made
+
+A check reads the holds and the task's contracts from the sidecar in one
+transaction, then what it needs from the store in as few queries as possible,
+then the holds and contracts once more. Each fact is read once and handed to the
+rules above. If a hold or contract changed in between, the strict check below
+decides. A check notices everything that was committed before it began. A change
+to the store that is committed while the check is reading may be noticed only by
+the next one, so after the last piece it can go unnoticed, as with any change
+that comes a moment later. Nothing is kept for the next check: no verdict, no counter and no
+time to live, because no counter covers all writers of a store and an expiry is
+written by nobody.
+
+`Visibility(..., strict=True)`, or `strict_checks = true` in `[knowledge]`, goes
+back to reading each fact again whenever a rule asks for it. The rules are the
+same and it takes about twice the time or more, unless holds or contracts of the
+pipeline change during the check, when both are made. As it reads for longer,
+and some facts more than once, it can notice a store change from that time one
+piece earlier. Use it to compare, or to undo the change without changing the
+package. An older package refuses the unknown key `strict_checks`: remove it
+before you go back to one.
 
 Ontology enrichment is off under a guard: its statements are not checked
 against holds.
