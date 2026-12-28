@@ -257,6 +257,8 @@ class Quarantine:
         covered.update(self.sources.aliases(covered).values())
         now = self.clock.now()
         with self.state.transaction() as connection:
+            if to == "restored":  # the evidence, or the item again, may have a hold that is missing
+                require_reviewed(connection)
             row = connection.execute(
                 "SELECT revision FROM quarantines WHERE principal_scope=? AND pipeline_id=? AND item_id=?",
                 (*actor.key, item_id),

@@ -425,6 +425,24 @@ def test_filtered_reads_are_refused_while_a_recovery_is_pending(world: Any, tmp_
     ask(world.as_("alice"))
 
 
+def test_a_hold_can_be_placed_but_not_released_while_a_recovery_is_pending(world: Any, tmp_path: Path) -> None:
+    world.write("a", "alpha")
+    world.write("b", "beta")
+    world.as_("rita").transition("a", 0, "measured wrong", to="quarantined")
+    world.clock.advance(1)
+    world.write("proof", "measured again", written_by="rita", source_refs=[world.revision("a")])
+    world.state = Sidecar.restore(world.state.backup(tmp_path / "backup.db"), tmp_path / "restored.db",
+                                  clock=world.clock)
+    rita = world.as_("rita")
+    with pytest.raises(StateError, match="not been reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    assert rita.item_status("a").held
+    rita.transition("b", 0, "also wrong", to="quarantined")
+    with world.state.transaction() as connection:
+        world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
+    assert not rita.transition("a", 1, "measured again", "proof", to="restored").held
+
+
 def _memo_held(world: Any) -> None:
     _move(world, "b", "quarantined")
 

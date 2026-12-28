@@ -101,7 +101,8 @@ caps derived chunks at the trust of their sources. For edges the origin is the c
 
 Every transition names the state revision it was decided on. If someone else
 moved the item first, for example with a newer hold, it is refused with
-`revision_conflict`.
+`revision_conflict`. While a [recovery](../integration/README.md#recovering-a-sidecar)
+is pending, holds can be placed but not released.
 
 Fresh evidence is a live, unheld `tool_result` or `user_verified` chunk that
 names the item's current revision token in `source_refs`, was written after

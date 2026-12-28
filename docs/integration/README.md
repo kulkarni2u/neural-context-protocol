@@ -476,12 +476,13 @@ and the sidecar is in step, reads go on right after the bind.
   older copy through. Upgrade all processes first, and do not go back to one while a
   recovery is pending.
 - `Consistency` itself does not compare with the witness when it reads, only when it
-  writes. While a recovery is pending, its `read`, `search` and `lookup_memo` refuse and
+  writes. While a recovery is pending, its `read`, `search` and `lookup_memo` refuse,
+  nothing is proposed, approved or published from a branch, no hold is released, and
   `validate` is not `VALID`, but an older copy that was put in place by hand is noticed
   only by its next write. Trusted hosts decide through a guard.
 
-A check costs one more statement in the store, or one read of the witness file. A write of
-the sidecar costs three. Writes are rare, reads are not cached.
+A check reads the record together with the chunks it asks the store for, or opens the
+witness file once. A write of the sidecar costs one read and two writes of the record. Writes are rare, reads are not cached.
 
 ## Supported reads and limits
 

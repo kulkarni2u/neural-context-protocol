@@ -94,10 +94,11 @@ alone is the likely mistake and no new service is needed. It is an interface wit
 two methods, `read` and `advance`, so that a deployment that restores both together
 can put it elsewhere. `[knowledge] witness = "<path>"` keeps it in a file of its own.
 
-**Cost.** One store read and two writes for each sidecar write, which are rare. One more
-store read per check. It is a statement of its own, before the last read of the
-sidecar, and not part of the batch in `ncp/integration/checks.py`: the answer has to
-rest on a comparison made at the end.
+**Cost.** One store read and two writes for each sidecar write, which are rare. A
+check gets the record along with its first store query (`get_chunk_records_and_witness`)
+and compares it with the last read of the sidecar, at its end. The record may be a
+little old by then: a commit since puts the sidecar ahead of it, which is looked at
+again. It is never kept for the next check.
 
 **Reservation of a reopening.** While `reopen` reserves its first row, `confirmed` keeps the
 old value, or `(0, "")` if there was no record. With the position of the older copy

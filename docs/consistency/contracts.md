@@ -17,7 +17,7 @@ the same on SQLite and pgvector.
 |---|---|---|
 | `VALID` | Every required assumption was read just now, at its expected revision, and there is no open hold. | |
 | `STALE` | Something the contract relies on changed. | `revision_changed`, `comparison_failed`, `freshness_exceeded`, `active_hold`, `contract_revision_superseded` |
-| `UNKNOWN` | It cannot be decided. Treat it as "do not proceed". | `evidence_unavailable`, `evidence_held`, `value_unreadable`\*, `type_mismatch`\*, `impact_incomplete`, `contract_unavailable` |
+| `UNKNOWN` | It cannot be decided. Treat it as "do not proceed". | `evidence_unavailable`, `evidence_held`, `value_unreadable`\*, `type_mismatch`\*, `impact_incomplete`, `contract_unavailable`, `recovery_pending`, `state_changed` (a guard could not settle on one state) |
 | `EXPIRED` | The contract's own expiry passed. | `contract_expired` |
 
 \* When the revision changed as well, the result is `STALE`.
