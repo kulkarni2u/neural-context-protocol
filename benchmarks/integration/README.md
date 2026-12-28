@@ -242,6 +242,11 @@ alone does. p95 between two pieces:
   pgvector p95 rises by 0.1 to 0.7 ms, 3 to 19%. The same code twice gives −7 to +2%,
   so this is not noise. With 1,000 holds a check takes longer anyway, and the repeat
   stays at or below 10%.
+- **One row with holds stays open.** The two legacy rows on SQLite above 10% (21 and 500
+  pieces, alone) were repeated with ten pairs as well: p95 7.29 → 8.99 (**+23%**) and
+  7.45 → 6.59 (−11%), the median +4 and +3%. The second was noise. The first came back,
+  but the single runs give 6.3 to 14.6 ms before and 6.3 to 12.2 after, and an enrolled
+  sidecar, which does the same work, gives +4%.
 - **Where it goes.** The profile of the repeat (SQLite, no holds) puts 0.20 ms on
   reading and comparing the sidecar's marks and 0.04 ms on the store. It is spread
   over several short steps, with no single one to remove. A legacy sidecar pays about
