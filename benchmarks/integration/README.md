@@ -237,7 +237,7 @@ alone does. p95 between two pieces:
 | pgvector | 1,000 | 21, others write | −1% | 12.06 → 12.37 (+3%) | −5% |
 | pgvector | 1,000 | 500, others write | +5% | 12.50 → 13.36 (+7%) | +2% |
 
-- **A check is slower, and without holds that is above 10%.** On SQLite the median
+- **A check is slower, and without holds often by more than 10%.** On SQLite the median
   rises by 0.2 to 0.7 ms and p95 by 0.3 to 0.8 ms, or 11 to 24% in the repeat. On
   pgvector p95 rises by 0.1 to 0.7 ms, 3 to 19%. The same code twice gives −7 to +2%,
   so this is not noise. With 1,000 holds a check takes longer anyway, and the repeat
@@ -257,7 +257,7 @@ alone does. p95 between two pieces:
   switches (0.1 instead of 5 ms, `switch-interval-*.json`) did not remove it.
 - **No check was dropped to make this faster.** The sidecar, its witness, the holds and
   the sources are still checked before every piece and at completion. An answer of 500
-  pieces usually takes 0.1 to 0.3 s longer in total, with holds on pgvector up to 0.7 s.
+  pieces takes up to about 0.3 s longer in total, with holds on pgvector up to 0.7 s.
 - p99 with 1,000 holds says little: one pause of 20 to 40 ms more or less decides it,
   and both versions have them.
 - The first piece comes at about the same time, and peak memory is the same. No stream

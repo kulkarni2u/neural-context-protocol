@@ -21,6 +21,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   once whether that project has a witness record, also if it was never enrolled;
   if the store cannot be reached, the write is refused. After a recovery, only
   evidence written later releases a hold or revalidates a task.
+- Protected reads need a store that can keep a witness record. SQLite and
+  pgvector do; a `BaseStore` of your own needs `get_sidecar_witness` and
+  `swap_sidecar_witness`, or a file in `[knowledge] witness` and an enrolment.
 
 ### Added
 

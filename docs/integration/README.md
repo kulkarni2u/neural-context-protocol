@@ -361,6 +361,11 @@ change the key and [reopen](#reopen) with `--recreate-witness`. A host that buil
 `witness=ncp.consistency.witness.configured_witness(config, store)`. With an async
 store, use `AsyncConsistency` without `witness=`, or wrap the store in `AsyncStoreBridge` first.
 
+A `BaseStore` of your own that does not implement `get_sidecar_witness` and
+`swap_sidecar_witness` cannot say whether the sidecar was enrolled, so protected reads
+pause with it, also without an enrolment. Implement both, or name a file as above and
+enrol the sidecar in it.
+
 There is one record per project path and witness, so one sidecar for each project
 path and store. Two hosts that have the project at the same path and share a store
 would take each other's record for their own. Give each host a witness file, or
