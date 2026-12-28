@@ -98,9 +98,10 @@ def consolidation_lock_key(schema: str, table_prefix: str) -> int:
 
 
 # Every store that is opened runs this, in one transaction. The lock comes first: CREATE ... IF NOT EXISTS
-# races in the catalog, and two openers that ALTER the same tables deadlock.
+# races in the catalog, and two openers that ALTER the same tables deadlock. Schema names are not quoted, so
+# their case makes no difference to PostgreSQL.
 PGVECTOR_SCHEMA_TEMPLATE = """
-SELECT pg_advisory_xact_lock(hashtextextended('ncp.schema:{schema}', 0));
+SELECT pg_advisory_xact_lock(hashtextextended(lower('ncp.schema:{schema}'), 0));
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE SCHEMA IF NOT EXISTS {schema};
 

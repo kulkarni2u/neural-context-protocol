@@ -298,9 +298,9 @@ def test_processes_can_open_the_same_store_at_once(kinds: list[str]) -> None:
             assert opener.stdout is not None and opener.stdout.readline() == "ready\n"
         for name in names:
             for _ in ("new", "existing", "existing"):
-                for opener in openers:
+                for number, opener in enumerate(openers):  # the same schema, however it is spelled
                     assert opener.stdin is not None
-                    opener.stdin.write(name + "\n")
+                    opener.stdin.write((name.upper() if number % 2 else name) + "\n")
                     opener.stdin.flush()
                 said += [opener.stdout.readline().strip() for opener in openers if opener.stdout is not None]
     finally:
