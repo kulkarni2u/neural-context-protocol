@@ -81,12 +81,12 @@ def test_pgvector_recent_turns_zero_limit_short_circuits_without_query() -> None
     conn = _make_mock_conn([])
     store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
 
+    # _init_db issues its own schema-bootstrap execute(); recent_turns(limit=0) must not add a query to that.
+    execute = conn.cursor.return_value.execute
+    calls_before = list(execute.call_args_list)
+
     assert store.recent_turns(pipeline_id="pipe_recent", limit=0) == []
-    # _init_db issues its own schema-bootstrap execute() (which legitimately
-    # mentions turn_records in a CREATE TABLE); recent_turns(limit=0) must not
-    # add a SELECT on top of that.
-    calls_before = conn.cursor.return_value.execute.call_args_list
-    assert not any("SELECT" in str(c) and "turn_records" in str(c) for c in calls_before)
+    assert execute.call_args_list == calls_before
 
 
 def test_pgvector_recent_turns_none_pipeline_id_queries_is_null() -> None:
