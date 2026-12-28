@@ -57,7 +57,7 @@ latest recovery row, with `VisibilityUnavailable`. A reviewer ends it with
 6. writes `recovery_closed`, unless something is left over.
 
 Contracts do not become valid by this: each needs `revalidate` with evidence from after
-the recovery was closed.
+the recovery was closed. Older evidence does not release a hold either.
 
 This covers `restore`, not a file copied by hand.
 
@@ -85,7 +85,7 @@ A commit that fails without a crash takes the reservation back.
 | not enrolled, but the witness knows a sidecar | copy from before the enrolment, or a killed enrolment | pause |
 | another sidecar id, or enrolled at another place | wrong file, or the witness was moved | pause |
 | no witness, but the sidecar says it has one | witness lost | pause; never create one silently |
-| the record cannot be read | damaged | pause; a reviewer can replace it |
+| the record cannot be read, or says that the sidecar moved | damaged, or the old place of a project | pause; a reviewer can replace it |
 
 A copy from before the enrolment looks like a sidecar that never had a witness, also to
 a writer. So a write to a sidecar without an enrolment looks for the record of the
@@ -115,8 +115,10 @@ row.
 
 **Moved projects.** The key of the record is the project. After `bind --replace` for a new
 path there is no record, and the witness is not told about the bind, so reads and
-writes both pause until `reopen --recreate-witness`. That removes the record of the old
-path before it commits, so a file put back there reads as `witness_missing`. A sidecar that is behind can be
+writes both pause until `reopen --recreate-witness`. Before that
+commits, it replaces the record of the old path with a marker that names only the
+sidecar id. A marker is not a usable record (`witness_damaged`), so an enrolled file, a copy
+from before the enrolment and a new file are all refused there. A sidecar that is behind can be
 bound too; otherwise nobody could reopen store and sidecar restored on a new machine.
 
 ## What stays undetectable

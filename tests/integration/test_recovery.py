@@ -39,7 +39,9 @@ from ncp.consistency.errors import (
     StateError, TransitionRefused,
 )
 from ncp.consistency.sources import AsyncStoreBridge
-from ncp.consistency.witness import configured_witness, read_enrolment, read_record, recovery_pending
+from ncp.consistency.witness import (
+    RecordsUnsupported, configured_witness, read_enrolment, read_record, recovery_pending, require_no_record,
+)
 from ncp.integration import (
     KnowledgeService, RecoveryLimits, RevalidationRequired, VisibilityUnavailable, enrol, recovery, reopen, service,
     witness_status,
@@ -971,6 +973,28 @@ def test_evidence_from_before_the_recovery_clears_no_task(deployment, kind) -> N
     anyio.run(main)
 
 
+def test_evidence_from_before_the_recovery_releases_no_hold(deployment, kind) -> None:
+    """The chunk was perhaps released with it and held again since; the hold in the copy does not tell."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            token = (await scene.act("rita", "source", HELD_LATER)).revision
+            old = await d.write("early", "measured again", written_by="rita", source_refs=[token])
+            _replace(scene, d.state.backup(d.project / "held.db"), "restore")
+            d.clock.advance(time.time() - d.clock.now())
+            (pipeline,) = (await scene.close())["scopes"]
+            assert pipeline["holds_placed"] == [], "it is on hold in the copy"
+
+            with pytest.raises(EvidenceRejected, match="older"):
+                await scene.act("rita", "transition", HELD_LATER, 1, "measured again", old, to="restored")
+            assert (await scene.read())[HELD_LATER] is False
+            new = await d.write("newer", "measured after the review", written_by="rita", source_refs=[token])
+            await scene.act("rita", "transition", HELD_LATER, 1, "measured again", new, to="restored")
+            assert (await scene.read())[HELD_LATER] is True
+
+    anyio.run(main)
+
+
 def test_a_new_pipeline_during_the_run_is_not_reopened_unseen(deployment, monkeypatch) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -1205,14 +1229,60 @@ def test_the_old_place_of_a_moved_project_cannot_go_on(deployment, tmp_path) -> 
                      "recreate_witness": True, "no_missing_holds": True}
             theirs = StoreWitness(d.store).read(old[3])
             assert theirs is not None
-            for step in (1, 2):  # killed with the old record gone, and then with the new one reserved
-                assert await _elsewhere(scene, "reopen", ["after", step], **given) == {"killed": True}
-                assert StoreWitness(d.store).read(old[3]) is None and await scene.paused()
+            here = scene.config, d.project, d.state
+            for kill in (["after", 1], ["before", 2], ["after", 1]):  # between the marker and the commit; twice reserved
+                assert await _elsewhere(scene, "reopen", kill, **given) == {"killed": True}
+                marker = StoreWitness(d.store).read(old[3])
+                assert json.loads(marker) == {"moved_sidecar_id": json.loads(theirs)["sidecar_id"]}
+                assert await scene.paused()
+                scene.config, d.project, d.state = old[:3]
+                assert await scene.paused()
+                scene.config, d.project, d.state = here
             assert (await scene.call(reopen, **given))["closed"] and not await scene.paused()
 
             scene.config, d.project, d.state = old[:3]
-            assert await scene.paused()
-            assert (await scene.call(witness_status))["standing"] == "witness_missing"
+            for put_back in (None, scene.enrolled, scene.legacy, "new"):
+                if put_back == "new":
+                    d.state.path.unlink()
+                    assert service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", create=True)
+                elif put_back is not None:
+                    _replace(scene, put_back)
+                before = d.state.path.read_bytes()
+                assert await scene.paused()
+                assert (await scene.call(witness_status))["standing"] == "witness_damaged"
+                await scene.refused(TransitionRefused, enrol)
+                with pytest.raises(StateError, match="moved elsewhere"):
+                    await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+                assert d.state.path.read_bytes() == before and StoreWitness(d.store).read(old[3]) == marker
+
+            await scene.close("again", recreate_witness=True, holds=[], no_missing_holds=True)
+            assert not await scene.paused()
+            scene.config, d.project, d.state = here
+            assert not await scene.paused(), "NOT NOTICED: after two reviews both go on, each on its own"
+
+    anyio.run(main)
+
+
+def test_a_project_can_be_moved_back(deployment, tmp_path) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            first, away = d.project, tmp_path / "away"
+            for n, (source, target) in enumerate(((first, away), (away, first), (first, away))):
+                shutil.move(source, target)
+                d.project, d.state = target, Sidecar(target / "state.db", clock=d.clock)
+                d.store = type(d.store)(target / "ncp.db")
+                scene.config = _setup(d, "store")[0]
+                place = ("--cwd", str(target), "--principal", "rita", "--pipeline", PIPE)
+                assert _json(d, "knowledge", "bind", *place, "--replace")[0] == 0
+                code, out = _json(d, "knowledge", "witness", *place)
+                assert (code, out["standing"]) == (1, "witness_damaged" if n else "witness_missing")
+                assert await scene.paused()
+                proof = await scene.proof(await scene.incident(), f"moved{n}")
+                code, out = _json(d, "knowledge", "reopen", *place, "--reason", "moved", "--evidence", proof,
+                                  "--recreate-witness", "--no-missing-holds")
+                assert (code, out["closed"], out["standing"]) == (0, True, "confirmed"), out
+                assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
 
     anyio.run(main)
 
@@ -1234,7 +1304,7 @@ def test_a_move_does_not_take_the_record_of_a_place_that_is_written_or_of_anothe
             real, raw = StoreWitness.advance, witness.read(before)
 
             def written_meanwhile(self: Any, project: str, old: str | None, new: str | None) -> bool:
-                return False if new is None else real(self, project, old, new)
+                return False if project == before else real(self, project, old, new)
 
             monkeypatch.setattr(StoreWitness, "advance", written_meanwhile)
             refusal = await scene.refused(RevisionConflict, **given)
@@ -1384,6 +1454,86 @@ def test_an_approval_in_an_older_copy_publishes_nothing(deployment, monkeypatch,
             assert await d.raw("get_chunk_edges", ["open"], direction="both") == []
 
     anyio.run(main)
+
+
+class Without:
+    """A store of somebody else, from before there were witness records. ``fails`` is how it says so, or what else fails."""
+
+    def __init__(self, store: Any, fails: Exception | None) -> None:
+        self._inner, self._fails = store, fails
+
+    def __getattr__(self, name: str) -> Any:
+        if "sidecar_witness" not in name:
+            return getattr(self._inner, name)
+        if self._fails is None:
+            raise AttributeError(name)
+
+        def call(*args: Any) -> Any:
+            raise self._fails
+
+        return call
+
+
+@pytest.mark.parametrize("fails", [None, NotImplementedError("not here")], ids=["missing", "not implemented"])
+def test_a_store_that_cannot_keep_a_record_has_none(deployment, fails) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, enrolled=False)
+            whole, d.store = d.store, Without(d.store, fails)
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            before = d.state.path.read_bytes()
+            for function in (enrol, witness_status):
+                with pytest.raises(StateError, match=r"\[knowledge\] witness"):
+                    await scene.call(function)
+            assert d.state.path.read_bytes() == before
+
+            scene.config, scene.file = _setup(d, "file")
+            assert (await scene.call(enrol))["changed"]
+            await scene.act("rita", "transition", "open", 1, "final", to="retired")
+            before = d.state.path.read_bytes()
+            scene.config, scene.file = _setup(d, "store")  # enrolled now, and this store cannot confirm anything
+            with pytest.raises(StateError):
+                await scene.act("rita", "transition", "other", 0, "measured wrong", to="quarantined")
+            assert d.state.path.read_bytes() == before
+            d.store = whole
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("fails", [
+    ConnectionError("down"), AttributeError("a bug in there"), NCPStoreUnavailableError("down")], ids=repr)
+def test_a_store_that_fails_may_have_a_record(deployment, fails) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, enrolled=False)
+            d.store = Without(d.store, fails)
+            before = d.state.path.read_bytes()
+            with pytest.raises(StateError):
+                await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            scene.config, scene.file = _setup(d, "file")
+            with pytest.raises(StateError):
+                await scene.call(enrol)
+            assert d.state.path.read_bytes() == before and not scene.file.exists()
+
+    anyio.run(main)
+
+
+def test_an_async_store_without_its_bridge_is_not_taken_for_one_without_records() -> None:
+    from ncp.stores.pgvector_async import AsyncPgvectorStore
+
+    async def answer() -> str:
+        return "{}"
+
+    class Coroutines:
+        def get_sidecar_witness(self, project: str) -> Any:
+            return waiting
+
+    waiting = answer()
+    for store, says in ((object.__new__(AsyncPgvectorStore), "AsyncStoreBridge"), (Coroutines(), "async")):
+        with pytest.raises(StateError, match=says) as caught:
+            require_no_record(StoreWitness(store), ["p"])
+        assert not isinstance(caught.value, RecordsUnsupported)
+    waiting.close()
 
 
 def test_a_copy_that_was_never_bound_can_be_bound_and_reopened(deployment) -> None:

@@ -34,8 +34,8 @@ from ncp.consistency.impact import WalkLimits
 from ncp.consistency.sources import AsyncStoreBridge, Sources
 from ncp.consistency.state import Sidecar, digest
 from ncp.consistency.witness import (
-    ENROLMENT, NAMESPACE, RECOVERY, Enrolment, FileWitness, Position, Record, RecordDamaged, Standing, StoreWitness,
-    Witness, configured_witness, find_raw, find_record, position, read_enrolment, recovery_pending, sidecar_scope, standing,
+    ENROLMENT, NAMESPACE, RECOVERY, Enrolment, FileWitness, Position, Record, RecordDamaged, RecordsUnsupported,
+    Standing, StoreWitness, Witness, configured_witness, find_raw, find_record, moved_marker, position, read_enrolment, recovery_pending, sidecar_scope, standing,
 )
 from ncp.consistency.wrapper import Consistency
 from ncp.integration.binding import NAMESPACE as BINDING
@@ -218,11 +218,14 @@ class _Work:
 
     def left_store(self) -> bool:
         """Whether the store has a record of this project although the witness is a file now."""
-        return (isinstance(self.witness, FileWitness)
-                and StoreWitness(self.store).read(self.project) is not None)
+        try:
+            return (isinstance(self.witness, FileWitness)
+                    and StoreWitness(self.store).read(self.project) is not None)
+        except RecordsUnsupported:
+            return False
 
-    def forget_old_place(self, enrolment: Enrolment) -> None:
-        """Remove the record of the project this sidecar was enrolled for, so the old directory cannot go on by it.
+    def close_old_place(self, enrolment: Enrolment) -> None:
+        """Mark the record of the project this sidecar was enrolled for, so that nothing goes on or starts there.
 
         Before the commit: if this run ends in between, both places pause.
         """
@@ -233,7 +236,7 @@ class _Work:
         except RecordDamaged:
             return  # nobody can go on by that
         if record is not None and record.sidecar_id == enrolment.sidecar_id and not self.witness.advance(
-                enrolment.project, raw, None):
+                enrolment.project, raw, moved_marker(record.sidecar_id)):
             raise RevisionConflict("the sidecar is being written at its old place; stop that and run it again")
 
     def make_file(self) -> None:
@@ -272,7 +275,7 @@ class _Work:
                 self.enrol_row(connection, sidecar_id)
             self.make_file()
             if enrolment is not None:
-                self.forget_old_place(enrolment)
+                self.close_old_place(enrolment)
 
 
 def _new_id() -> str:
@@ -507,8 +510,8 @@ def _open_questions(
     if case.lost and not recreate_witness:
         found.append((case.standing.value if case.standing is Standing.WITNESS_DAMAGED else "witness_missing",
                       TransitionRefused(
-            "the witness has a record that cannot be read; replace it with --recreate-witness. How far the sidecar had"
-            " got is not known then" if case.standing is Standing.WITNESS_DAMAGED else
+            "the witness has a record that nobody can go on by: it is damaged, or the project was moved elsewhere from"
+            " here. Replace it with --recreate-witness; how far the sidecar had got is not known then" if case.standing is Standing.WITNESS_DAMAGED else
             "this sidecar has never been enrolled with the configured witness; use `ncp knowledge witness --create`,"
             " or --recreate-witness if it is an old copy or was restored" if case.enrolment is None else
             "the witness has no record of this sidecar, or is not where the sidecar was enrolled. Put it back, or"

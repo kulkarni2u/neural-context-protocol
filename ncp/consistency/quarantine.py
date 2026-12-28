@@ -253,7 +253,9 @@ class Quarantine:
                 raise EvidenceRejected("a release needs evidence gathered after the quarantine")
             self.contracts.evidence(
                 [evidence_id], {item_revision}, actor, grant,
-                not_before=current.updated_at, not_by=item.written_by,
+                # What is older than a recovery may have been overtaken by a hold that is lost.
+                not_before=current.updated_at if closed is None else max(current.updated_at or 0.0, closed.at),
+                not_by=item.written_by,
             )
         elif evidence_id is not None:
             self.contracts.readable_evidence(evidence_id, actor, grant)

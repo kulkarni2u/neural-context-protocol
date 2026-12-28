@@ -184,7 +184,19 @@ def read_marks(connection: sqlite3.Connection) -> Marks:
 
 
 class RecordDamaged(StateError):
-    """There is a record, but it says nothing. Only a reviewer may replace it."""
+    """There is a record, but nobody can go on by it. Only a reviewer may replace it."""
+
+
+class RecordsUnsupported(StateError):
+    """The store cannot keep a witness record, so there is none in it either."""
+
+
+_MOVED = "moved_sidecar_id"
+
+
+def moved_marker(sidecar_id: str) -> str:
+    """What replaces the record at the old place of a moved project, so that no file goes on or starts anew there."""
+    return dumps({_MOVED: sidecar_id})
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +214,9 @@ class Record:
     def from_json(cls, text: str) -> Record:
         try:
             raw = json.loads(text)
+            if isinstance(raw, dict) and _MOVED in raw:
+                raise RecordDamaged("the project of this record was moved elsewhere; a reviewer can start a new one"
+                                    " here with `ncp knowledge reopen --recreate-witness`")
             record = cls(raw["sidecar_id"], Position(*raw["intended"]), Position(*raw["confirmed"]))
             sound = record.to_json() == text and isinstance(record.sidecar_id, str) and record.sidecar_id != ""
             for at in (record.intended, record.confirmed):
@@ -230,7 +245,7 @@ class Witness(Protocol):
     def advance(self, project: str, old: str | None, new: str | None) -> bool:
         """Replace ``old`` (None: nothing yet) by ``new``. False if something else is there. Durable on return.
 
-        ``new=None`` removes ``old``: to undo a first record, or once its project has moved.
+        ``new=None`` removes ``old``. Only the undo of a first record asks for that.
         """
 
 
@@ -261,7 +276,23 @@ class StoreWitness:
 
     def read(self, project: str) -> str | None:
         with _surfaced():
-            return self._store.get_sidecar_witness(project)
+            try:
+                ask = self._store.get_sidecar_witness
+            except AttributeError as exc:
+                raise self._unsupported() from exc
+            try:
+                raw = ask(project)
+            except NotImplementedError as exc:
+                raise self._unsupported() from exc
+            if raw is not None and not isinstance(raw, str):
+                raise StateError("the store did not answer with a witness record; is it an async one?")
+            return raw
+
+    def _unsupported(self) -> StateError:
+        if hasattr(self._store, "async_get_chunk_records_by_ids"):  # it may well have a record
+            return StateError("an async store cannot be asked for its witness record directly; use AsyncConsistency"
+                              " without witness=, or wrap the store in AsyncStoreBridge")
+        return RecordsUnsupported("this store cannot keep a witness record; name a file in [knowledge] witness")
 
     def advance(self, project: str, old: str | None, new: str | None) -> bool:
         _require_one(old, new)
@@ -408,7 +439,11 @@ def require_no_record(witness: Witness, projects: Sequence[str]) -> None:
 
     It is a copy from before the enrolment, or the enrolment was killed.
     """
-    if any(find_record(witness, project)[1] is not None for project in projects):
+    try:
+        found = any(find_record(witness, project)[1] is not None for project in projects)
+    except RecordsUnsupported:
+        return
+    if found:
         raise StateError(f"the sidecar does not match its witness ({Standing.ENROLMENT_MISSING.value});"
                          " nothing was written")
 

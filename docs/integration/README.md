@@ -358,7 +358,8 @@ processes that use the project. In between, reads pause. If the sidecar was
 enrolled before, or the store has a record of this project, `--create` refuses:
 change the key and [reopen](#reopen) with `--recreate-witness`. A host that builds
 `Visibility` or `Consistency` itself passes
-`witness=ncp.consistency.witness.configured_witness(config, store)`.
+`witness=ncp.consistency.witness.configured_witness(config, store)`. With an async
+store, use `AsyncConsistency` without `witness=`, or wrap the store in `AsyncStoreBridge` first.
 
 There is one record per project path and witness, so one sidecar for each project
 path and store. Two hosts that have the project at the same path and share a store
@@ -384,8 +385,8 @@ the standing; it exits with 1 while reads are paused.
 | `ahead` | the witness is older: the store was restored, or something wrote without the witness | find out which, then reopen |
 | `forked` | another history with the same length, for example a restored copy that is one row behind | put the right file back, or reopen |
 | `enrolment_missing` | a copy from before the enrolment, or an enrolment that was killed; it cannot be written either | put the newest file back, or reopen |
-| `witness_missing` | the record is gone, or the project or the witness was moved, or the project was copied and reopened elsewhere | put it back, or reopen with `--recreate-witness` |
-| `witness_damaged` | there is a record, but it cannot be read | reopen with `--recreate-witness`. If the witness file is no database any more, move it away first |
+| `witness_missing` | the record is gone, or the project or the witness was moved | put it back, or reopen with `--recreate-witness` |
+| `witness_damaged` | there is a record, but it cannot be read; or it says that the project was moved elsewhere from here, or copied and reopened there | if the project was moved, go on at its new place. Otherwise reopen with `--recreate-witness`. If the witness file is no database any more, move it away first |
 | `wrong_identity` | the sidecar of something else, or the witness was configured elsewhere | the right file; if only the place changed, reopen with `--recreate-witness` |
 
 If the newest file still exists, putting it back is always better: nothing is missing then.
@@ -466,7 +467,7 @@ What `reopen` does, in this order:
   contracts of the copy are never cleared.
 - It closes the recovery, unless something is left over. Both rows stay in the audit
   trail, with reason and evidence. Evidence that is older than this does not
-  revalidate a task.
+  revalidate a task and does not release a hold.
 
 A run that was refused, interrupted or killed can be repeated with the same
 arguments and the same evidence. Until it is closed, contracts are not `VALID`, cannot be
@@ -514,10 +515,12 @@ report = reopen(config, store, **given, holds=[("pipe", "another_chunk")])   # o
 `ncp knowledge bind --replace` binds the sidecar to the new place. If the project
 directory moved, the record of the old one no longer counts: reads and writes of an
 enrolled sidecar pause as `witness_missing` until
-`ncp knowledge reopen --recreate-witness`. That removes the record of the old
-place if it is in the same witness, so a project that was copied and not moved pauses
-where it came from. If only the store moved, with its data,
-and the sidecar is in step, reads go on right after the bind.
+`ncp knowledge reopen --recreate-witness`. If the record of the old place is in the same
+witness, that puts a note there that the sidecar has moved. Whatever sidecar is at the
+old place then, an older copy or a new one included, is refused as `witness_damaged`, and a
+project that was copied and not moved pauses where it came from. To move back, do the
+same again: `bind --replace` and `reopen --recreate-witness`. If only the store moved,
+with its data, and the sidecar is in step, reads go on right after the bind.
 
 ### What is not noticed
 
@@ -530,6 +533,10 @@ and the sidecar is in step, reads go on right after the bind.
 - An older copy put in place by hand if the sidecar was never enrolled, or was enrolled
   with a witness file and the key says `store` now.
 - Whoever can write to both the sidecar and the witness.
+- An approval of a branch that is in the restored copy. Until it expires it can be
+  applied after reopening, also if the branch was abandoned in the part that is missing.
+- Two copies of a project, if a reviewer reopens the copy and afterwards the original:
+  both go on, each on its own.
 - An older NCP version ignores the witness and the mark of `restore`, and lets an
   older copy through. Upgrade all processes first, and do not go back to one while a
   recovery is pending.

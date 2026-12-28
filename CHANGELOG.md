@@ -17,6 +17,10 @@ All notable changes to Neural Context Protocol will be documented in this file.
   pending: protected reads pause and contracts are not `VALID` until a reviewer
   has run `ncp knowledge reopen`. Upgrade every process that uses a sidecar
   before you enrol it with a witness.
+- An audited write to a sidecar that is bound to a project now asks the store
+  once whether that project has a witness record, also if it was never enrolled;
+  if the store cannot be reached, the write is refused. After a recovery, only
+  evidence written later releases a hold or revalidates a task.
 
 ### Added
 

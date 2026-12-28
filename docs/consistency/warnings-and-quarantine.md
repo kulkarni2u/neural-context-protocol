@@ -106,7 +106,7 @@ is pending, holds can be placed but not released.
 
 Fresh evidence is a live, unheld `tool_result` or `user_verified` chunk that
 names the item's current revision token in `source_refs`, was written after
-the quarantine, and was not written by the item's author. For an item promoted
+the quarantine and after the end of a recovery, if there was one, and was not written by the item's author. For an item promoted
 from a branch, the author is the proposer.
 
 `item_history` and signals name an evidence chunk only to those who can read it.

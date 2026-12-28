@@ -99,7 +99,8 @@ are logged as unavailable.
   the record of that project first.
 - A `backup` of an enrolled sidecar is a plain copy and does not touch the witness.
   Restoring it always needs a review, even if nothing was written since. Evidence
-  from before the end of the review does not revalidate a contract.
+  from before the end of the review does not revalidate a contract and does
+  not release a hold.
 - `Consistency.validate`, `search` and `read` do not compare the sidecar with its
   witness; writes and [guards](../integration/README.md) do. Decide through a guard.
 

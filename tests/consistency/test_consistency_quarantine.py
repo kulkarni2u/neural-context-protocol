@@ -429,7 +429,6 @@ def test_a_hold_can_be_placed_but_not_released_while_a_recovery_is_pending(world
     world.write("a", "alpha")
     world.write("b", "beta")
     world.as_("rita").transition("a", 0, "measured wrong", to="quarantined")
-    world.clock.advance(1)
     world.write("proof", "measured again", written_by="rita", source_refs=[world.revision("a")])
     world.state = Sidecar.restore(world.state.backup(tmp_path / "backup.db"), tmp_path / "restored.db",
                                   clock=world.clock)
@@ -438,9 +437,13 @@ def test_a_hold_can_be_placed_but_not_released_while_a_recovery_is_pending(world
         rita.transition("a", 1, "measured again", "proof", to="restored")
     assert rita.item_status("a").held
     rita.transition("b", 0, "also wrong", to="quarantined")
+    world.clock.advance(time.time() - world.clock.now())  # the store stamps evidence with the real time
     with world.state.transaction() as connection:
         world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
-    assert not rita.transition("a", 1, "measured again", "proof", to="restored").held
+    with pytest.raises(EvidenceRejected, match="older"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    world.write("newer", "measured after the review", written_by="rita", source_refs=[world.revision("a")])
+    assert not rita.transition("a", 1, "measured again", "newer", to="restored").held
 
 
 def test_a_release_rests_on_nothing_from_before_a_review(world: Any, monkeypatch: Any) -> None:
