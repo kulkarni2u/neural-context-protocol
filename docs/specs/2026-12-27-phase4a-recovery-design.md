@@ -56,7 +56,8 @@ latest recovery row, with `VisibilityUnavailable`. A reviewer ends it with
    that was resolved before. Case E is a source that looks unchanged;
 6. writes `recovery_closed`, unless something is left over.
 
-Contracts do not become valid by this: each needs `revalidate` with fresh evidence.
+Contracts do not become valid by this: each needs `revalidate` with evidence from after
+the recovery was closed.
 
 This covers `restore`, not a file copied by hand.
 
@@ -84,6 +85,13 @@ A commit that fails without a crash takes the reservation back.
 | not enrolled, but the witness knows a sidecar | copy from before the enrolment, or a killed enrolment | pause |
 | another sidecar id, or enrolled at another place | wrong file, or the witness was moved | pause |
 | no witness, but the sidecar says it has one | witness lost | pause; never create one silently |
+| the record cannot be read | damaged | pause; a reviewer can replace it |
+
+A copy from before the enrolment looks like a sidecar that never had a witness, also to
+a writer. So a write to a sidecar without an enrolment looks for the record of the
+project it is bound to, and is refused if there is one. Binding stays possible, because
+`reopen` needs it. If a witness file is configured, enrolling also looks into the
+store: the sidecar may have been enrolled there.
 
 Writing the witness only after the commit would be simpler, but a hold that is lost
 together with its confirmation would then go unnoticed. The third row is the price:
@@ -107,7 +115,8 @@ row.
 
 **Moved projects.** The key of the record is the project. After `bind --replace` for a new
 path there is no record, and the witness is not told about the bind, so reads and
-writes both pause until `reopen --recreate-witness`. A sidecar that is behind can be
+writes both pause until `reopen --recreate-witness`. That removes the record of the old
+path before it commits, so a file put back there reads as `witness_missing`. A sidecar that is behind can be
 bound too; otherwise nobody could reopen store and sidecar restored on a new machine.
 
 ## What stays undetectable
@@ -129,7 +138,8 @@ the limits. The store-dependent ones run on SQLite, sync and async pgvector.
 ## Rollout and undo
 
 An existing sidecar has no witness and works as before until a reviewer runs
-`ncp knowledge witness --create`. That choice is recorded in the sidecar, so a
+`ncp knowledge witness --create`, except that each write asks the witness once whether
+there should be one. That choice is recorded in the sidecar, so a
 missing witness is noticed from then on. An older package ignores the rows and the
 witness, so going back is possible; it also brings back B and E, and lets a restored
 copy through. Do not go back while a recovery is pending.

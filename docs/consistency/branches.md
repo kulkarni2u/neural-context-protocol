@@ -20,6 +20,8 @@ result = guarded.apply(approval.approval_id, request_id="merge-42")
 - While a [recovery](../integration/README.md#recovering-a-sidecar) is pending, nothing can be
   proposed, approved or applied. A merge that was under way goes on with the same
   `request_id` afterwards.
+- Before anything is published, the sidecar is compared with its witness. An older copy
+  publishes nothing, also if it has a valid approval.
 - A branch pins source revisions that are current when it is forked. Only its
   owner can see it, and reviewers who can read all its sources and evidence.
 - An entry is `agent_inferred` or `synthesis`, within NCP's own trust ceiling.

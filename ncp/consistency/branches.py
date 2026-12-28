@@ -520,6 +520,7 @@ class Branches:
         now = self.clock.now()
         with self.state.transaction() as connection:
             require_reviewed(connection)
+            self.state.require_in_step(connection)  # the store is written before the first audit row
             row = self._proposal(connection, scope, "approval_id", approval_id)
             if row["proposer"] != scope.principal and not grant.is_reviewer:
                 raise NotFound("proposal not found")
@@ -781,8 +782,10 @@ class Branches:
     # -- helpers ---------------------------------------------------------
 
     def _require_reviewed(self) -> None:
-        with self.state.read() as connection:
+        """Also that the file is the newest one, as far as its witness knows."""
+        with self.state.exclusive() as connection:
             require_reviewed(connection)
+            self.state.require_in_step(connection)
 
     @staticmethod
     def _chunk_id(scope: Scope, proposal_id: str, request_id: str, item_key: str) -> str:

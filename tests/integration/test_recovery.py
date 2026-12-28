@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -28,12 +29,14 @@ import ncp.api as api
 from ncp.cli import main as cli
 from ncp.config import load_config
 from ncp.consistency import (
-    Assumption, AsyncConsistency, FileWitness, ManualClock, Sidecar, StoreWitness, WalkLimits,
+    Assumption, AsyncConsistency, BranchEntry, Consistency, FileWitness, ManualClock, Scope, Sidecar, StoreWitness,
+    WalkLimits,
 )
 from ncp.consistency.__main__ import main as operator_cli
+from ncp.consistency.branches import Branches
 from ncp.consistency.errors import (
-    AccessDenied, ConsistencyError, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, StateError,
-    TransitionRefused,
+    AccessDenied, ConsistencyError, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict,
+    StateError, TransitionRefused,
 )
 from ncp.consistency.sources import AsyncStoreBridge
 from ncp.consistency.witness import configured_witness, read_enrolment, read_record, recovery_pending
@@ -42,6 +45,10 @@ from ncp.integration import (
     witness_status,
 )
 from ncp.integration.binding import expected_binding
+from ncp.context_policy import AccessFilter
+from ncp.principals import Principal
+from ncp.stores.base import NCPStoreUnavailableError
+from ncp.types import SubconsciousChunk
 
 from test_interfaces import UNAVAILABLE, Server, _configure
 from test_reads import Provider, _agent, _config, _context, _drain, _read
@@ -81,11 +88,11 @@ class Scene:
         assert (self.d.state.path.read_bytes(), await self.record()) == before, "a refusal changes nothing"
         return caught.value
 
-    async def act(self, name: str, method: str, *args: Any, pipeline: str = PIPE, **kwargs: Any) -> Any:
+    async def act(self, who: str, method: str, *args: Any, pipeline: str = PIPE, **kwargs: Any) -> Any:
         store = AsyncStoreBridge(self.d.store) if self.d.is_async else self.d.store
         guarded: Any = await AsyncConsistency.open(
             self.d.state.path, store=self.d.store, directory=self.d.directory, clock=self.d.clock,
-            scope=self.d.scope(name, pipeline), witness=configured_witness(self.config, store))
+            scope=self.d.scope(who, pipeline), witness=configured_witness(self.config, store))
         return await getattr(guarded, method)(*args, **kwargs)
 
     async def read(self) -> dict[str, Any]:
@@ -251,13 +258,26 @@ def child(text: str) -> None:
 
         print(json.dumps(run(create_store(config))))
         return
+    from psycopg.errors import DeadlockDetected
+
     from ncp.stores.pgvector_async import AsyncPgvectorStore
 
+    async def opened() -> Any:
+        """Each opening creates the schema again, and PostgreSQL ends one of two that do so at once."""
+        for left in reversed(range(10)):
+            store = AsyncPgvectorStore(
+                config.pgvector_dsn, schema=config.pgvector_schema, table_prefix=config.pgvector_table_prefix,
+                redis_url=os.environ["NCP_REDIS_URL"], redis_stream=f"ncp:int:{config.pgvector_schema}", config=config)
+            try:
+                await store.open()
+                return store
+            except DeadlockDetected:
+                await store.close()
+                if not left:
+                    raise
+
     async def main() -> None:
-        store = AsyncPgvectorStore(
-            config.pgvector_dsn, schema=config.pgvector_schema, table_prefix=config.pgvector_table_prefix,
-            redis_url=os.environ["NCP_REDIS_URL"], redis_stream=f"ncp:int:{config.pgvector_schema}", config=config)
-        await store.open()
+        store = await opened()
         try:
             print(json.dumps(await anyio.to_thread.run_sync(run, store)))
         finally:
@@ -799,6 +819,158 @@ def test_a_reviewer_of_one_pipeline_does_not_reopen_the_other(deployment, kind) 
     anyio.run(main)
 
 
+def test_several_principal_scopes_are_reopened_with_a_directory_that_knows_all(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            other = Scope("other", PIPE, "rita")
+            d.directory.grant("other", Principal("rita", "rita", None, frozenset({"verify"})))
+            theirs = Consistency.open(d.state.path, store=d.store, directory=d.directory, scope=other, clock=d.clock)
+            theirs.transition("open", 0, "measured wrong", to="quarantined")
+            backup = d.state.backup(d.project / "both.db")
+            theirs.transition("basis", 0, "measured wrong", to="quarantined")
+            _replace(scene, backup)
+            place = ("--cwd", str(d.project), "--principal", "rita", "--pipeline", PIPE)
+            code, out = _json(d, "knowledge", "reopen", *place, "--dry-run")
+            assert (code, out["error"]) == (2, "access_denied") and set(out) == {"error", "message"}
+            assert "1 belong to other principal scopes" in out["message"] and "in Python" in out["message"]
+            d.grant("bert", reviewer=True, pipelines=("elsewhere",))
+            refusal = await scene.refused(AccessDenied, name="bert", pipeline_id="elsewhere", dry_run=True)
+            assert "1 belong to other" in str(refusal)
+
+            # As documented: in step first, then the holds of the other scope, then everything.
+            given = {"reason": "looked", "evidence_ids": [await scene.proof(await scene.incident())]}
+            assert (await scene.call(reopen, **given))["still_open"] == ["missing_holds_not_stated"]
+            theirs = Consistency.open(d.state.path, store=d.store, directory=d.directory, scope=other, clock=d.clock)
+            theirs.transition("basis", 0, "stated as missing", to="quarantined")
+            report = await scene.call(reopen, no_missing_holds=True, **given)
+            assert report["closed"] and [s["principal_scope"] for s in report["scopes"]] == ["other", "team"]
+            assert report["scopes"][0]["held_items"] == ["basis", "open"]
+
+    anyio.run(main)
+
+
+def test_a_report_names_only_what_the_reviewer_may_see(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            await d.write("private", "text that was inferred", src="agent_inferred")
+            await scene.act("alice", "register", "t", [Assumption("k", "private")], d.clock.now() + 3600)
+            await scene.act("rita", "transition", HELD_LATER, 1, "final", to="retired")
+            _replace(scene, d.state.backup(d.project / "now.db"), "restore")
+            await d.write("private", "text that was inferred anew", src="agent_inferred")
+            d.grant("rita", reviewer=True, access_filter=AccessFilter(allowed_src=frozenset({"tool_result"})))
+            d.grant("root", reviewer=True)
+            given = {"reason": "looked", "evidence_ids": [await scene.proof(await scene.incident())]}
+            first = await scene.call(reopen, name="root", holds=[(PIPE, "private")], **given)
+            assert first["closed"]
+            (all_of_it,) = first["scopes"]
+            assert (all_of_it["held_items"], all_of_it["holds_placed"], all_of_it["drifted"]) == (
+                [HELD_LATER, HELD_BEFORE, "private"], ["private"], ["other", "private"])
+
+            _replace(scene, d.state.backup(d.project / "again.db"), "restore")
+            (seen,) = (await scene.call(reopen, dry_run=True))["scopes"]
+            assert (seen["held_items"], seen["held_item_count"]) == ([HELD_LATER, HELD_BEFORE], 3)
+            assert "private" not in json.dumps(seen)
+
+    anyio.run(main)
+
+
+def test_what_this_run_did_is_counted_but_not_named_to_who_may_not_see_it(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            real = recovery._visible
+            monkeypatch.setattr(recovery, "_visible", lambda work, grant, pipeline, ids: [
+                i for i in real(work, grant, pipeline, ids) if i != HELD_LATER and i != "other"])
+            (done,) = (await scene.close())["scopes"]
+            assert (done["holds_placed"], done["holds_placed_count"]) == ([], 1)
+            assert (done["drifted"], done["drifted_count"]) == ([], 1)
+            assert scene.recoveries()[-1][1]["holds_placed"] == [[PIPE, HELD_LATER]], "the audit trail is complete"
+
+    anyio.run(main)
+
+
+def test_a_stated_hold_that_nobody_will_place_is_named(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            refusal = await scene.refused(TransitionRefused, dry_run=True, holds=[(PIPE, HELD_BEFORE), (PIPE, "open")])
+            assert "nothing to reopen" in str(refusal) and f"{PIPE}/open" in str(refusal)
+            assert 'to="quarantined"' in str(refusal) and f"{PIPE}/{HELD_BEFORE}" not in str(refusal)
+            assert str(await scene.refused(TransitionRefused, holds=[(PIPE, HELD_BEFORE)])) == "nothing to reopen"
+
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            real = recovery._Work.rebase
+
+            def rebase(work: Any, seen: Any) -> None:
+                monkeypatch.setattr(recovery._Work, "rebase", real)
+                assert reopen(scene.config, d.store, pipeline_id=PIPE, principal="rita", directory=d.directory,
+                              clock=d.clock, reason="faster", evidence_ids=[proof], no_missing_holds=True)["closed"]
+                real(work, seen)
+
+            monkeypatch.setattr(recovery._Work, "rebase", rebase)
+            with pytest.raises(RevisionConflict) as caught:
+                await scene.call(reopen, evidence_ids=[proof], **STATED)
+            assert f"Not on hold: {PIPE}/{HELD_LATER}." in str(caught.value)
+            assert (await scene.read())[HELD_LATER] is True, "nobody has placed it, so it has to be said"
+
+    anyio.run(main)
+
+
+def test_a_walk_that_starts_after_the_last_look_keeps_it_open(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            for n in range(4):
+                await d.write(f"n{n}", f"step {n}")
+                await d.edge(f"n{n}", f"n{n - 1}" if n else "other")
+            _replace(scene, scene.enrolled)
+            given = {**STATED, "evidence_ids": [await scene.proof(await scene.incident())]}
+            await d.write("other", "disk is 9")
+            real = recovery._reconcile
+
+            def reconcile(work: Any, *args: Any) -> Any:
+                left = real(work, *args)
+                d.store.write(SubconsciousChunk(
+                    chunk_id="other", layer="semantic", content="disk is 11", src="tool_result", written_by="seed",
+                    pipeline_id=PIPE, base_trust=0.8, verified=True), allow_duplicate=True)
+                work.guarded(d.scope("bob")).poll(limits=WalkLimits(max_nodes=1, max_depth=1))
+                return left
+
+            monkeypatch.setattr(recovery, "_reconcile", reconcile)
+            report = await scene.call(reopen, **given)
+            assert (report["closed"], report["still_open"]) == (False, ["impact_incomplete"]) and await scene.paused()
+            monkeypatch.setattr(recovery, "_reconcile", real)
+            assert (await scene.call(reopen, **given))["closed"]
+
+    anyio.run(main)
+
+
+def test_evidence_from_before_the_recovery_clears_no_task(deployment, kind) -> None:
+    """E of the design: the source looks as it did, and there is evidence for that from before the backup."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            token = (await scene.act("alice", "source", "basis")).revision
+            early = await d.write("early", "lag measured", source_refs=[token])
+            backup = d.state.backup(d.project / "e.db")
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            _replace(scene, backup)
+            d.clock.advance(time.time() - d.clock.now())
+            await scene.close(holds=[(PIPE, "open")])
+            ((contract, revision),) = scene.rows("SELECT contract_id, revision FROM contracts WHERE task=?", TASK)
+            with pytest.raises(EvidenceRejected, match="older"):
+                await scene.act("alice", "revalidate", contract, revision, [early])
+            assert (await scene.read())[TASK] == "STALE"
+            fresh = await d.write("fresh", "lag measured again", source_refs=[token])
+            assert (await scene.act("alice", "revalidate", contract, revision, [fresh])).valid
+
+    anyio.run(main)
+
+
 def test_a_new_pipeline_during_the_run_is_not_reopened_unseen(deployment, monkeypatch) -> None:
     async def main() -> None:
         async with deployment() as d:
@@ -1016,6 +1188,296 @@ def test_a_moved_store_is_bound_whether_or_not_the_sidecar_is_in_step(deployment
     anyio.run(main)
 
 
+def test_the_old_place_of_a_moved_project_cannot_go_on(deployment, tmp_path) -> None:
+    """The store is shared by both places. A project that was copied and not moved pauses where it came from."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            old = scene.config, d.project, d.state, scene.project
+            new = tmp_path / "copied"
+            new.mkdir()
+            d.state = Sidecar(d.state.backup(new / "state.db"), clock=d.clock)
+            d.project = new
+            scene.config = _setup(d, "store")[0]
+            assert scene.config.store_path == old[0].store_path
+            assert service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", replace=True)
+            given = {"reason": "moved", "evidence_ids": [await scene.proof(await scene.incident())],
+                     "recreate_witness": True, "no_missing_holds": True}
+            theirs = StoreWitness(d.store).read(old[3])
+            assert theirs is not None
+            for step in (1, 2):  # killed with the old record gone, and then with the new one reserved
+                assert await _elsewhere(scene, "reopen", ["after", step], **given) == {"killed": True}
+                assert StoreWitness(d.store).read(old[3]) is None and await scene.paused()
+            assert (await scene.call(reopen, **given))["closed"] and not await scene.paused()
+
+            scene.config, d.project, d.state = old[:3]
+            assert await scene.paused()
+            assert (await scene.call(witness_status))["standing"] == "witness_missing"
+
+    anyio.run(main)
+
+
+def test_a_move_does_not_take_the_record_of_a_place_that_is_written_or_of_another_sidecar(
+    deployment, tmp_path, monkeypatch
+) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            witness, before = StoreWitness(d.store), scene.project
+            d.project = tmp_path / "copied"
+            d.project.mkdir()
+            d.state = Sidecar(d.state.backup(d.project / "state.db"), clock=d.clock)
+            scene.config = _setup(d, "store")[0]
+            service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", replace=True)
+            given = {"reason": "moved", "evidence_ids": [await scene.proof(await scene.incident())],
+                     "recreate_witness": True, "no_missing_holds": True}
+            real, raw = StoreWitness.advance, witness.read(before)
+
+            def written_meanwhile(self: Any, project: str, old: str | None, new: str | None) -> bool:
+                return False if new is None else real(self, project, old, new)
+
+            monkeypatch.setattr(StoreWitness, "advance", written_meanwhile)
+            refusal = await scene.refused(RevisionConflict, **given)
+            assert "old place" in str(refusal)
+            monkeypatch.setattr(StoreWitness, "advance", real)
+
+            other = raw.replace(json.loads(raw)["sidecar_id"], "sc_other")
+            assert witness.advance(before, raw, other)
+            assert (await scene.call(reopen, **given))["closed"] and witness.read(before) == other
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+@pytest.mark.parametrize("damage", ["not json", '{"sidecar_id":"sc_1"}'])
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_a_damaged_record_is_reported_and_replaced_only_on_request(deployment, where, damage, enrolled) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where=where)
+            raw, witness = await scene.record(), configured_witness(scene.config, d.store)
+            assert witness.advance(scene.project, raw, damage)
+            if not enrolled:
+                _replace(scene, scene.legacy)
+            assert await scene.paused()
+            found = await scene.call(witness_status)
+            assert (found["standing"], found["ok"], found["sequence"]["intended"]) == ("witness_damaged", False, None)
+            await scene.refused(TransitionRefused, enrol)
+            report = await scene.call(reopen, dry_run=True)
+            assert "witness_damaged" in report["still_open"] and report["missing"] == {"from": None, "to": None}
+            given = {**STATED, "evidence_ids": [await scene.proof(report["incident"])]}
+            assert "--recreate-witness" in str(await scene.refused(TransitionRefused, **given))
+            assert await scene.record() == damage
+
+            kill = ["after", 1]
+            assert await _elsewhere(scene, "reopen", kill, recreate_witness=True, **given) == {"killed": True}
+            assert await scene.paused() and await scene.incident() == report["incident"]
+            assert (await scene.call(reopen, recreate_witness=True, **given))["closed"]
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+
+    anyio.run(main)
+
+
+def test_a_moved_project_with_a_damaged_record_can_be_bound_and_reopened(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            assert StoreWitness(d.store).advance(scene.project, await scene.record(), "damaged")
+            with sqlite3.connect(d.store.path) as source, sqlite3.connect(d.project / "moved.db") as target:
+                source.backup(target)
+            d.store = type(d.store)(d.project / "moved.db")
+            scene.config = _setup(d, "store")[0]
+            assert service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", replace=True)
+            assert await scene.paused()
+            await scene.close(recreate_witness=True, holds=[], no_missing_holds=True)
+            assert not await scene.paused()
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("made", ["not made", "by hand", "killed"])
+def test_a_copy_from_before_the_enrolment_is_not_enrolled_with_a_new_file(deployment, kind, made) -> None:
+    """The sidecar was enrolled in the store, and only then a file was configured. The file knows nothing of it."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            _replace(scene, scene.legacy)
+            scene.config, scene.file = _setup(d, "file")
+            if made == "by hand":
+                FileWitness(scene.file).create()
+            elif made == "killed":
+                assert "error" in await _elsewhere(scene, "enrol", "link")
+                assert not scene.file.exists(), "it refuses before it makes the file"
+                FileWitness(scene.file).create()
+            assert await scene.paused()
+            assert "--recreate-witness" in str(await scene.refused(TransitionRefused, enrol))
+            assert scene.file.exists() is (made != "not made") and await scene.paused()
+
+            report = await scene.call(reopen, dry_run=True)
+            assert "witness_missing" in report["still_open"] and "missing_holds_not_stated" in report["still_open"]
+            given = {**STATED, "evidence_ids": [await scene.proof(report["incident"])]}
+            await scene.refused(TransitionRefused, **given)
+            assert (await scene.call(reopen, recreate_witness=True, **given))["closed"]
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_a_copy_from_before_the_enrolment_is_not_written(deployment, kind, where) -> None:
+    """It would publish what a hold that it lacks forbids."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, where)
+            _replace(scene, scene.legacy)
+            tokens = {"open": (await scene.act("alice", "source", "open")).revision}
+            before, record = d.state.path.read_bytes(), await scene.record()
+            for attempt in (
+                partial(scene.act, "alice", "fork", tokens, name="b"),
+                partial(scene.act, "rita", "transition", "open", 0, "measured wrong", to="quarantined"),
+            ):
+                with pytest.raises(StateError, match="enrolment_missing"):
+                    await attempt()
+            assert (d.state.path.read_bytes(), await scene.record()) == (before, record)
+            if where == "file":  # a witness that cannot be asked allows nothing either
+                scene.file.write_bytes(b"not a database")
+                with pytest.raises(StateError):
+                    await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+                assert d.state.path.read_bytes() == before
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("enrolled, swapped", [(False, False), (True, False), (True, True)],
+                         ids=["before enrolment", "older copy", "older copy during the merge"])
+def test_an_approval_in_an_older_copy_publishes_nothing(deployment, monkeypatch, kind, enrolled, swapped) -> None:
+    """A merge writes to the store before its first audit row, so it has to be compared before that."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=enrolled)
+            token = (await scene.act("alice", "source", "open")).revision
+            branch = await scene.act("alice", "fork", {"open": token}, name="b")
+            entry = BranchEntry("e1", "published by a branch", evidence_ids=("open",))
+            await scene.act("alice", "put_entry", branch.branch_id, branch.revision, entry)
+            proposal = await scene.act("alice", "propose_merge", branch.branch_id, {"open": token})
+            approval = await scene.act("rita", "approve", proposal.proposal_id, proposal.digest, "checked")
+            copy = d.state.backup(d.project / "approved.db")
+            if not enrolled:
+                await scene.call(enrol)
+            await scene.act("rita", "transition", HELD_BEFORE, 1, "final", to="retired")
+            if swapped:
+                claim = Branches._claim
+
+                def then_swapped(self: Branches, *args: Any) -> Any:
+                    done = claim(self, *args)
+                    _replace(scene, copy)
+                    return done
+
+                monkeypatch.setattr(Branches, "_claim", then_swapped)
+            else:
+                _replace(scene, copy)
+            for request in ("r1",) if swapped else ("r1", "r2"):  # the first one has not used it up
+                with pytest.raises(StateError, match="older_copy" if enrolled else "enrolment_missing"):
+                    await scene.act("alice", "apply", approval.approval_id, request)
+            # What a branch publishes is derived from its evidence.
+            assert await d.raw("get_chunk_edges", ["open"], direction="both") == []
+
+    anyio.run(main)
+
+
+def test_a_copy_that_was_never_bound_can_be_bound_and_reopened(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            unbound = d.state.backup(d.project / "unbound.db")
+            scene = await _scene(d)
+            _replace(scene, unbound)
+            for replace in (False, True):  # then, bound but still without its enrolment, once more to a moved store
+                assert service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", replace=replace)
+                assert (await scene.call(witness_status))["standing"] == "enrolment_missing" and await scene.paused()
+                if not replace:
+                    _snapshot_store(d, "moved.db")
+                    d.store = type(d.store)(d.project / "moved.db")
+                    scene.config = _setup(d, "store")[0]
+            await scene.close()
+            assert (await scene.read())[HELD_LATER] is False
+
+    anyio.run(main)
+
+
+# -- the files on the disk --------------------------------------------------------------------------
+
+
+HOT = """
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA cache_size=1")
+c.execute("BEGIN IMMEDIATE")
+c.execute("UPDATE quarantines SET reason=reason")
+c.execute("INSERT INTO audit SELECT NULL, principal_scope, pipeline_id, at, actor, action, entity_kind, entity_id,"
+          " from_state, to_state, reason, evidence_id, detail_json FROM audit WHERE seq=1")
+c.execute("CREATE TABLE junk (a)")
+c.executemany("INSERT INTO junk VALUES (?)", [("x" * 3000,)] * 200)
+os._exit(9)
+"""
+
+
+def _killed_in_a_commit(path: Path) -> Path:
+    assert subprocess.run([sys.executable, "-c", HOT, str(path)]).returncode == 9
+    journal = path.with_name(f"{path.name}-journal")
+    assert journal.exists()
+    return journal
+
+
+def _documented(heading: str) -> str:
+    """The first commands of the guide under a heading."""
+    guide = (Path(__file__).parents[2] / "docs/integration/README.md").read_text()
+    return textwrap.dedent(guide.split(f"\n{heading}\n", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0])
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_the_documented_restore_leaves_no_journal_to_undo_it(deployment, enrolled) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            place = d.project / ".ncp" / "consistency.db"
+            scene = await _scene(d, enrolled=enrolled)
+            os.replace(scene.enrolled, d.project / "backup.db")
+            place.parent.mkdir(exist_ok=True)
+            os.replace(d.state.path, place)
+            _killed_in_a_commit(place)
+            done = subprocess.run(
+                ["bash", "-e", "-c", _documented("### Reopen")], cwd=d.project, capture_output=True, text=True,
+                env={**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+                     "PYTHONPATH": str(Path(__file__).parents[2])})
+            assert done.returncode == 0, done.stderr
+            d.state = Sidecar(place, clock=d.clock, create=False)
+            with d.state.read() as connection:
+                assert recovery_pending(connection) is not None
+            assert await scene.paused()
+
+            (old,) = [p for p in d.project.rglob("consistency.db") if p != place]
+            assert old.with_name("consistency.db-journal").exists(), "both are kept"
+            kept = Sidecar(old, clock=d.clock, create=False)
+            assert HELD_LATER in kept.held_ids(d.scope()), "the old file still tells which holds there were"
+
+    anyio.run(main)
+
+
+def test_a_command_that_only_reads_names_what_to_do_about_a_killed_writer(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            journal = _killed_in_a_commit(d.state.path)
+            for function, options in ((witness_status, {}), (reopen, {"dry_run": True})):
+                with pytest.raises(StateError, match="ncp knowledge status") as caught:
+                    await scene.call(function, **options)
+                assert journal.name in str(caught.value) and "readonly" not in str(caught.value)
+            assert not await scene.paused() and not journal.exists(), "a protected read is such an opening"
+            assert (await scene.call(witness_status))["ok"]
+
+    anyio.run(main)
+
+
 # -- limits, asserted as they are ------------------------------------------------------------------
 
 
@@ -1135,6 +1597,28 @@ def test_the_command_line_from_enrolment_to_reopening(deployment, kind) -> None:
             code, out = await run("reopen", *given, "--hold", PIPE, "open")
             assert (code, out["error"], out["message"]) == (2, "transition_refused", "nothing to reopen")
             assert (await server("ncp_knowledge_status", pipeline_id=PIPE))["available"]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("fails", ["opening", "asking"])
+def test_a_store_that_cannot_be_reached_is_a_refusal_without_its_address(deployment, monkeypatch, fails) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _scene(d)
+
+            def broken(*args: Any, **kwargs: Any) -> Any:
+                raise NCPStoreUnavailableError("pgvector store unavailable at postgresql://u:SECRETPW@db.internal/ncp")
+
+            if fails == "opening":
+                monkeypatch.setattr("ncp.cli.create_store", broken)
+            else:
+                monkeypatch.setattr(type(d.store), "get_sidecar_witness", broken)
+            place = ("--cwd", str(d.project), "--principal", "rita", "--pipeline", PIPE)
+            for command in (("witness",), ("witness", "--create"), ("reopen", "--dry-run"), ("reopen",)):
+                code, out = _json(d, "knowledge", *command, *place)
+                assert (code, out["error"]) == (2, "store_unavailable"), out
+                assert "SECRETPW" not in json.dumps(out) and "db.internal" not in json.dumps(out)
 
     anyio.run(main)
 

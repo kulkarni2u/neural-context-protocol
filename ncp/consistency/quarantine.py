@@ -235,6 +235,10 @@ class Quarantine:
         if evidence_id is not None:
             require_token(evidence_id, "evidence_id")
         item = self._item(item_id, actor, grant)
+        closed = None
+        if to == "restored":  # the evidence, or the item again, may have a hold that is missing
+            with self.state.read() as connection:
+                closed = require_reviewed(connection)
         current = self._status(item_id, actor)
         needs_reviewer = TRANSITIONS.get((current.state, to))
         if current.revision != expected_revision:
@@ -257,8 +261,8 @@ class Quarantine:
         covered.update(self.sources.aliases(covered).values())
         now = self.clock.now()
         with self.state.transaction() as connection:
-            if to == "restored":  # the evidence, or the item again, may have a hold that is missing
-                require_reviewed(connection)
+            if to == "restored" and require_reviewed(connection) != closed:
+                raise RevisionConflict("the sidecar was restored and reviewed while this release was being checked")
             row = connection.execute(
                 "SELECT revision FROM quarantines WHERE principal_scope=? AND pipeline_id=? AND item_id=?",
                 (*actor.key, item_id),

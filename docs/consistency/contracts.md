@@ -52,7 +52,9 @@ an older revision gets `STALE`.
 - a live, unheld `tool_result` or `user_verified` chunk,
 - the current version of itself,
 - one whose `source_refs` contain the exact revision token it was gathered
-  against. Evidence for an older revision does not clear a newer hold.
+  against. Evidence for an older revision does not clear a newer hold,
+- if the sidecar was [restored](../integration/README.md#recovering-a-sidecar), written
+  after a reviewer reopened it.
 
 ## Impacts
 

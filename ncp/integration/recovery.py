@@ -17,7 +17,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,11 +31,11 @@ from ncp.consistency.errors import (
     StateError, TransitionRefused,
 )
 from ncp.consistency.impact import WalkLimits
-from ncp.consistency.sources import AsyncStoreBridge
+from ncp.consistency.sources import AsyncStoreBridge, Sources
 from ncp.consistency.state import Sidecar, digest
 from ncp.consistency.witness import (
-    ENROLMENT, NAMESPACE, RECOVERY, Enrolment, FileWitness, Position, Record, Standing, Witness, configured_witness,
-    find_record, position, read_enrolment, recovery_pending, sidecar_scope, standing,
+    ENROLMENT, NAMESPACE, RECOVERY, Enrolment, FileWitness, Position, Record, RecordDamaged, Standing, StoreWitness,
+    Witness, configured_witness, find_raw, find_record, position, read_enrolment, recovery_pending, sidecar_scope, standing,
 )
 from ncp.consistency.wrapper import Consistency
 from ncp.integration.binding import NAMESPACE as BINDING
@@ -45,6 +45,7 @@ from ncp.integration.service import _iso, knowledge_directory
 _PAGE = 100
 # Ids listed per pipeline in a report. The counts next to them are complete.
 _MAX_IDS = 100
+_ID_LISTS = {"held_items": "held_item_count", "holds_placed": "holds_placed_count", "drifted": "drifted_count"}
 _LOOKS = 5
 
 
@@ -80,8 +81,8 @@ class _Case:
 
     @property
     def lost(self) -> bool:
-        """The witness this sidecar was enrolled with is not where it is looked for now."""
-        return self.standing is Standing.WITNESS_MISSING or (
+        """The witness this sidecar was enrolled with is not where it is looked for now, or says nothing."""
+        return self.standing in (Standing.WITNESS_MISSING, Standing.WITNESS_DAMAGED) or (
             self.standing is Standing.WRONG_IDENTITY and not self.foreign)
 
 
@@ -133,14 +134,18 @@ class _Work:
             raise StateError("the sidecar is not bound to this project and store; run `ncp knowledge bind` first")
         at = position(connection)
         enrolment = read_enrolment(connection)
-        raw, record = find_record(self.witness, self.project)
-        found = standing(enrolment, at, record, self.witness)
+        raw, record = find_raw(self.witness, self.project), None
+        try:
+            record = None if raw is None else Record.from_json(raw)
+            found = standing(enrolment, at, record, self.witness)
+        except RecordDamaged:
+            found = Standing.WITNESS_DAMAGED
         pending = recovery_pending(connection)
         incident, since, settled = self._incident(connection, at, enrolment, record, found, pending)
         missing = _recorded_as_missing(connection)
         if not settled:
             # A witness other than the one of the enrolment does not tell what there was.
-            unsure = found in (Standing.WITNESS_MISSING, Standing.WRONG_IDENTITY)
+            unsure = found in (Standing.WITNESS_MISSING, Standing.WITNESS_DAMAGED, Standing.WRONG_IDENTITY)
             missing.append(_missing(connection, None if unsure else record))
         return _Case(at, enrolment, raw, record, found, pending, incident, since, _joined(missing))
 
@@ -179,7 +184,7 @@ class _Work:
         return sorted(found | {(self.scope.principal_scope, pipeline) for pipeline in pipelines})
 
     def require_reviewer_in(self, scopes: Sequence[tuple[str, str]]) -> list[Scope]:
-        mine, denied = [], 0
+        mine, denied, elsewhere = [], 0, 0
         for key in scopes:
             scope = Scope(*key, self.scope.principal)
             try:
@@ -187,9 +192,13 @@ class _Work:
                 mine.append(scope)
             except AccessDenied:
                 denied += 1
+                elsewhere += scope.principal_scope != self.scope.principal_scope
         if denied:
-            raise AccessDenied(f"principal {self.scope.principal!r} is not an authorized reviewer in {denied} of the"
-                               f" {len(scopes)} pipelines concerned")
+            raise AccessDenied(
+                f"principal {self.scope.principal!r} is not an authorized reviewer in {denied} of the {len(scopes)}"
+                " pipelines concerned" + (
+                    f"; {elsewhere} belong to other principal scopes, which [knowledge] does not know. Use"
+                    " ncp.integration.reopen in Python, with a directory that knows all of them" if elsewhere else ""))
         return mine
 
     def notes(self) -> list[dict[str, Any]]:
@@ -206,6 +215,26 @@ class _Work:
         self.state.audit(connection, sidecar_scope(self.scope.principal), "witness_enrolled", *ENROLMENT,
                          to_state="enrolled", sidecar_id=sidecar_id, project=self.project,
                          location=self.witness.location)
+
+    def left_store(self) -> bool:
+        """Whether the store has a record of this project although the witness is a file now."""
+        return (isinstance(self.witness, FileWitness)
+                and StoreWitness(self.store).read(self.project) is not None)
+
+    def forget_old_place(self, enrolment: Enrolment) -> None:
+        """Remove the record of the project this sidecar was enrolled for, so the old directory cannot go on by it.
+
+        Before the commit: if this run ends in between, both places pause.
+        """
+        if enrolment.project == self.project or enrolment.location != self.witness.location:
+            return
+        try:
+            raw, record = find_record(self.witness, enrolment.project)
+        except RecordDamaged:
+            return  # nobody can go on by that
+        if record is not None and record.sidecar_id == enrolment.sidecar_id and not self.witness.advance(
+                enrolment.project, raw, None):
+            raise RevisionConflict("the sidecar is being written at its old place; stop that and run it again")
 
     def make_file(self) -> None:
         if isinstance(self.witness, FileWitness) and not os.path.lexists(self.witness.path):
@@ -242,6 +271,8 @@ class _Work:
             if enrolment is None or (enrolment.project, enrolment.location) != (self.project, self.witness.location):
                 self.enrol_row(connection, sidecar_id)
             self.make_file()
+            if enrolment is not None:
+                self.forget_old_place(enrolment)
 
 
 def _new_id() -> str:
@@ -356,10 +387,14 @@ def enrol(
         case = work.look(connection)
         if case.pending is not None:
             raise TransitionRefused("a recovery is pending; close it with `ncp knowledge reopen` first")
-        new = case.enrolment is None and case.record is None
+        new = case.enrolment is None and case.raw is None
         if not new and not case.standing.ok:
             raise TransitionRefused(f"the sidecar does not match its witness ({case.standing.value}); a reviewer has"
                                     " to clear that up with `ncp knowledge reopen`")
+        if new and work.left_store():
+            raise TransitionRefused("the store has a witness record of this project, so the sidecar may be a copy from"
+                                    " before it was enrolled there; a reviewer has to clear that up with"
+                                    " `ncp knowledge reopen --recreate-witness`")
         if new:
             work.make_file()
             work.enrol_row(connection, sidecar_id)
@@ -395,9 +430,10 @@ def reopen(
     work = _Work(config, store, pipeline_id, principal, directory, clock, read_only=dry_run)
     with work.looking() as (connection, case):
         scopes = work.require_reviewer_in(work.scopes(connection, [pipeline for pipeline, _ in holds]))
-        report = _report(work, connection, case, scopes, dry_run=dry_run)
+        described = _described(connection, scopes, case)
+    report = _report(work, case, _shown(work, described), dry_run=dry_run)
     if case.pending is None and case.standing.ok:
-        raise _refusal(TransitionRefused("nothing to reopen"), report)
+        raise _refusal(TransitionRefused("nothing to reopen" + _not_in_place(work, holds)), report)
     if case.foreign:
         raise _refusal(TransitionRefused(
             "this is not the sidecar of this witness; restore the right file"), report)
@@ -420,9 +456,12 @@ def reopen(
             report["still_open"] = left or _close(work, scopes, now, reason, evidence_ids)
             report["closed"] = not report["still_open"]
         with work.looking() as (connection, now):
-            report |= {**_state_of(work, now), "scopes": _described(connection, scopes, case)}
+            described = _described(connection, scopes, case)
+        report |= {**_state_of(work, now), "scopes": _shown(work, described)}
     except AccessDenied:
         raise
+    except (RevisionConflict, TransitionRefused) as exc:  # perhaps another reviewer has closed it, without these
+        raise _refusal(type(exc)(f"{exc}{_not_in_place(work, holds)}"), report) from exc
     except ConsistencyError as exc:
         raise _refusal(exc, report)
     return report
@@ -433,14 +472,29 @@ def _refusal(exc: ConsistencyError, report: dict[str, Any]) -> ConsistencyError:
     return exc
 
 
-def _report(
-    work: _Work, connection: sqlite3.Connection, case: _Case, scopes: Sequence[Scope], *, dry_run: bool,
-) -> dict[str, Any]:
+def _not_in_place(work: _Work, holds: Sequence[tuple[str, str]]) -> str:
+    """The stated holds that nothing will place any more, for a message."""
+    left = []
+    for pipeline, chunk_id in holds:
+        try:
+            held = work.guarded(Scope(work.scope.principal_scope, pipeline, work.scope.principal)).item_status(
+                chunk_id).held
+        except ConsistencyError:
+            held = False
+        if not held:
+            left.append(f"{pipeline}/{chunk_id}")
+    if not left:
+        return ""
+    return (f". Not on hold: {', '.join(left)}. If this is not to be repeated, place each of them with"
+            " Consistency.transition(chunk_id, item_status(chunk_id).revision, reason, to=\"quarantined\")")
+
+
+def _report(work: _Work, case: _Case, scopes: list[dict[str, Any]], *, dry_run: bool) -> dict[str, Any]:
     return {
         "closed": False, "dry_run": dry_run, "still_open": [], "incident": case.incident,
         "cite": f"write a tool_result or user_verified chunk in pipeline {work.scope.pipeline_id!r}, not before"
                 f" {_iso(case.since)}, with {case.incident!r} in its source_refs, and pass its id as evidence",
-        "missing": case.missing, **_state_of(work, case), "scopes": _described(connection, scopes, case),
+        "missing": case.missing, **_state_of(work, case), "scopes": scopes,
     }
 
 
@@ -451,7 +505,10 @@ def _open_questions(
     """What the reviewer has not answered yet, found out before anything is changed."""
     found: list[tuple[str, ConsistencyError]] = []
     if case.lost and not recreate_witness:
-        found.append(("witness_missing", TransitionRefused(
+        found.append((case.standing.value if case.standing is Standing.WITNESS_DAMAGED else "witness_missing",
+                      TransitionRefused(
+            "the witness has a record that cannot be read; replace it with --recreate-witness. How far the sidecar had"
+            " got is not known then" if case.standing is Standing.WITNESS_DAMAGED else
             "this sidecar has never been enrolled with the configured witness; use `ncp knowledge witness --create`,"
             " or --recreate-witness if it is an old copy or was restored" if case.enrolment is None else
             "the witness has no record of this sidecar, or is not where the sidecar was enrolled. Put it back, or"
@@ -566,7 +623,10 @@ def _close(
 
 
 def _described(connection: sqlite3.Connection, scopes: Sequence[Scope], case: _Case) -> list[dict[str, Any]]:
-    """What the file holds per pipeline, and what was done about this incident, by this run or one before it."""
+    """What the file holds per pipeline, and what was done about this incident, by this run or one before it.
+
+    With every id: see :func:`_shown`.
+    """
     first = connection.execute(
         "SELECT MIN(seq) FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind=? AND entity_id=?"
         " AND action='recovery_pending' AND json_extract(detail_json, '$.incident')=?",
@@ -585,7 +645,7 @@ def _described(connection: sqlite3.Connection, scopes: Sequence[Scope], case: _C
         out.append({
             "principal_scope": scope.principal_scope, "pipeline": scope.pipeline_id,
             "open_holds": column(f"SELECT count(*) FROM holds {where} AND status='open'")[0],
-            "held_item_count": len(items), "held_items": items[:_MAX_IDS],
+            "held_items": items,
             "active_contracts": column(f"SELECT count(*) FROM contracts {where} AND status='active'")[0],
             "watched_sources": column(f"SELECT count(*) FROM sources {where}")[0],
             "incomplete_walks": column(f"SELECT count(*) FROM impacts {where} AND status='incomplete'")[0],
@@ -596,3 +656,32 @@ def _described(connection: sqlite3.Connection, scopes: Sequence[Scope], case: _C
             "contracts_held": column(f"SELECT count(DISTINCT entity_id) {since}'hold_opened'", first)[0],
         })
     return out
+
+
+def _shown(work: _Work, described: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """For a report: complete counts, and the ids of chunks that this reviewer may see."""
+    out = []
+    for scope in described:
+        grant = authorize(work.directory, Scope(scope["principal_scope"], scope["pipeline"], work.scope.principal),
+                          reviewer=True)
+        shown: dict[str, Any] = {}
+        for name, value in scope.items():
+            if name in _ID_LISTS:
+                shown[_ID_LISTS[name]] = len(value)
+                value = _visible(work, grant, scope["pipeline"], value)
+            shown[name] = value
+        out.append(shown)
+    return out
+
+
+def _visible(work: _Work, grant: Grant, pipeline: str, ids: Iterable[str]) -> list[str]:
+    ids, found = list(ids), []
+    for start in range(0, len(ids), _PAGE):
+        records = Sources(work.store, config=work.config).records(ids[start:start + _PAGE])
+        for chunk_id in ids[start:start + _PAGE]:
+            chunk = records.get(chunk_id, {}).get("chunk")
+            if chunk is not None and grant.can_see(chunk, pipeline):
+                found.append(chunk_id)
+        if len(found) >= _MAX_IDS:
+            break
+    return found[:_MAX_IDS]

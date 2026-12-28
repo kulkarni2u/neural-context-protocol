@@ -443,6 +443,35 @@ def test_a_hold_can_be_placed_but_not_released_while_a_recovery_is_pending(world
     assert not rita.transition("a", 1, "measured again", "proof", to="restored").held
 
 
+def test_a_release_rests_on_nothing_from_before_a_review(world: Any, monkeypatch: Any) -> None:
+    world.write("a", "alpha")
+    rita = world.as_("rita")
+    rita.transition("a", 0, "measured wrong", to="quarantined")
+    world.clock.advance(1)
+    world.write("proof", "measured again", written_by="rita", source_refs=[world.revision("a")])
+    real, asked = rita.contracts.evidence, []
+
+    def recover(*actions: str) -> None:
+        with world.state.transaction() as connection:
+            for action in actions:
+                world.state.audit(connection, sidecar_scope("rita"), action, *RECOVERY)
+
+    def evidence(*args: Any, **kwargs: Any) -> Any:
+        asked.append(1)
+        cited = real(*args, **kwargs)
+        recover("recovery_pending", "recovery_closed")  # restored and reviewed while it was being read
+        return cited
+
+    monkeypatch.setattr(rita.contracts, "evidence", evidence)
+    with pytest.raises(RevisionConflict, match="restored and reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    recover("recovery_pending")
+    with pytest.raises(StateError, match="not been reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    assert asked == [1], "nothing is read while a recovery is pending"
+    assert rita.item_status("a").held
+
+
 def _memo_held(world: Any) -> None:
     _move(world, "b", "quarantined")
 

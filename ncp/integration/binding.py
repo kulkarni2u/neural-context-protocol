@@ -21,12 +21,12 @@ from typing import Any
 from ncp.consistency.access import PrincipalDirectory, Scope, authorize
 from ncp.consistency.errors import InvalidInput, TransitionRefused
 from ncp.consistency.state import Sidecar, digest
-from ncp.consistency.witness import Reserve, continuing, find_record, position, read_enrolment, standing
+from ncp.consistency.witness import (
+    BINDING, Enrolment, RecordDamaged, Reserve, Witness, continuing, find_record, position, read_enrolment, standing,
+)
 
 # In place of a pipeline, so no listing of pipelines may show it.
-NAMESPACE = "ncp.integration.binding"
-_KIND = "sidecar_binding"
-_ENTITY = "store"
+NAMESPACE, _KIND, _ENTITY = BINDING
 
 
 def store_identity(store: Any) -> str:
@@ -81,13 +81,13 @@ def bind_sidecar(
 
     The witness of an enrolled sidecar is told only if it stays the one for this
     project and is in step. Otherwise reads and writes both pause until a reviewer
-    has reopened the sidecar; without the new binding nobody could.
+    has reopened the sidecar; without the new binding nobody could. For the same
+    reason a copy from before the enrolment can be bound.
     """
     authorize(directory, scope, reviewer=True)
     wanted: dict[str, Any] = expected_binding(store, project)
     with state.read() as connection:
         current = read_binding(connection, scope.principal_scope)
-        enrolment = read_enrolment(connection)
     if current == wanted:
         return False
     if current is not None and not replace:
@@ -100,17 +100,26 @@ def bind_sidecar(
         )
 
     reserve: Reserve | None = None
-    if current is not None and enrolment is not None and state.witness is not None:
-        # The file of the witness may have moved together with the store.
-        here = changed(enrolment, location=state.witness.location)
-        reserve = continuing(state.witness, here)
-        with state.exclusive() as connection:
-            record = find_record(state.witness, here.project)[1]
-            if here.project != wanted["project"] or not standing(
-                    here, position(connection), record, state.witness).ok:
-                bind(connection)
-                state._retry(lambda: connection.execute("COMMIT"))  # a reader can hold it back
-                return True
+    with state.exclusive() as connection:
+        enrolment = read_enrolment(connection)
+        untold = enrolment is None
+        if current is not None and enrolment is not None and state.witness is not None:
+            # The file of the witness may have moved together with the store.
+            here = changed(enrolment, location=state.witness.location)
+            reserve = continuing(state.witness, here)
+            untold = here.project != wanted["project"] or not _in_step(connection, here, state.witness)
+        if untold:
+            bind(connection)
+            state._retry(lambda: connection.execute("COMMIT"))  # a reader can hold it back
+            return True
     with state.transaction(reserve=reserve) as connection:
         bind(connection)
     return True
+
+
+def _in_step(connection: sqlite3.Connection, enrolment: Enrolment, witness: Witness) -> bool:
+    try:
+        record = find_record(witness, enrolment.project)[1]
+    except RecordDamaged:
+        return False
+    return standing(enrolment, position(connection), record, witness).ok

@@ -25,7 +25,7 @@ from rich.table import Table
 import ncp
 from ncp.config import NCPConfig
 from ncp.stores.base import BaseStore
-from ncp.stores.base import NCPStoreUnavailableError
+from ncp.stores.base import NCPStoreError, NCPStoreUnavailableError
 from ncp.stores.factory import create_store
 from ncp.stores.migrations import PSYCOPG_MISSING_MESSAGE, MigrationError, psycopg_available
 from ncp.types import Whisper
@@ -3978,12 +3978,31 @@ def _knowledge_decision(cwd: Path | None, decide: Any) -> dict[str, Any]:
         config = load_config(cwd=cwd or Path.cwd())
         if not config.knowledge.enabled:
             raise click.UsageError("[knowledge] is not enabled in .ncp/config.toml (see docs/integration/README.md)")
-        return decide(recovery, config, _resolve_runtime_store(config))
-    except ConsistencyError as exc:
-        click.echo(json.dumps({**getattr(exc, "report", {}), "error": exc.code, "message": str(exc)}, indent=2))
+        return decide(recovery, config, create_store(config))
+    except Exception as exc:
+        failure = _store_failure(exc)
+        if failure is not None:
+            code, message = "store_unavailable", (
+                f"the NCP store cannot be used ({failure}); repeat this with the same arguments once it can")
+        elif isinstance(exc, ConsistencyError):
+            code, message = exc.code, str(exc)
+        elif isinstance(exc, (OSError, ValueError, NotImplementedError)):
+            raise click.UsageError(str(exc)) from exc
+        else:
+            raise
+        click.echo(json.dumps({**getattr(exc, "report", {}), "error": code, "message": message}, indent=2))
         raise SystemExit(2) from exc
-    except (OSError, ValueError) as exc:
-        raise click.UsageError(str(exc)) from exc
+
+
+def _store_failure(exc: BaseException) -> str | None:
+    """The kind of a failure of the store, or None. Not its text, which can have the DSN in it."""
+    if isinstance(exc, (NCPStoreError, sqlite3.Error)):
+        return type(exc).__name__
+    for error in (exc, exc.__cause__):  # the witness reports a store that fails as its cause
+        if isinstance(error, NCPStoreError) or type(error).__module__.partition(".")[0] in (
+                "psycopg", "psycopg_pool", "redis"):
+            return type(error).__name__
+    return None
 
 
 def _reviewer_options(command: Any) -> Any:

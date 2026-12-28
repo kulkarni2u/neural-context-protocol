@@ -141,6 +141,11 @@ class Sidecar:
             self._retry(lambda: connection.execute("PRAGMA synchronous=FULL"))
             yield connection
         except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise StateError(
+                    f"a writer of {self.path} was killed, and {self.path.name}-journal next to it has to be rolled back"
+                    " first. Keep the two together, open the sidecar once for writing (`ncp knowledge status`, or"
+                    " Sidecar(path, create=False) in Python), and repeat this") from exc
             if isinstance(exc, sqlite3.OperationalError) and _is_busy(exc):
                 raise StateBusy(f"sidecar {self.path} is locked") from exc
             raise StateError(f"sidecar operation failed: {exc}") from exc
@@ -182,7 +187,9 @@ class Sidecar:
         witness is told before the commit and again after it. ``reserve`` replaces
         the usual rule for what it is told, to enrol a sidecar or to reopen it.
         """
-        from ncp.consistency.witness import Reservation, continuing, position, read_marks
+        from ncp.consistency.witness import (
+            Reservation, bound_projects, continuing, position, read_marks, require_no_record,
+        )
 
         reservation: Reservation | None = None
         with self.exclusive() as connection:
@@ -191,17 +198,19 @@ class Sidecar:
                 guard(connection)
             marks = read_marks(connection)
             enrolment, before = marks.enrolment, marks.at
+            legacy = enrolment is None and reserve is None and self.witness is not None
+            projects = bound_projects(connection) if legacy else []
             try:
                 yield connection
                 after = position(connection)
+                if after != before and projects:
+                    assert self.witness is not None
+                    require_no_record(self.witness, projects)
                 if after != before and (reserve is not None or enrolment is not None):
-                    if self.witness is None:
-                        raise StateError("this sidecar has a witness; open it together with its store"
-                                         " (witness=, or --project on the command line)")
-                    reservation = Reservation(self.witness, before, after)
+                    reservation = Reservation(self._required_witness(), before, after)
                     if reserve is None:
                         assert enrolment is not None
-                        reserve = continuing(self.witness, enrolment)
+                        reserve = continuing(self._required_witness(), enrolment)
                     reservation.take(reserve)
                 # A reader can hold the commit back; the transaction stays open meanwhile.
                 self._retry(lambda: connection.execute("COMMIT"))
@@ -214,6 +223,25 @@ class Sidecar:
                 raise
             if reservation is not None:
                 reservation.confirm()
+
+    def require_in_step(self, connection: sqlite3.Connection) -> None:
+        """Refuse a file that a write would be refused in, before something else than this file is changed.
+
+        Needs the write lock: otherwise a writer may be between its reservation and its commit.
+        """
+        from ncp.consistency.witness import bound_projects, read_marks, require_in_step, require_no_record
+
+        marks = read_marks(connection)
+        if marks.enrolment is not None:
+            require_in_step(self._required_witness(), marks.enrolment, marks.at)
+        elif self.witness is not None:
+            require_no_record(self.witness, bound_projects(connection))
+
+    def _required_witness(self) -> Witness:
+        if self.witness is None:
+            raise StateError("this sidecar has a witness; open it together with its store"
+                             " (witness=, or --project on the command line)")
+        return self.witness
 
     def _find_out(self, reservation: Reservation) -> None:
         """After a commit that raised and left no transaction: only the file knows whether it happened."""

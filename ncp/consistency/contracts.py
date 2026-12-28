@@ -27,7 +27,7 @@ from ncp.consistency.errors import (
 )
 from ncp.consistency.sources import SourceState, Sources, is_held, read_value
 from ncp.consistency.state import Sidecar, dumps
-from ncp.consistency.witness import recovery_pending
+from ncp.consistency.witness import recovery_pending, require_reviewed
 
 MAX_ASSUMPTIONS = 256
 MAX_UPSTREAM = 256
@@ -477,6 +477,8 @@ class ContractRegistry:
 
         Evidence is a live, unheld ``tool_result`` or ``user_verified`` chunk
         whose ``source_refs`` name the revision token it was gathered against.
+        If the sidecar was restored, it has to be newer than the end of that
+        recovery: older evidence may have been overtaken by a hold that is lost.
         """
         grant = authorize(self.directory, scope)
         now = self.clock.now()
@@ -486,6 +488,7 @@ class ContractRegistry:
             if _incomplete(connection, scope):
                 raise ImpactIncomplete("an impact walk in this scope is incomplete; resume it first")
             pending = recovery_pending(connection)
+            closed = None if pending else require_reviewed(connection)
         if loaded is None:
             raise NotFound("contract not found")
         contract, holds = loaded
@@ -513,7 +516,7 @@ class ContractRegistry:
                 raise EvidenceUnavailable("a held source is not readable, so its hold cannot be cleared")
             assert current.revision is not None
             needed.add(current.revision)
-        cited = self.evidence(evidence_ids, needed, scope, grant)
+        cited = self.evidence(evidence_ids, needed, scope, grant, not_before=None if closed is None else closed.at)
         # The new versions may have been derived from sources nobody watches yet.
         parents, notes = self._upstream(check.states, scope)
         check.warnings_list.extend(Reason(note) for note in notes)
@@ -523,7 +526,8 @@ class ContractRegistry:
             latest = self._load(connection, scope, contract_id)
             if latest is None or latest[0].revision != expected_revision:
                 raise RevisionConflict("the contract changed while evidence was being checked")
-            if self._changed_since(connection, scope, seq, touched) or recovery_pending(connection):
+            if (self._changed_since(connection, scope, seq, touched) or recovery_pending(connection)
+                    or require_reviewed(connection) != closed):
                 raise RevisionConflict("a newer change arrived while evidence was being checked")
             for hold in latest[1]:
                 connection.execute(

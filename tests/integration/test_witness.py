@@ -1233,7 +1233,7 @@ def test_only_audit_rows_of_an_enrolled_sidecar_move_the_witness(deployment) -> 
             store = Counting(d.store)
             d.state.witness = StoreWitness(store)
             _note(d.state)
-            assert store.calls == [], "a legacy sidecar asks and tells nothing when it is written"
+            assert store.calls == ["get_sidecar_witness"], "a legacy sidecar asks once whether it should be enrolled"
             visibility = _visibility(d, store=store)
             visibility.resolve(d.scope(), ["claim"])
             assert "swap_sidecar_witness" not in store.calls

@@ -26,6 +26,7 @@ from ncp.consistency.errors import (
     NotFound,
     RevisionConflict,
 )
+from ncp.consistency.witness import RECOVERY, sidecar_scope
 from ncp.context_policy import AccessFilter
 
 WEEK = 7 * 86400.0
@@ -583,6 +584,25 @@ def test_revalidate_and_renew_wait_until_a_recovery_is_closed(world: Any, tmp_pa
     found = world.as_("alice").revalidate(contract.contract_id, revision, [proof])
     assert (found.status, _codes(found)) == (ContractStatus.UNKNOWN, ["recovery_pending"])
     assert world.state.path.read_bytes() == before
+    assert [h["status"] for h in world.rows("holds")] == ["open"]
+
+
+def test_a_recovery_that_is_closed_during_revalidate_needs_new_evidence(world: Any, monkeypatch: Any) -> None:
+    contract, new = _stale(world)
+    proof = world.evidence("proof", new)
+    alice = world.as_("alice")
+    real = alice.contracts.evidence
+
+    def evidence(*args: Any, **kwargs: Any) -> Any:
+        cited = real(*args, **kwargs)
+        with world.state.transaction() as connection:
+            for action in ("recovery_pending", "recovery_closed"):
+                world.state.audit(connection, sidecar_scope("rita"), action, *RECOVERY)
+        return cited
+
+    monkeypatch.setattr(alice.contracts, "evidence", evidence)
+    with pytest.raises(RevisionConflict):
+        alice.revalidate(contract.contract_id, _current(world, contract.contract_id), [proof])
     assert [h["status"] for h in world.rows("holds")] == ["open"]
 
 

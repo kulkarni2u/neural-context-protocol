@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 NAMESPACE = ("ncp.sidecar", "ncp.consistency.recovery")
 ENROLMENT = ("sidecar_witness", "witness")
 RECOVERY = ("sidecar_recovery", "sidecar")
+# In place of a pipeline, kind and id of the rows that say which project and store a team's part belongs to.
+BINDING = ("ncp.integration.binding", "sidecar_binding", "store")
 # Seconds between attempts to undo or confirm. Others wait for the sidecar meanwhile, so about one in total.
 PAUSES = (0.05, 0.15, 0.3, 0.5)
 
@@ -100,9 +102,22 @@ def _is_pending(row: sqlite3.Row | None) -> bool:
     return row is not None and row["action"] == "recovery_pending"
 
 
-def require_reviewed(connection: sqlite3.Connection) -> None:
-    """Refuse a restored sidecar until a reviewer has closed the recovery: holds may be missing from it."""
-    _require_reviewed(_RECOVERIES.read(connection))
+class Closed(NamedTuple):
+    """The row that ended the last recovery."""
+
+    seq: int
+    at: float
+
+
+def require_reviewed(connection: sqlite3.Connection) -> Closed | None:
+    """Refuse a restored sidecar until a reviewer has closed the recovery: holds may be missing from it.
+
+    Returns the last recovery there was. What was found out before it was closed
+    may be about something that the file has lost.
+    """
+    row = _RECOVERIES.read(connection)
+    _require_reviewed(row)
+    return None if row is None else Closed(row["seq"], row["at"])
 
 
 def _require_reviewed(row: sqlite3.Row | None) -> None:
@@ -117,6 +132,17 @@ class Enrolment:
     sidecar_id: str
     project: str
     location: str
+
+
+def bound_projects(connection: sqlite3.Connection) -> list[str]:
+    """The projects this sidecar is bound to, by the last binding of each principal scope. Usually one or none."""
+    rows = connection.execute(
+        # One step per principal scope, not a scan of the table.
+        "WITH RECURSIVE teams(name) AS (SELECT MIN(principal_scope) FROM audit UNION ALL SELECT"
+        " (SELECT MIN(principal_scope) FROM audit WHERE principal_scope>name) FROM teams WHERE name IS NOT NULL)"
+        " SELECT DISTINCT json_extract(a.detail_json, '$.project') FROM teams t JOIN audit a ON a.seq=(SELECT MAX(seq)"
+        " FROM audit WHERE principal_scope=t.name AND pipeline_id=? AND entity_kind=? AND entity_id=?)", BINDING)
+    return [row[0] for row in rows if row[0]]
 
 
 def read_enrolment(connection: sqlite3.Connection) -> Enrolment | None:
@@ -157,6 +183,10 @@ def read_marks(connection: sqlite3.Connection) -> Marks:
     return Marks(_position(rows[-1] if rows else None), _RECOVERIES.among(rows), _ENROLMENTS.among(rows))
 
 
+class RecordDamaged(StateError):
+    """There is a record, but it says nothing. Only a reviewer may replace it."""
+
+
 @dataclass(frozen=True, slots=True)
 class Record:
     """What the witness knows: the last write announced, and the last one known to be committed."""
@@ -178,9 +208,9 @@ class Record:
                 sound = sound and type(at.seq) is int and at.seq >= 0 and isinstance(at.digest, str)
             sound = sound and record.confirmed.seq <= record.intended.seq
         except (KeyError, TypeError, ValueError) as exc:
-            raise StateError("the witness record is damaged") from exc
+            raise RecordDamaged("the witness record is damaged") from exc
         if not sound:
-            raise StateError("the witness record is damaged")
+            raise RecordDamaged("the witness record is damaged")
         return record
 
 
@@ -200,7 +230,7 @@ class Witness(Protocol):
     def advance(self, project: str, old: str | None, new: str | None) -> bool:
         """Replace ``old`` (None: nothing yet) by ``new``. False if something else is there. Durable on return.
 
-        ``new=None`` removes ``old``. Only the undo of a first record asks for that.
+        ``new=None`` removes ``old``: to undo a first record, or once its project has moved.
         """
 
 
@@ -320,6 +350,7 @@ class Standing(str, Enum):
     FORKED = "forked"
     WRONG_IDENTITY = "wrong_identity"
     WITNESS_MISSING = "witness_missing"
+    WITNESS_DAMAGED = "witness_damaged"  # only in reports; see RecordDamaged
     ENROLMENT_MISSING = "enrolment_missing"
 
     @property
@@ -352,11 +383,17 @@ def read_record(witness: Witness, project: str) -> tuple[str | None, Record | No
     return raw, None if raw is None else Record.from_json(raw)
 
 
-def find_record(witness: Witness, project: str) -> tuple[str | None, Record | None]:
-    """:func:`read_record` for a reviewer's commands, where a file that is gone is a missing record and no error."""
+def find_raw(witness: Witness, project: str) -> str | None:
+    """The record as it is stored. A witness file that is gone, or not made yet, is a missing record and no error."""
     if isinstance(witness, FileWitness) and not os.path.lexists(witness.path):
-        return None, None
-    return read_record(witness, project)
+        return None
+    return witness.read(project)
+
+
+def find_record(witness: Witness, project: str) -> tuple[str | None, Record | None]:
+    """:func:`read_record`, on the terms of :func:`find_raw`."""
+    raw = find_raw(witness, project)
+    return raw, None if raw is None else Record.from_json(raw)
 
 
 # -- one write -------------------------------------------------------------
@@ -366,14 +403,30 @@ def find_record(witness: Witness, project: str) -> tuple[str | None, Record | No
 Reserve = Callable[[Position, Position], tuple[str, str | None, str]]
 
 
+def require_no_record(witness: Witness, projects: Sequence[str]) -> None:
+    """Refuse a write to a sidecar without an enrolment if the witness knows one of its project.
+
+    It is a copy from before the enrolment, or the enrolment was killed.
+    """
+    if any(find_record(witness, project)[1] is not None for project in projects):
+        raise StateError(f"the sidecar does not match its witness ({Standing.ENROLMENT_MISSING.value});"
+                         " nothing was written")
+
+
+def require_in_step(witness: Witness, enrolment: Enrolment, at: Position) -> str | None:
+    """Refuse unless the file is where its last write ended. Returns the record as it is stored."""
+    raw, record = read_record(witness, enrolment.project)
+    found = standing(enrolment, at, record, witness)
+    if not found.ok:
+        raise StateError(f"the sidecar does not match its witness ({found.value}); nothing was written")
+    return raw
+
+
 def continuing(witness: Witness, enrolment: Enrolment) -> Reserve:
     """What an ordinary write reserves: allowed only from exactly where the last one ended."""
 
     def reserve(before: Position, after: Position) -> tuple[str, str | None, str]:
-        raw, record = read_record(witness, enrolment.project)
-        found = standing(enrolment, before, record, witness)
-        if not found.ok:
-            raise StateError(f"the sidecar does not match its witness ({found.value}); nothing was written")
+        raw = require_in_step(witness, enrolment, before)
         return enrolment.project, raw, Record(enrolment.sidecar_id, after, before).to_json()
 
     return reserve
