@@ -260,26 +260,13 @@ def child(text: str) -> None:
 
         print(json.dumps(run(create_store(config))))
         return
-    from psycopg.errors import DeadlockDetected
-
     from ncp.stores.pgvector_async import AsyncPgvectorStore
 
-    async def opened() -> Any:
-        """Each opening creates the schema again, and PostgreSQL ends one of two that do so at once."""
-        for left in reversed(range(10)):
-            store = AsyncPgvectorStore(
-                config.pgvector_dsn, schema=config.pgvector_schema, table_prefix=config.pgvector_table_prefix,
-                redis_url=os.environ["NCP_REDIS_URL"], redis_stream=f"ncp:int:{config.pgvector_schema}", config=config)
-            try:
-                await store.open()
-                return store
-            except DeadlockDetected:
-                await store.close()
-                if not left:
-                    raise
-
     async def main() -> None:
-        store = await opened()
+        store = AsyncPgvectorStore(
+            config.pgvector_dsn, schema=config.pgvector_schema, table_prefix=config.pgvector_table_prefix,
+            redis_url=os.environ["NCP_REDIS_URL"], redis_stream=f"ncp:int:{config.pgvector_schema}", config=config)
+        await store.open()
         try:
             print(json.dumps(await anyio.to_thread.run_sync(run, store)))
         finally:

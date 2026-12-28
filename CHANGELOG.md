@@ -69,6 +69,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- pgvector: processes that open the same store at the same time no longer fail
+  with a deadlock, or a duplicate key while the schema is new. Opening a store
+  while another process writes to it can still end one of the two with an error.
 - Snapshots from the async pgvector store take `observed_at` from the row's
   creation time, as the sync ones do, instead of from the clock.
 - pgvector: the dashboard's chunk, turn and whisper listings, the
