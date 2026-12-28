@@ -485,6 +485,7 @@ class ContractRegistry:
             loaded = self._load(connection, scope, contract_id)
             if _incomplete(connection, scope):
                 raise ImpactIncomplete("an impact walk in this scope is incomplete; resume it first")
+            pending = recovery_pending(connection)
         if loaded is None:
             raise NotFound("contract not found")
         contract, holds = loaded
@@ -493,6 +494,9 @@ class ContractRegistry:
         if contract.expires_at <= now:
             return Validation(ContractStatus.EXPIRED, contract_id, contract.revision, now,
                               (Reason("contract_expired"),))
+        if pending:  # the holds that evidence would have to answer may be missing
+            return Validation(ContractStatus.UNKNOWN, contract_id, contract.revision, now,
+                              (Reason("recovery_pending"),))
         check = self._check(contract, scope, grant)
         blocking = [r for r in check.reasons if r.code != "revision_changed"]
         if blocking:
@@ -519,7 +523,7 @@ class ContractRegistry:
             latest = self._load(connection, scope, contract_id)
             if latest is None or latest[0].revision != expected_revision:
                 raise RevisionConflict("the contract changed while evidence was being checked")
-            if self._changed_since(connection, scope, seq, touched):
+            if self._changed_since(connection, scope, seq, touched) or recovery_pending(connection):
                 raise RevisionConflict("a newer change arrived while evidence was being checked")
             for hold in latest[1]:
                 connection.execute(
@@ -603,6 +607,28 @@ class ContractRegistry:
             self.state.audit(connection, scope, "contract_retired", "contract", contract_id,
                              from_state="active", to_state="retired", reason=reason,
                              open_holds=len(loaded[1]))
+
+    def hold_active(self, change_id: str, scope: Scope) -> None:
+        """Make every active contract of the pipeline need fresh evidence, whoever owns it. Reviewers only.
+
+        Each required assumption without an open hold gets one, also at a revision
+        that was resolved before. Repeating it with the same ``change_id`` adds nothing.
+        """
+        authorize(self.directory, scope, reviewer=True)
+        required = (
+            "SELECT a.contract_id, a.source_id FROM assumptions a JOIN contracts c ON c.principal_scope=a.principal_scope"
+            " AND c.pipeline_id=a.pipeline_id AND c.contract_id=a.contract_id WHERE a.principal_scope=? AND"
+            " a.pipeline_id=? AND a.required AND c.status='active' ORDER BY a.contract_id, a.key")
+        with self.state.read() as connection:
+            wanted = {row["source_id"] for row in connection.execute(required, scope.key)}
+        states = self.sources.resolve_many(wanted, self._pipeline_view(scope), now=self.clock.now())
+        lineages = {source_id: self.sources.lineage(state) for source_id, state in states.items()}
+        with self.state.transaction() as connection:
+            for contract_id, source_id in connection.execute(required, scope.key).fetchall():
+                if source_id in states:  # else it was registered just now, against what is current
+                    place_hold(self.state, connection, scope, contract_id, source_id, source_id,
+                               states[source_id].revision or f"{source_id}@{'0' * 16}", change_id=change_id,
+                               lineage=lineages[source_id], again=True)
 
     # -- helpers ---------------------------------------------------------
 
@@ -757,12 +783,15 @@ def watch(connection: sqlite3.Connection, scope: Scope, states: Iterable[SourceS
 
 def place_hold(
     state: Sidecar, connection: sqlite3.Connection, scope: Scope, contract_id: str, source_id: str,
-    via_id: str, required_revision: str, *, change_id: str, lineage: frozenset[str],
+    via_id: str, required_revision: str, *, change_id: str, lineage: frozenset[str], again: bool = False,
 ) -> bool:
     """Open a hold unless the contract already has, or has resolved, this exact change.
 
     Only the most recent hold on the source counts, so a source that returns
     to an earlier revision is held again. A newer hold replaces an open one.
+
+    ``again`` is for a change that is not in the source: it holds a revision that
+    was resolved before as well, unless a hold is open or this change had its own.
     """
     now = state.clock.now()
     marks = ",".join("?" * len(lineage))
@@ -770,9 +799,11 @@ def place_hold(
              f" AND source_id IN ({marks})")
     key = (*scope.key, contract_id, *sorted(lineage))
     latest = connection.execute(
-        f"SELECT status, required_revision FROM holds WHERE {where} ORDER BY rowid DESC LIMIT 1", key
+        f"SELECT status, required_revision, change_id FROM holds WHERE {where} ORDER BY rowid DESC LIMIT 1", key
     ).fetchone()
-    if latest is not None and latest["required_revision"] == required_revision:
+    if latest is not None and (
+            latest["status"] == "open" or latest["change_id"] == change_id if again
+            else latest["required_revision"] == required_revision):
         return False
     hold_id = f"hld_{uuid4().hex}"
     connection.execute(

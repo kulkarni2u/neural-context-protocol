@@ -192,7 +192,8 @@ class Sidecar:
                 after = position(connection)
                 if after != before and (reserve is not None or enrolment is not None):
                     if self.witness is None:
-                        raise StateError("this sidecar has a witness; open it together with its store")
+                        raise StateError("this sidecar has a witness; open it together with its store"
+                                         " (witness=, or --project on the command line)")
                     reservation = Reservation(self.witness, before, after)
                     if reserve is None:
                         assert enrolment is not None

@@ -11,6 +11,7 @@ from ncp.integration.analysis import analyze, analyze_async
 from ncp.integration.binding import bind_sidecar, store_identity
 from ncp.integration.findings import Finding, Findings
 from ncp.integration.reads import ProtectedStore, ReadInterrupted, RevalidationRequired
+from ncp.integration.recovery import RecoveryLimits, enrol, reopen, witness_status
 from ncp.integration.service import KnowledgeService
 from ncp.integration.visibility import (
     AsyncReadGuard, AsyncVisibility, Boundary, ReadGuard, Resolution, TaskValidation, Visibility,
@@ -20,6 +21,7 @@ from ncp.integration.visibility import (
 __all__ = [
     "AsyncReadGuard", "AsyncVisibility", "Boundary", "Finding", "Findings", "KnowledgeService",
     "ProtectedStore", "ReadGuard",
-    "ReadInterrupted", "Resolution", "RevalidationRequired", "TaskValidation", "Visibility",
-    "VisibilityUnavailable", "VisibleRecord", "analyze", "analyze_async", "bind_sidecar", "store_identity",
+    "ReadInterrupted", "RecoveryLimits", "Resolution", "RevalidationRequired", "TaskValidation", "Visibility",
+    "VisibilityUnavailable", "VisibleRecord", "analyze", "analyze_async", "bind_sidecar", "enrol",
+    "reopen", "store_identity", "witness_status",
 ]

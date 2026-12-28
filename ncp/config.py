@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, get_args
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ncp.ontology.policy import OntologyConfig
 
@@ -424,6 +424,9 @@ class KnowledgeConfig(BaseModel):
     ``"none"`` to confirm that no principal has one. ``principal`` is who a
     caller without an authenticated identity (stdio, CLI) reads as.
     ``strict_checks`` goes back to the slower checks of a running answer.
+    ``witness`` is where the record of how far the sidecar has got is kept:
+    ``"store"``, or a file, relative to the project. A file is needed before the
+    first read, so set it together with ``ncp knowledge witness --create``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -434,6 +437,7 @@ class KnowledgeConfig(BaseModel):
     principal: str | None = None
     access_policy: str | None = None
     strict_checks: bool = False
+    witness: str = Field(default="store", min_length=1)
 
     @model_validator(mode="after")
     def _complete(self) -> KnowledgeConfig:

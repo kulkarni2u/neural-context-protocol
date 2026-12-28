@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -22,9 +23,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from ncp.config import NCPConfig
 from ncp.consistency.access import Scope
 from ncp.consistency.errors import StateError
-from ncp.consistency.state import _check_file, _create_file, digest, dumps
+from ncp.consistency.state import _check_file, _create_file, _sync_directory, digest, dumps
 
 logger = logging.getLogger(__name__)
 
@@ -169,15 +171,24 @@ class FileWitness:
         self.location = digest("file", os.path.realpath(self.path))
 
     def create(self) -> FileWitness:
-        """Make the file. Nothing else does: a new, empty one would hide that the old one is gone."""
+        """Make the file. Nothing else does: a new, empty one would hide that the old one is gone.
+
+        It appears complete or not at all, so a creation that was killed can be repeated.
+        """
         with _surfaced():
-            _create_file(self.path)
+            if os.path.lexists(self.path):
+                raise StateError(f"{self.path} already exists")
+            working = FileWitness(self.path.with_name(f".witness-{secrets.token_hex(16)}.tmp"))
+            _create_file(working.path)
             try:
-                with self._connection() as connection:
+                with working._connection() as connection:
                     connection.execute("CREATE TABLE witness (project TEXT PRIMARY KEY, record TEXT NOT NULL)")
-            except BaseException:
-                self.path.unlink(missing_ok=True)
-                raise
+                os.link(working.path, self.path)
+            except FileExistsError as exc:
+                raise StateError(f"{self.path} already exists") from exc
+            finally:
+                working.path.unlink(missing_ok=True)
+            _sync_directory(self.path.parent)
         return self
 
     def read(self, project: str) -> str | None:
@@ -205,6 +216,12 @@ class FileWitness:
             yield connection
         finally:
             connection.close()
+
+
+def configured_witness(config: NCPConfig, store: Any) -> Witness:
+    """What ``[knowledge] witness`` names: the store, or a file, relative to the project."""
+    where = config.knowledge.witness
+    return StoreWitness(store) if where == "store" else FileWitness(config.project_root / where)
 
 
 # -- comparing the two -----------------------------------------------------
@@ -252,6 +269,13 @@ def read_record(witness: Witness, project: str) -> tuple[str | None, Record | No
     """The record as it is stored, which is what ``advance`` compares with, and what it says."""
     raw = witness.read(project)
     return raw, None if raw is None else Record.from_json(raw)
+
+
+def find_record(witness: Witness, project: str) -> tuple[str | None, Record | None]:
+    """:func:`read_record` for a reviewer's commands, where a file that is gone is a missing record and no error."""
+    if isinstance(witness, FileWitness) and not os.path.lexists(witness.path):
+        return None, None
+    return read_record(witness, project)
 
 
 # -- one write -------------------------------------------------------------

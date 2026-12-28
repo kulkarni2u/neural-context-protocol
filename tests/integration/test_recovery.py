@@ -1,0 +1,1217 @@
+"""Phase 4.5: a reviewer enrols a sidecar with a witness, and reopens it after a restore.
+
+``_scene`` is one project whose sidecar goes on after a backup: a hold is placed, a
+source changes, another one changes and is changed back. ``_replace`` puts the
+backup in its place. Every read that has to be a fresh one is made by a new
+process, and so is every run that is killed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+from click.testing import CliRunner
+
+import ncp.api as api
+from ncp.cli import main as cli
+from ncp.config import load_config
+from ncp.consistency import (
+    Assumption, AsyncConsistency, FileWitness, ManualClock, Sidecar, StoreWitness, WalkLimits,
+)
+from ncp.consistency.__main__ import main as operator_cli
+from ncp.consistency.errors import (
+    AccessDenied, ConsistencyError, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, StateError,
+    TransitionRefused,
+)
+from ncp.consistency.sources import AsyncStoreBridge
+from ncp.consistency.witness import configured_witness, read_enrolment, read_record, recovery_pending
+from ncp.integration import (
+    KnowledgeService, RecoveryLimits, RevalidationRequired, VisibilityUnavailable, enrol, recovery, reopen, service,
+    witness_status,
+)
+from ncp.integration.binding import expected_binding
+
+from test_interfaces import UNAVAILABLE, Server, _configure
+from test_reads import Provider, _agent, _config, _context, _drain, _read
+from test_visibility import PIPE, _bind, _call, _visibility
+from test_witness import _child, _lost
+
+HELD_LATER = "claim"  # on hold in the newest sidecar only
+HELD_BEFORE = "old"
+TASK = "plan"  # rests on ``basis``, which is changed and changed back
+OTHER = "size"  # rests on ``other``, which stays changed
+STATED = {"reason": "went through the incident log", "holds": [(PIPE, HELD_LATER)]}
+
+
+# -- one project ------------------------------------------------------------------
+
+
+@dataclass
+class Scene:
+    d: Any
+    kind: str
+    config: Any
+    file: Path | None = None
+    # Backups of the sidecar from before and after the enrolment.
+    legacy: Path = Path()
+    enrolled: Path = Path()
+
+    async def call(self, function: Any, name: str = "rita", **options: Any) -> dict[str, Any]:
+        """``enrol``, ``reopen`` or ``witness_status`` as somebody, where an async-native store can be used."""
+        return await anyio.to_thread.run_sync(partial(
+            function, self.config, self.d.store, principal=name, **{
+                "pipeline_id": PIPE, "directory": self.d.directory, "clock": self.d.clock, **options}))
+
+    async def refused(self, error: type[ConsistencyError], function: Any = reopen, **options: Any) -> ConsistencyError:
+        before = self.d.state.path.read_bytes(), await self.record()
+        with pytest.raises(error) as caught:
+            await self.call(function, **options)
+        assert (self.d.state.path.read_bytes(), await self.record()) == before, "a refusal changes nothing"
+        return caught.value
+
+    async def act(self, name: str, method: str, *args: Any, pipeline: str = PIPE, **kwargs: Any) -> Any:
+        store = AsyncStoreBridge(self.d.store) if self.d.is_async else self.d.store
+        guarded: Any = await AsyncConsistency.open(
+            self.d.state.path, store=self.d.store, directory=self.d.directory, clock=self.d.clock,
+            scope=self.d.scope(name, pipeline), witness=configured_witness(self.config, store))
+        return await getattr(guarded, method)(*args, **kwargs)
+
+    async def read(self) -> dict[str, Any]:
+        """What a new process may read."""
+        return await _child(self.d, self.kind, "read", file=str(self.file) if self.file else None)
+
+    async def paused(self) -> bool:
+        found = await self.read()
+        assert (found[HELD_LATER] == "refused") is (found[TASK] == "refused")
+        return found[TASK] == "refused"
+
+    async def record(self) -> str | None:
+        if self.file is not None:
+            return FileWitness(self.file).read(self.project) if self.file.exists() else None
+        return await self.d.raw("get_sidecar_witness", self.project)
+
+    @property
+    def project(self) -> str:
+        return expected_binding(self.d.store, self.config.project_root)["project"]
+
+    async def proof(self, incident: str, chunk_id: str = "proof", **fields: Any) -> str:
+        return await self.d.write(chunk_id, f"looked into it, {chunk_id}",
+                                  **{"written_by": "rita", "source_refs": [incident], **fields})
+
+    async def incident(self) -> str:
+        return (await self.call(reopen, dry_run=True))["incident"]
+
+    async def close(self, proof: str = "proof", **options: Any) -> dict[str, Any]:
+        """Evidence and a run that closes the recovery."""
+        await self.proof(await self.incident(), proof)
+        report = await self.call(reopen, **{**STATED, "evidence_ids": [proof], **options})
+        assert report["closed"], report
+        return report
+
+    def rows(self, sql: str, *values: Any) -> list[tuple[Any, ...]]:
+        with Sidecar(self.d.state.path, read_only=True).read() as connection:
+            return [tuple(row) for row in connection.execute(sql, values)]
+
+    def recoveries(self) -> list[tuple[str, dict[str, Any]]]:
+        return [(action, json.loads(detail)) for action, detail in self.rows(
+            "SELECT action, detail_json FROM audit WHERE entity_kind='sidecar_recovery' ORDER BY seq")]
+
+
+def _setup(d: Any, where: str) -> tuple[Any, Path | None]:
+    file = d.project.parent / f"{d.project.name}-witness.db" if where == "file" else None
+    extra = "" if file is None else f'\nwitness = "{file}"'
+    return _configure(d, knowledge='access_policy = "none"' + extra), file
+
+
+async def _scene(d: Any, kind: str = "sqlite", where: str = "store", *, enrolled: bool = True) -> Scene:
+    config, file = _setup(d, where)
+    scene = Scene(d, kind, config, file)
+    _bind(d)
+    await d.write(HELD_LATER, "kafka partitions are SECRET 250")
+    await d.write(HELD_BEFORE, "kafka partitions were OUTDATED 100")
+    await d.write("open", "kafka partitions need OPENLY known brokers")
+    await d.write("basis", "lag is 7")
+    await d.write("other", "disk is 7")
+    await scene.act("rita", "transition", HELD_BEFORE, 0, "measured wrong", to="quarantined")
+    first = await scene.act("alice", "register", TASK, [Assumption("lag", "basis")], d.clock.now() + 3600)
+    await scene.act("bob", "register", OTHER, [Assumption("disk", "other")], d.clock.now() + 3600)
+    scene.legacy = d.state.backup(d.project / "legacy.db")
+    if enrolled:
+        assert (await scene.call(enrol))["changed"]
+    scene.enrolled = d.state.backup(d.project / "enrolled.db")
+    await scene.act("rita", "transition", HELD_LATER, 0, "measured wrong", to="quarantined")
+    await d.write("basis", "lag is 9")
+    assert (await scene.act("alice", "validate", first.contract_id, 1)).status.value == "STALE"
+    await d.write("basis", "lag is 7")
+    await d.write("other", "disk is 9")
+    return scene
+
+
+def _replace(scene: Scene, backup: Path, how: str = "copy") -> None:
+    """The backup in the place of the sidecar: restored as documented, or copied by hand."""
+    if how == "restore":
+        backup = Sidecar.restore(backup, backup.with_suffix(".restored")).path
+    else:
+        backup = Path(shutil.copy(backup, backup.with_suffix(".copy")))
+    os.replace(backup, scene.d.state.path)
+
+
+def _outcome(scene: Scene) -> dict[str, Any]:
+    """What is left of a recovery: everything but numbers, times and random ids."""
+    action, closed = scene.recoveries()[-1]
+    incident = closed.pop("incident")
+    return {
+        "last": action, "closed": closed,
+        "holds": sorted((task, source, "incident" if change == incident else change.partition(":")[0], status)
+                        for task, source, change, status in scene.rows(
+                            "SELECT c.task, h.source_id, h.change_id, h.status FROM holds h JOIN contracts c"
+                            " ON c.contract_id=h.contract_id")),
+        "items": scene.rows("SELECT item_id, state FROM quarantines ORDER BY 1"),
+        "incomplete": scene.rows("SELECT 1 FROM impacts WHERE status='incomplete'"),
+    }
+
+
+UNDISTURBED = {
+    "last": "recovery_closed",
+    "closed": {"holds_placed": [[PIPE, HELD_LATER]], "drift": 1, "contracts_held": 2},
+    "holds": [(TASK, "basis", "incident", "open"), (OTHER, "other", "poll", "open")],
+    "items": [(HELD_LATER, "quarantined"), (HELD_BEFORE, "quarantined")], "incomplete": [],
+}
+
+
+# -- another process ---------------------------------------------------------------
+
+
+def _start(scene: Scene, action: str, kill: Any = None, **options: Any) -> subprocess.Popen[str]:
+    spec = {"kind": scene.kind, "project": str(scene.d.project), "action": action, "kill": kill,
+            "options": {"pipeline_id": PIPE, "principal": "rita", **options}}
+    return subprocess.Popen(
+        [sys.executable, "-c", "import sys, test_recovery; test_recovery.child(sys.argv[1])", json.dumps(spec)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)})
+
+
+def _finish(process: subprocess.Popen[str]) -> dict[str, Any]:
+    out, err = process.communicate(timeout=120)
+    assert process.returncode in (0, 9), err
+    return {"killed": True} if process.returncode else json.loads(out.splitlines()[-1])
+
+
+async def _elsewhere(scene: Scene, action: str, kill: Any = None, **options: Any) -> dict[str, Any]:
+    return await anyio.to_thread.run_sync(lambda: _finish(_start(scene, action, kill, **options)))
+
+
+def child(text: str) -> None:
+    """Dies at ``kill``: ``["before" | "after", n]`` is around the n-th change of the witness, ``"link"`` after its file is made."""
+    spec = json.loads(text)
+    changes = [0]
+
+    def watched(real: Any) -> Any:
+        def advance(self: Any, project: str, old: str | None, new: Any) -> bool:
+            if project.startswith("refused:"):
+                return real(self, project, old, new)
+            changes[0] += 1
+            number = changes[0]
+            if spec["kill"] == ["before", number]:
+                os._exit(9)
+            done = real(self, project, old, new)
+            if spec["kill"] == ["after", number]:
+                os._exit(9)
+            return done
+        return advance
+
+    for witness in (StoreWitness, FileWitness):
+        setattr(witness, "advance", watched(witness.advance))
+    if spec["kill"] == "link":
+        link = os.link
+        setattr(os, "link", lambda *args: (link(*args), os._exit(9)))
+    config = load_config(cwd=spec["project"])
+
+    def run(store: Any) -> dict[str, Any]:
+        try:
+            found = getattr(recovery, spec["action"])(config, store, **spec["options"])
+        except ConsistencyError as exc:
+            found = {"error": exc.code}
+        return {**found, "changes": changes[0]}
+
+    if spec["kind"] != "pgvector-async":
+        from ncp.stores.factory import create_store
+
+        print(json.dumps(run(create_store(config))))
+        return
+    from ncp.stores.pgvector_async import AsyncPgvectorStore
+
+    async def main() -> None:
+        store = AsyncPgvectorStore(
+            config.pgvector_dsn, schema=config.pgvector_schema, table_prefix=config.pgvector_table_prefix,
+            redis_url=os.environ["NCP_REDIS_URL"], redis_stream=f"ncp:int:{config.pgvector_schema}", config=config)
+        await store.open()
+        try:
+            print(json.dumps(await anyio.to_thread.run_sync(run, store)))
+        finally:
+            await store.close()
+
+    anyio.run(main)
+
+
+# -- enrolling ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_enrolling_is_a_decision_of_a_reviewer_made_once(deployment, kind, where) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            config, file = _setup(d, where)
+            scene = Scene(d, kind, config, file)
+            with pytest.raises(StateError, match="ncp knowledge bind"):
+                await scene.call(enrol)
+            _bind(d)
+            assert file is None or not file.exists()
+            for who, options in (("alice", {}), ("nobody", {}), ("rita", {"pipeline_id": "elsewhere"})):
+                await scene.refused(AccessDenied, enrol, name=who, **options)
+                await scene.refused(AccessDenied, witness_status, name=who, **options)
+            before = await scene.call(witness_status)
+            assert (before["enrolled"], before["ok"], before["witness"]) == (False, where == "store", where)
+            assert before["standing"] == ("legacy" if where == "store" else "witness_missing")
+            assert file is None or not file.exists(), "looking makes nothing"
+
+            done = await scene.call(enrol)
+            assert (done["changed"], done["enrolled"], done["ok"], done["standing"]) == (True, True, True, "confirmed")
+            content, record = d.state.path.read_bytes(), await scene.record()
+            assert (await scene.call(enrol))["changed"] is False
+            assert await scene.call(witness_status) == {k: v for k, v in done.items() if k != "changed"}
+            assert (d.state.path.read_bytes(), await scene.record()) == (content, record)
+            assert not await scene.paused()
+            with d.state.read() as connection:
+                enrolment = read_enrolment(connection)
+            assert enrolment is not None and enrolment.project == scene.project
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("breaks", ["older", "lost", "legacy", "pending"])
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_enrolling_never_repairs(deployment, where, breaks) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where=where)
+            if breaks == "lost":
+                scene.file.unlink() if scene.file else _lost(d, None, "")
+            else:
+                _replace(scene, scene.legacy if breaks == "legacy" else scene.enrolled,
+                         "restore" if breaks == "pending" else "copy")
+            assert "ncp knowledge reopen" in str(await scene.refused(TransitionRefused, enrol))
+            assert scene.file is None or scene.file.exists() is (breaks != "lost")
+            found = await scene.call(witness_status)
+            assert not found["ok"] and found["standing"] == {
+                "older": "older_copy", "lost": "witness_missing", "legacy": "enrolment_missing",
+                "pending": "older_copy"}[breaks]
+            assert (found["recovery"] is not None) is (breaks == "pending")
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_enrolling_does_not_replace_the_review_of_a_restored_sidecar(deployment, enrolled) -> None:
+    """Here sidecar and witness agree, or there is no witness yet; only the open recovery is in the way."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, enrolled=enrolled)
+            _replace(scene, scene.enrolled, "restore")
+            if enrolled:
+                proof = await scene.proof(await scene.incident())
+                await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            assert (await scene.call(witness_status))["standing"] == ("confirmed" if enrolled else "legacy")
+            await scene.refused(TransitionRefused, enrol)
+            assert await scene.paused()
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("kill, standing", [
+    (["before", 1], "legacy"), (["after", 1], "enrolment_missing"), (["before", 2], "unconfirmed"),
+    (["after", 2], "confirmed"),
+], ids=["started", "reserved", "committed", "confirmed"])
+def test_an_enrolment_that_is_killed_is_complete_or_needs_a_review(deployment, kind, kill, standing) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=False)
+            assert await _elsewhere(scene, "enrol", kill) == {"killed": True}
+            assert (await scene.call(witness_status))["standing"] == standing
+            assert await scene.paused() is (standing == "enrolment_missing")
+            if standing != "enrolment_missing":
+                assert (await scene.call(enrol))["changed"] is (standing == "legacy")
+                return
+            await scene.refused(TransitionRefused, enrol)
+            await scene.close(holds=[], no_missing_holds=True)
+            assert (await scene.call(witness_status))["ok"] and not await scene.paused()
+
+    anyio.run(main)
+
+
+def test_a_witness_file_of_a_killed_enrolment_is_used_by_the_next_one(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where="file", enrolled=False)
+            assert await _elsewhere(scene, "enrol", "link") == {"killed": True}
+            assert await scene.paused()
+            assert (await scene.call(enrol))["changed"] and not await scene.paused()
+
+    anyio.run(main)
+
+
+def test_a_witness_file_appears_complete_or_not_at_all(tmp_path, monkeypatch) -> None:
+    witness, real = FileWitness(tmp_path / "w.db"), os.link
+
+    def fails(source: Any, target: Any) -> None:
+        assert not witness.path.exists() and FileWitness(source).read("p") is None, "it can be used as it is"
+        raise OSError(5, "no space")
+
+    monkeypatch.setattr(os, "link", fails)
+    with pytest.raises(StateError):
+        witness.create()
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(os, "link", real)
+    assert witness.create().read("p") is None and [p.name for p in tmp_path.iterdir()] == ["w.db"]
+
+
+# -- reopening ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how, backup, standing", [
+    ("restore", "legacy", "enrolment_missing"), ("restore", "enrolled", "older_copy"),
+    ("copy", "legacy", "enrolment_missing"), ("copy", "enrolled", "older_copy"),
+])
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_an_older_copy_is_reopened_with_nothing_forgotten(deployment, kind, where, how, backup, standing) -> None:
+    """B, C and E of the design, each up to a real answer. ``legacy`` is a copy from before the enrolment."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, where)
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+            newest = scene.rows("SELECT MAX(seq) FROM audit")[0][0]
+            _replace(scene, getattr(scene, backup), how)
+            assert await scene.paused()
+
+            content, record = d.state.path.read_bytes(), await scene.record()
+            report = await scene.call(reopen, dry_run=True)
+            assert (d.state.path.read_bytes(), await scene.record()) == (content, record), "a dry run changes nothing"
+            assert (report["closed"], report["dry_run"], report["standing"]) == (False, True, standing)
+            lacks = Sidecar(getattr(scene, backup), read_only=True)
+            with lacks.read() as connection:
+                first = connection.execute("SELECT MAX(seq) FROM audit").fetchone()[0] + 1
+            assert report["missing"] == {"from": first, "to": newest}
+            assert report["still_open"] == ["reason_missing", "evidence_rejected", "missing_holds_not_stated"]
+            assert report["incident"] in report["cite"]
+            (pipeline,) = report["scopes"]
+            assert (pipeline["held_items"], pipeline["active_contracts"], pipeline["open_holds"]) == ([HELD_BEFORE], 2, 0)
+            assert [note["standing"] for note in report["notes"]] == ([standing] if how == "copy" else [])
+
+            proof = await scene.proof(report["incident"])
+            waiting = await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            assert (waiting["closed"], waiting["still_open"]) == (False, ["missing_holds_not_stated"])
+            assert waiting["standing"] == "confirmed" and waiting["recovery"] is not None
+            assert waiting["incident"] == report["incident"] and waiting["missing"] == report["missing"]
+            assert await scene.paused(), "sidecar and witness agree again, but nobody has reviewed it"
+
+            done = await scene.call(reopen, evidence_ids=[proof], **STATED)
+            assert done["closed"] and done["still_open"] == [] and done["recovery"] is None
+            (pipeline,) = done["scopes"]
+            assert (pipeline["holds_placed"], pipeline["drifted"], pipeline["contracts_held"]) == (
+                [HELD_LATER], ["other"], 2)
+            assert _outcome(scene) == UNDISTURBED
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+            assert min(seq for (seq,) in scene.rows(
+                "SELECT seq FROM audit WHERE action='recovery_pending' AND detail_json LIKE '%incident%'")) > newest
+
+            await scene.refused(TransitionRefused, evidence_ids=[proof], **STATED)
+            assert (await scene.call(witness_status))["ok"]
+
+    anyio.run(main)
+
+
+def test_answers_after_reopening_need_fresh_evidence_for_every_task(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            running = _visibility(d).guard(d.scope())
+            await _call(d, running.resolve, ["open"])
+            _replace(scene, scene.enrolled)
+            ask = {"agent": _agent(), "turn": "kafka partitions", "config": _config(d)}
+            for guard in (running, None):  # A of the design: a process that has read the newer one, and one that has not
+                with pytest.raises(VisibilityUnavailable):
+                    await _read(d, api.get_context, agent=_agent(), query_text="kafka", config=_config(d), guard=guard)
+            pieces: list[str] = []
+            with pytest.raises(VisibilityUnavailable):
+                await _read(d, _drain, adapter=Provider(), out=pieces, **ask)
+            assert pieces == []
+
+            await scene.close()
+            context = await _context(d)
+            assert "OPENLY" in context and "SECRET" not in context and "OUTDATED" not in context
+            provider = Provider()
+            await _read(d, _drain, adapter=provider, out=pieces, **ask)
+            assert pieces and "SECRET" not in provider.contexts[0]
+            assert "open" in (await _call(d, running.resolve, ["open"])).records, "a running process goes on as well"
+            with pytest.raises(RevalidationRequired):
+                await _read(d, api.run, adapter=provider, task_id=TASK, **ask)
+
+            ((contract, revision),) = scene.rows("SELECT contract_id, revision FROM contracts WHERE task=?", TASK)
+            with pytest.raises(EvidenceRejected):
+                await scene.act("alice", "revalidate", contract, revision, ["proof"])
+            token = (await scene.act("alice", "source", "basis")).revision
+            fresh = await d.write("fresh", "lag measured again", source_refs=[token])
+            assert (await scene.act("alice", "revalidate", contract, revision, [fresh])).status.value == "VALID"
+            assert (await _read(d, api.run, adapter=provider, task_id=TASK, **ask)).content
+            assert scene.rows("SELECT count(*) FROM holds WHERE status='open'") == [(1,)], "bob's task has its own"
+
+    anyio.run(main)
+
+
+def test_a_restored_legacy_sidecar_is_reopened_without_a_witness(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=False)
+            _replace(scene, scene.legacy, "restore")
+            assert await scene.paused()
+            report = await scene.call(reopen, dry_run=True)
+            assert (report["standing"], report["missing"]) == ("legacy", {"from": None, "to": None})
+            proof = await scene.proof(report["incident"])
+            waiting = await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            assert waiting["still_open"] == ["missing_holds_not_stated"] and await scene.paused()
+            assert (await scene.call(reopen, evidence_ids=[proof], **STATED))["closed"]
+            assert _outcome(scene) == UNDISTURBED
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+            assert await scene.record() is None, "reopening enrols nobody"
+            assert (await scene.call(enrol))["changed"]
+
+    anyio.run(main)
+
+
+def test_without_lost_rows_nothing_has_to_be_stated(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, d.state.backup(d.project / "newest.db"), "restore")
+            report = await scene.call(reopen, dry_run=True)
+            assert (report["standing"], report["missing"]) == ("ahead", None)
+            await scene.close(holds=[])
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_restoring_again_is_another_incident(deployment, enrolled) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, enrolled=enrolled)
+            seen = set()
+            for _ in range(2):
+                _replace(scene, scene.enrolled, "restore")
+                seen.add(await scene.incident())
+            assert len(seen) == 2
+            proof = await scene.proof(await scene.incident())
+            waiting = await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            assert waiting["incident"] in seen and not waiting["closed"]
+            # Replaced again before it was closed: the evidence is about another file.
+            _replace(scene, scene.enrolled, "restore")
+            again = await scene.refused(EvidenceRejected, evidence_ids=[proof], **STATED)
+            assert again.report["incident"] not in seen
+            await scene.close("another")  # a chunk that is written again keeps its age
+
+    anyio.run(main)
+
+
+def test_a_backup_of_an_open_recovery_still_owes_its_holds(deployment) -> None:
+    """The rows that were missing then are not in the later backup either."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            first = await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            _replace(scene, d.state.backup(d.project / "open.db"), "restore")
+            report = await scene.call(reopen, dry_run=True)
+            assert report["standing"] == "ahead" and report["incident"] != first["incident"]
+            assert report["missing"] == first["missing"] and "missing_holds_not_stated" in report["still_open"]
+
+    anyio.run(main)
+
+
+def test_an_older_copy_with_an_open_recovery_is_another_incident(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            first = await scene.call(reopen, reason="looked", evidence_ids=[proof])
+            copy = d.state.backup(d.project / "open.db")
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            _replace(scene, copy)
+            refusal = await scene.refused(EvidenceRejected, evidence_ids=[proof], **STATED)
+            assert refusal.report["incident"] != first["incident"] and refusal.report["standing"] == "older_copy"
+            assert refusal.report["missing"]["from"] == first["missing"]["from"], "it owes the holds of both"
+            assert refusal.report["missing"]["to"] > first["missing"]["to"]
+
+    anyio.run(main)
+
+
+# -- a run that is killed ----------------------------------------------------------------
+
+
+STEPS = ("rebased", "held", "polled", "contracts", "closed")
+
+
+def test_reopening_has_the_steps_that_are_killed_below(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            found = await _elsewhere(scene, "reopen", evidence_ids=[proof], **STATED)
+            assert found["closed"] and found["changes"] == 2 * len(STEPS)
+            assert _outcome(scene) == UNDISTURBED
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("step", range(1, 6), ids=STEPS)
+@pytest.mark.parametrize("when", ["reserved", "committed", "confirmed"])
+def test_a_reopening_that_is_killed_can_be_repeated(deployment, when, step) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            await _killed(await _scene(d), when, step)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("when, step", [("reserved", 1), ("committed", 3), ("reserved", 5), ("committed", 5)])
+@pytest.mark.parametrize("backup", ["legacy", "enrolled"])
+def test_a_reopening_that_is_killed_can_be_repeated_on_every_backend(deployment, kind, backup, when, step) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _killed(await _scene(d, kind), when, step, backup)
+
+    anyio.run(main)
+
+
+async def _killed(scene: Scene, when: str, step: int, backup: str = "enrolled") -> None:
+    _replace(scene, getattr(scene, backup))
+    before = await scene.call(reopen, dry_run=True)
+    proof = await scene.proof(before["incident"])
+    kill = {"reserved": ["after", 2 * step - 1], "committed": ["before", 2 * step], "confirmed": ["after", 2 * step]}
+    assert await _elsewhere(scene, "reopen", kill[when], evidence_ids=[proof], **STATED) == {"killed": True}
+
+    closed = step == len(STEPS) and when != "reserved"
+    assert await scene.paused() is not closed
+    if closed:
+        await scene.refused(TransitionRefused, evidence_ids=[proof], **STATED)
+    else:
+        report = await scene.call(reopen, dry_run=True)
+        assert report["incident"] == before["incident"], "the same evidence counts"
+        assert report["missing"]["from"] <= before["missing"]["from"] < before["missing"]["to"] <= report["missing"]["to"]
+        assert (await scene.call(reopen, evidence_ids=[proof], **STATED))["closed"]
+    assert _outcome(scene) == UNDISTURBED
+    assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+
+
+# -- races --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backup", ["enrolled", "legacy"])
+def test_of_two_reviewers_exactly_one_closes(deployment, kind, backup) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            _replace(scene, getattr(scene, backup))
+            proof = await scene.proof(await scene.incident())
+            runs = [_start(scene, "reopen", evidence_ids=[proof], **STATED) for _ in range(3)]
+            found = [await anyio.to_thread.run_sync(_finish, run) for run in runs]
+            assert sum(run.get("closed", False) for run in found) == 1, found
+            assert [action for action, _ in scene.recoveries()].count("recovery_closed") == 1
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+            assert _outcome(scene) == UNDISTURBED
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("meanwhile", ["closed", "replaced"])
+def test_only_the_recovery_that_was_reviewed_is_closed(deployment, monkeypatch, meanwhile) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            given = {**STATED, "evidence_ids": [await scene.proof(await scene.incident())]}
+            real = recovery._reconcile
+
+            def reconcile(work: Any, *args: Any) -> Any:
+                monkeypatch.setattr(recovery, "_reconcile", real)
+                left = real(work, *args)
+                if meanwhile == "closed":
+                    assert reopen(scene.config, d.store, pipeline_id=PIPE, principal="rita", directory=d.directory,
+                                  clock=d.clock, **given)["closed"]
+                else:
+                    _replace(scene, scene.enrolled, "restore")
+                return left
+
+            monkeypatch.setattr(recovery, "_reconcile", reconcile)
+            with pytest.raises(TransitionRefused):
+                await scene.call(reopen, **given)
+            closed = [action for action, _ in scene.recoveries()].count("recovery_closed")
+            assert closed == (meanwhile == "closed") and await scene.paused() is (meanwhile == "replaced")
+
+    anyio.run(main)
+
+
+def test_enrolling_twice_at_once_enrols_once(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=False)
+            runs = [_start(scene, "enrol") for _ in range(3)]
+            found = [await anyio.to_thread.run_sync(_finish, run) for run in runs]
+            assert sorted(run["changed"] for run in found) == [False, False, True]
+            assert scene.rows("SELECT count(*) FROM audit WHERE action='witness_enrolled'") == [(1,)]
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+
+    anyio.run(main)
+
+
+def test_writers_go_on_during_a_recovery_and_are_not_lost(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            done: dict[str, Any] = {}
+
+            async def recover() -> None:
+                done.update(await scene.call(reopen, evidence_ids=[proof], **STATED))
+
+            await scene.call(reopen, reason="looked", evidence_ids=[proof])  # from here on they agree
+            async with anyio.create_task_group() as group:
+                group.start_soon(recover)
+                for n in range(8):
+                    group.start_soon(partial(scene.act, "alice", "record_signal", "open", "contradiction",
+                                             evidence_id=await d.write(f"doubt{n}", f"doubt {n}")))
+            assert done["closed"], done
+            assert scene.rows("SELECT count(*) FROM signals") == [(8,)]
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+
+    anyio.run(main)
+
+
+# -- what is refused ------------------------------------------------------------------------
+
+
+def test_whoever_is_not_entitled_learns_and_changes_nothing(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            _replace(scene, scene.enrolled)
+            incident = await scene.incident()
+            proof = await scene.proof(incident)
+            given = {**STATED, "evidence_ids": [proof]}
+            for who in ("alice", "nobody"):
+                for options in (given, {"dry_run": True}):
+                    refusal = await scene.refused(AccessDenied, name=who, **options)
+                    assert not hasattr(refusal, "report") and incident not in str(refusal)
+
+            refusal = await scene.refused(EvidenceRejected, **STATED)
+            assert refusal.report["incident"] == incident and refusal.report["closed"] is False
+            assert incident in refusal.report["cite"]
+            other = await scene.proof("sidecar@" + "0" * 16, "elsewhere")
+            await scene.refused(EvidenceRejected, **{**given, "evidence_ids": [other]})
+            guess = await scene.proof(incident, "guess", src="agent_inferred")
+            await scene.refused(EvidenceRejected, **{**given, "evidence_ids": [guess]})
+            await scene.refused(EvidenceUnavailable, **{**given, "evidence_ids": ["missing"]})
+            for reason in ("", "  ", "x" * 301):
+                assert (await scene.refused(InvalidInput, **{**given, "reason": reason})).report["still_open"] == [
+                    "reason_missing"]
+            await scene.refused(InvalidInput, no_missing_holds=True, **given)
+            refusal = await scene.refused(NotFound, **{**given, "holds": [(PIPE, "misspelled")]})
+            assert refusal.report["still_open"] == ["hold_not_possible"]
+            assert await scene.paused()
+            assert (await scene.call(reopen, **given))["closed"]
+
+    anyio.run(main)
+
+
+def test_held_or_older_evidence_does_not_count(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            later = ManualClock(time.time() + 3600)
+            restored = Sidecar.restore(scene.enrolled, d.project / "restored.db", clock=later)
+            os.replace(restored.path, d.state.path)
+            proof = await scene.proof(await scene.incident())
+            refusal = await scene.refused(EvidenceRejected, evidence_ids=[proof], **STATED)
+            assert "older" in str(refusal)
+
+            _replace(scene, scene.enrolled)
+            incident = await scene.incident()
+            assert HELD_BEFORE in (await scene.call(reopen, dry_run=True))["scopes"][0]["held_items"]
+            await scene.proof(incident, HELD_BEFORE, written_by="seed")
+            await scene.refused(EvidenceUnavailable, evidence_ids=[HELD_BEFORE], **STATED)
+            # Evidence that turns out to be one of the missing holds closes nothing.
+            proof = await scene.proof(incident)
+            report = await scene.call(reopen, reason="looked", evidence_ids=[proof], holds=[(PIPE, proof)])
+            assert (report["closed"], report["still_open"]) == (False, ["evidence_unavailable"])
+            assert await scene.paused()
+
+    anyio.run(main)
+
+
+def test_a_reviewer_of_one_pipeline_does_not_reopen_the_other(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            for name in ("rita", "alice"):
+                d.grant(name, reviewer=name == "rita", pipelines=(PIPE, "second"))
+            d.grant("rob", reviewer=True)
+            scene = await _scene(d, kind)
+            await d.write("theirs", "text of the other pipeline", pipeline_id="second")
+            await scene.act("alice", "register", "t", [Assumption("k", "theirs")], d.clock.now() + 3600, pipeline="second")
+            _replace(scene, d.state.backup(d.project / "both.db"), "restore")
+            given = {**STATED, "evidence_ids": [await scene.proof(await scene.incident())]}
+
+            refusal = await scene.refused(AccessDenied, name="rob", **given)
+            assert "1 of the 2 pipelines" in str(refusal) and "second" not in str(refusal)
+            report = await scene.call(reopen, **{**given, "holds": [(PIPE, HELD_LATER), ("second", "theirs")]})
+            assert report["closed"] and [s["pipeline"] for s in report["scopes"]] == [PIPE, "second"]
+            assert [s["holds_placed"] for s in report["scopes"]] == [[], ["theirs"]], "claim was on hold already"
+            assert [s["contracts_held"] for s in report["scopes"]] == [1, 1], "alice's first task had an open hold"
+
+            # A pipeline that only --hold names is one more the reviewer has to answer for.
+            _replace(scene, scene.enrolled)
+            await scene.refused(AccessDenied, name="rob", holds=[("second", "theirs")], dry_run=True)
+
+    anyio.run(main)
+
+
+def test_a_new_pipeline_during_the_run_is_not_reopened_unseen(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            d.grant("alice", pipelines=(PIPE, "second"))
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            proof = await scene.proof(await scene.incident())
+            await d.write("theirs", "text of the other pipeline", pipeline_id="second")
+            real = recovery._reconcile
+
+            def meanwhile(work: Any, *args: Any) -> Any:
+                work.guarded(d.scope("alice", "second")).register("t", [Assumption("k", "theirs")], d.clock.now() + 60)
+                return real(work, *args)
+
+            monkeypatch.setattr(recovery, "_reconcile", meanwhile)
+            report = await scene.call(reopen, evidence_ids=[proof], **STATED)
+            assert (report["closed"], report["still_open"]) == (False, ["new_pipeline"]) and await scene.paused()
+
+    anyio.run(main)
+
+
+def test_the_sidecar_of_another_project_is_refused_whatever_is_said(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            raw, record = read_record(StoreWitness(d.store), scene.project)
+            assert d.store.swap_sidecar_witness(scene.project, raw, raw.replace(record.sidecar_id, "sc_other"))
+            for options in ({"dry_run": True}, {**STATED, "recreate_witness": True, "evidence_ids": ["open"]}):
+                refusal = await scene.refused(TransitionRefused, **options)
+                assert "restore the right file" in str(refusal) and refusal.report["standing"] == "wrong_identity"
+
+    anyio.run(main)
+
+
+def test_a_missing_or_new_sidecar_is_not_something_to_reopen(deployment) -> None:
+    """C of the design: an empty file would report that nothing was ever held."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            d.state.path.unlink()
+            assert await scene.paused()
+            for function in (reopen, enrol, witness_status):
+                with pytest.raises(StateError):
+                    await scene.call(function, **({"dry_run": True} if function is reopen else {}))
+            assert not d.state.path.exists()
+            Sidecar(d.state.path)
+            assert await scene.paused()
+            await scene.refused(StateError, evidence_ids=["open"], **STATED)
+            await scene.refused(StateError, enrol)
+
+    anyio.run(main)
+
+
+def test_nothing_to_reopen_and_a_change_nobody_ingested(deployment, kind) -> None:
+    """D of the design: the crash was between the store and the sidecar, so nothing is restored and nothing pauses."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind)
+            await scene.refused(TransitionRefused, dry_run=True)
+            await scene.refused(TransitionRefused, evidence_ids=["open"], **STATED)
+            guard = _visibility(d).guard(d.scope("bob"))
+            assert (await _call(d, guard.validate, OTHER)).status.value == "STALE", "the source is read again"
+
+    anyio.run(main)
+
+
+# -- what cannot be finished stays paused ---------------------------------------------------
+
+
+def test_an_unfinished_walk_or_poll_keeps_it_open_and_the_next_run_goes_on(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            for n in range(6):  # a chain that rests on the changed source
+                await d.write(f"n{n}", f"step {n}")
+                await d.edge(f"n{n}", f"n{n - 1}" if n else "other")
+            _replace(scene, scene.enrolled)
+            given = {**STATED, "evidence_ids": [await scene.proof(await scene.incident())]}
+            small = RecoveryLimits(walk=WalkLimits(max_nodes=1, max_depth=1), walk_passes=2)
+            report = await scene.call(reopen, limits=small, **given)
+            assert (report["closed"], report["still_open"]) == (False, ["impact_incomplete"])
+            assert report["scopes"][0]["incomplete_walks"] == 1 and await scene.paused()
+            assert (await scene.call(reopen, **given))["closed"]
+            assert _outcome(scene) == UNDISTURBED
+
+    anyio.run(main)
+
+
+def test_sources_that_were_not_looked_at_keep_it_open(deployment, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled)
+            given = {**STATED, "evidence_ids": [await scene.proof(await scene.incident())]}
+            monkeypatch.setattr(recovery, "_PAGE", 1)
+            report = await scene.call(reopen, limits=RecoveryLimits(max_sources=1), **given)
+            assert (report["closed"], report["still_open"]) == (False, ["sources_unchecked"]) and await scene.paused()
+            assert report["scopes"][0]["drifted"] == []
+            report = await scene.call(reopen, **given)
+            assert report["closed"] and report["scopes"][0]["drifted"] == ["other"]
+
+    anyio.run(main)
+
+
+# -- a witness that is gone or somewhere else --------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_a_lost_witness_is_started_again_only_on_request(deployment, kind, where) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, where)
+            before = json.loads(await scene.record())["sidecar_id"]
+            scene.file.unlink() if scene.file else await anyio.to_thread.run_sync(_lost, d, None, "")
+            assert await scene.paused()
+            incident = await scene.incident()
+            given = {"reason": "looked", "evidence_ids": [await scene.proof(incident)]}
+            refusal = await scene.refused(TransitionRefused, no_missing_holds=True, **given)
+            assert "--recreate-witness" in str(refusal) and refusal.report["still_open"] == ["witness_missing"]
+            assert scene.file is None or not scene.file.exists()
+
+            again = {**given, "recreate_witness": True}
+            kill = ["after", 1]
+            assert await _elsewhere(scene, "reopen", kill, no_missing_holds=True, **again) == {"killed": True}
+            assert await scene.paused() and await scene.incident() == incident
+            report = await scene.call(reopen, **again)
+            assert report["still_open"] == ["missing_holds_not_stated"] and report["missing"]["from"] is None
+            assert (await scene.call(reopen, no_missing_holds=True, **again))["closed"]
+            assert json.loads(await scene.record())["sidecar_id"] == before
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+
+    anyio.run(main)
+
+
+def test_the_witness_moves_from_the_store_to_a_file_and_back(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            for n, where in enumerate(("file", "store")):
+                scene.config, scene.file = _setup(d, where)
+                assert await scene.paused()
+                found = await scene.call(witness_status)
+                # The store still has the record from before, which says nothing about this file any more.
+                assert found["standing"] == ("witness_missing" if where == "file" else "wrong_identity")
+                proof = await scene.proof(await scene.incident(), f"proof{n}")
+                given = {"reason": "moved", "evidence_ids": [proof], "no_missing_holds": True}
+                await scene.refused(TransitionRefused, **given)
+                assert (await scene.call(reopen, recreate_witness=True, **given))["closed"]
+                assert not await scene.paused()
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("where", ["store", "inside", "outside"])
+def test_a_moved_project_pauses_until_it_is_reopened(deployment, tmp_path, where) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            old = d.project
+            scene = await _scene(d, where="file" if where == "outside" else "store", enrolled=where != "inside")
+            if where == "inside":  # a witness file that moves with the project
+                scene.config = _configure(d, knowledge='access_policy = "none"\nwitness = "witness.db"')
+                await scene.call(enrol)
+            new = tmp_path / "moved"
+            shutil.move(old, new)
+            d.project, d.state = new, Sidecar(new / "state.db", clock=d.clock)
+            d.store = type(d.store)(new / "ncp.db")
+            scene.config = (_setup(d, "store")[0] if where == "store" else _configure(
+                d, knowledge=f'access_policy = "none"\nwitness = "{scene.file or "witness.db"}"'))
+            scene.file = new / "witness.db" if where == "inside" else scene.file
+            assert await scene.paused()
+            await scene.refused(StateError, evidence_ids=["open"], **STATED)
+            bind = partial(service.bind, scene.config, d.store, pipeline_id=PIPE, principal="rita")
+            with pytest.raises(TransitionRefused):
+                bind()
+            assert bind(replace=True) and not bind()
+
+            found = await scene.call(witness_status)
+            assert (found["standing"], found["ok"]) == ("witness_missing", False) and await scene.paused()
+            before = d.state.path.read_bytes()
+            with pytest.raises(StateError):  # not against the record of the old place either
+                await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            assert d.state.path.read_bytes() == before
+
+            await scene.close(recreate_witness=True, holds=[], no_missing_holds=True)
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            assert (await scene.call(witness_status))["standing"] == "confirmed"
+            with d.state.read() as connection:
+                assert read_enrolment(connection).project == scene.project
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("behind", [False, True])
+def test_a_moved_store_is_bound_whether_or_not_the_sidecar_is_in_step(deployment, behind) -> None:
+    """With both restored on a new machine, nobody could reopen the sidecar if it could not be bound first."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            if behind:
+                _replace(scene, scene.enrolled, "restore")
+            with sqlite3.connect(d.store.path) as source, sqlite3.connect(d.project / "moved.db") as target:
+                source.backup(target)
+            d.store = type(d.store)(d.project / "moved.db")
+            scene.config = _setup(d, "store")[0]
+            assert await scene.paused()
+            assert service.bind(scene.config, d.store, pipeline_id=PIPE, principal="rita", replace=True)
+            assert await scene.paused() is behind
+            if behind:
+                report = await scene.close()
+                assert report["missing"]["from"] and _outcome(scene) == UNDISTURBED
+            assert await scene.read() == {HELD_LATER: False, TASK: "STALE"}
+
+    anyio.run(main)
+
+
+# -- limits, asserted as they are ------------------------------------------------------------------
+
+
+def _snapshot_store(d: Any, name: str) -> Path:
+    with sqlite3.connect(d.store.path) as source, sqlite3.connect(d.project / name) as target:
+        source.backup(target)
+    return d.project / name
+
+
+def _restore_store(d: Any, copy: Path) -> None:
+    with sqlite3.connect(copy) as source, sqlite3.connect(d.store.path) as target:
+        source.backup(target)
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_control_store_and_sidecar_restored_to_one_moment(deployment, where) -> None:
+    """G: only a witness that is not restored with them can tell."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where=where, enrolled=False)
+            await scene.call(enrol)
+            await d.write("basis", "lag is 7, as it was thought to be")
+            sidecar, store = d.state.backup(d.project / "g.db"), _snapshot_store(d, "g-store.db")
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            _replace(scene, sidecar)
+            _restore_store(d, store)
+            if where == "file":
+                assert await scene.paused()
+                assert (await scene.call(witness_status))["standing"] == "older_copy"
+                return
+            assert not await scene.paused()
+            assert (await scene.call(witness_status))["ok"]
+            seen = await _call(d, _visibility(d).resolve, d.scope(), ["open"])
+            assert "open" in seen.records, "NOT DETECTED: it was on hold"
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_control_only_the_store_was_restored(deployment, where) -> None:
+    """F: the sidecar is newer than a witness in that store. With a witness elsewhere nothing looks wrong."""
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where=where)
+            store = _snapshot_store(d, "f-store.db")
+            await d.write("open", "kafka partitions CORRECTED")
+            await scene.act("rita", "transition", "other", 0, "measured wrong", to="quarantined")
+            _restore_store(d, store)
+            if where == "file":
+                assert not await scene.paused()
+                guard = _visibility(d, witness=FileWitness(scene.file)).guard(d.scope())
+                context = await _read(d, api.get_context, agent=_agent(), query_text="kafka", config=_config(d),
+                                      k=4, diversity_limit=9, guard=guard)
+                assert "OPENLY" in context, "NOT DETECTED: the text from before the correction"
+                assert "SECRET" not in context
+                return
+            assert await scene.paused()
+            report = await scene.call(reopen, dry_run=True)
+            assert (report["standing"], report["missing"]) == ("ahead", None), "the sidecar itself lacks nothing"
+            await scene.close(holds=[])
+            assert not await scene.paused()
+
+    anyio.run(main)
+
+
+# -- the other interfaces -----------------------------------------------------------------------------
+
+
+def _json(d: Any, *args: str, group: Any = cli) -> tuple[int, Any]:
+    result = CliRunner().invoke(group, list(args))
+    try:
+        return result.exit_code, json.loads(result.stdout)
+    except ValueError:
+        return result.exit_code, result.output
+
+
+def test_the_command_line_from_enrolment_to_reopening(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            scene = await _scene(d, kind, enrolled=False)
+            where = ("--cwd", str(d.project), "--pipeline", PIPE, "--principal")
+
+            async def run(command: str, *args: str, name: str = "rita") -> tuple[int, Any]:
+                return await anyio.to_thread.run_sync(partial(_json, d, "knowledge", command, *where, name, *args))
+
+            code, out = await run("witness")
+            assert (code, out["standing"], out["enrolled"]) == (0, "legacy", False)
+            code, out = await run("witness", "--create", name="alice")
+            assert (code, out["error"]) == (2, "access_denied")
+            code, out = await run("witness", "--create")
+            assert (code, out["changed"], out["standing"]) == (0, True, "confirmed")
+            code, out = await run("reopen", "--dry-run")
+            assert (code, out["error"], out["closed"]) == (2, "transition_refused", False)
+            backup = d.state.backup(d.project / "cli.db")
+            await scene.act("rita", "transition", "open", 0, "measured wrong", to="quarantined")
+            _replace(scene, backup, "restore")
+
+            server = Server(d)
+            assert await server("ncp_knowledge_status", pipeline_id=PIPE) == UNAVAILABLE
+            assert await run("status") == (1, UNAVAILABLE)
+            code, out = await run("witness")
+            assert (code, out["ok"], out["recovery"]["reason"]) == (1, False, "restored from a backup")
+            code, dry = await run("reopen", "--dry-run")
+            assert code == 1 and dry["still_open"][0] == "reason_missing" and dry["closed"] is False
+            code, out = await run("reopen", "--dry-run", name="alice")
+            assert code == 2 and set(out) == {"error", "message"}
+            code, out = await run("reopen", "--reason", "looked")
+            assert (code, out["error"], out["incident"]) == (2, "evidence_rejected", dry["incident"])
+            proof = await scene.proof(dry["incident"])
+            given = ("--reason", "looked", "--evidence", proof)
+            code, out = await run("reopen", *given)
+            assert (code, out["still_open"]) == (1, ["missing_holds_not_stated"])
+            code, out = await run("reopen", *given, "--no-missing-holds", "--hold", PIPE, "open")
+            assert (code, out["error"]) == (2, "invalid_input")
+            code, out = await run("reopen", *given, "--hold", PIPE, "open")
+            assert (code, out["closed"], out["scopes"][0]["holds_placed"]) == (0, True, ["open"])
+            code, out = await run("reopen", *given, "--hold", PIPE, "open")
+            assert (code, out["error"], out["message"]) == (2, "transition_refused", "nothing to reopen")
+            assert (await server("ncp_knowledge_status", pipeline_id=PIPE))["available"]
+
+    anyio.run(main)
+
+
+def test_help_and_switched_off_projects(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            for command, options in (("witness", ("--create",)), ("reopen", (
+                    "--reason", "--evidence", "--hold", "--no-missing-holds", "--recreate-witness", "--dry-run"))):
+                code, text = _json(d, "knowledge", command, "--help")
+                assert code == 0 and all(option in text for option in options)
+                _configure(d, enabled=False)
+                code, text = _json(d, "knowledge", command, "--cwd", str(d.project), "--pipeline", PIPE,
+                                   "--principal", "rita")
+                assert code == 2 and "not enabled" in text
+            with pytest.raises(InvalidInput):
+                enrol(load_config(cwd=d.project), d.store, pipeline_id=PIPE, principal="rita")
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("where", ["store", "file"])
+def test_operator_commands_write_to_an_enrolled_sidecar_with_its_project(deployment, where) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where=where)
+            state = ("--state", str(d.state.path), "--scope", "team", "--pipeline", PIPE)
+            for command in ("pause", "resume"):
+                args = (command, *state, "--reason", "deploy")
+                before = d.state.path.read_bytes()
+                code, out = _json(d, *args, group=operator_cli)
+                assert (code, out["error"]) == (2, "state_error") and "--project" in out["message"]
+                assert d.state.path.read_bytes() == before
+                code, out = _json(d, *args, "--project", str(d.project), group=operator_cli)
+                assert (code, out["paused"]) == (0, command == "pause")
+            code, out = _json(d, "maintain", "--apply", *state, "--project", str(d.project), "--principal", "rita",
+                              "--no-access-filters", group=operator_cli)
+            assert (code, out["status"]) == (0, "completed"), out
+            assert (await scene.call(witness_status))["standing"] == "confirmed" and not await scene.paused()
+
+    anyio.run(main)
+
+
+def test_the_configured_witness_is_the_one_that_guards_use(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d, where="file")
+            guard = KnowledgeService(scene.config, d.store).guard(PIPE, "alice")
+            assert "open" in guard.resolve(["open"]).records
+            kept = scene.file.with_suffix(".kept")
+            scene.file.rename(kept)
+            with pytest.raises(VisibilityUnavailable):
+                guard.resolve(["open"])
+            kept.rename(scene.file)
+            assert "open" in guard.resolve(["open"]).records
+            with pytest.raises(ValueError, match="witness"):
+                _configure(d, knowledge='access_policy = "none"\nwitness = ""')
+            plain = _configure(d)
+            assert plain.knowledge.witness == "store"
+
+    anyio.run(main)
+
+
+def test_a_recovery_that_is_closed_leaves_both_rows(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            scene = await _scene(d)
+            _replace(scene, scene.enrolled, "restore")
+            report = await scene.close()
+            assert [action for action, _ in scene.recoveries()] == ["recovery_pending"] * 2 + ["recovery_closed"]
+            ((actor, reason, evidence, detail),) = scene.rows(
+                "SELECT actor, reason, evidence_id, detail_json FROM audit WHERE action='recovery_closed'")
+            assert (actor, reason, evidence) == ("rita", STATED["reason"], "proof")
+            assert json.loads(detail)["incident"] == report["incident"]
+            held = scene.rows("SELECT reason, evidence_id, actor FROM quarantines WHERE item_id=?", HELD_LATER)
+            assert held == [(f"stated as missing in {report['incident']}", "proof", "rita")]
+            with d.state.read() as connection:
+                assert recovery_pending(connection) is None
+
+    anyio.run(main)
