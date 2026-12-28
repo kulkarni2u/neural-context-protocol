@@ -13,11 +13,12 @@ from typing import Any
 
 import pytest
 
-from ncp.consistency import Assumption, ContractStatus
+from ncp.consistency import Assumption, ContractStatus, Sidecar
 from ncp.consistency.errors import (
     AccessDenied, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict,
-    TransitionRefused,
+    StateError, TransitionRefused,
 )
+from ncp.consistency.witness import RECOVERY, sidecar_scope
 from ncp.context_policy import AccessFilter
 
 TEAM = "team"
@@ -403,6 +404,75 @@ def test_memo_with_current_unheld_sources_is_returned(world: Any) -> None:
     _memo(world, ["a", "b"])
     memo = _lookup(world)
     assert memo is not None and memo["result_summary"] == "the answer"
+
+
+@pytest.mark.parametrize("ask", [
+    lambda alice: alice.read(["a"]), lambda alice: alice.read(["none"]), lambda alice: alice.search("alpha"),
+    lambda alice: alice.lookup_memo("sig"), lambda alice: alice.lookup_memo("none"),
+], ids=["read", "read_nothing", "search", "memo", "memo_miss"])
+def test_filtered_reads_are_refused_while_a_recovery_is_pending(world: Any, tmp_path: Path, ask: Any) -> None:
+    """The hold came after the backup, so the restored sidecar does not know it."""
+    world.write("a", "alpha")
+    _memo(world, ["a"])
+    backup = world.state.backup(tmp_path / "backup.db")
+    world.as_("rita").transition("a", 0, "measured wrong", to="quarantined")
+    assert not ask(world.as_("alice"))
+    world.state = Sidecar.restore(backup, tmp_path / "restored.db", clock=world.clock)
+    with pytest.raises(StateError, match="not been reviewed"):
+        ask(world.as_("alice"))
+    with world.state.transaction() as connection:
+        world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
+    ask(world.as_("alice"))
+
+
+def test_a_hold_can_be_placed_but_not_released_while_a_recovery_is_pending(world: Any, tmp_path: Path) -> None:
+    world.write("a", "alpha")
+    world.write("b", "beta")
+    world.as_("rita").transition("a", 0, "measured wrong", to="quarantined")
+    world.write("proof", "measured again", written_by="rita", source_refs=[world.revision("a")])
+    world.state = Sidecar.restore(world.state.backup(tmp_path / "backup.db"), tmp_path / "restored.db",
+                                  clock=world.clock)
+    rita = world.as_("rita")
+    with pytest.raises(StateError, match="not been reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    assert rita.item_status("a").held
+    rita.transition("b", 0, "also wrong", to="quarantined")
+    world.clock.advance(time.time() - world.clock.now())  # the store stamps evidence with the real time
+    with world.state.transaction() as connection:
+        world.state.audit(connection, sidecar_scope("rita"), "recovery_closed", *RECOVERY, to_state="closed")
+    with pytest.raises(EvidenceRejected, match="older"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    world.write("newer", "measured after the review", written_by="rita", source_refs=[world.revision("a")])
+    assert not rita.transition("a", 1, "measured again", "newer", to="restored").held
+
+
+def test_a_release_rests_on_nothing_from_before_a_review(world: Any, monkeypatch: Any) -> None:
+    world.write("a", "alpha")
+    rita = world.as_("rita")
+    rita.transition("a", 0, "measured wrong", to="quarantined")
+    world.clock.advance(1)
+    world.write("proof", "measured again", written_by="rita", source_refs=[world.revision("a")])
+    real, asked = rita.contracts.evidence, []
+
+    def recover(*actions: str) -> None:
+        with world.state.transaction() as connection:
+            for action in actions:
+                world.state.audit(connection, sidecar_scope("rita"), action, *RECOVERY)
+
+    def evidence(*args: Any, **kwargs: Any) -> Any:
+        asked.append(1)
+        cited = real(*args, **kwargs)
+        recover("recovery_pending", "recovery_closed")  # restored and reviewed while it was being read
+        return cited
+
+    monkeypatch.setattr(rita.contracts, "evidence", evidence)
+    with pytest.raises(RevisionConflict, match="restored and reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    recover("recovery_pending")
+    with pytest.raises(StateError, match="not been reviewed"):
+        rita.transition("a", 1, "measured again", "proof", to="restored")
+    assert asked == [1], "nothing is read while a recovery is pending"
+    assert rita.item_status("a").held
 
 
 def _memo_held(world: Any) -> None:

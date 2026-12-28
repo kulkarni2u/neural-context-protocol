@@ -27,6 +27,7 @@ from ncp.consistency.errors import (
 )
 from ncp.consistency.sources import SourceState, Sources, is_held, read_value
 from ncp.consistency.state import Sidecar, dumps
+from ncp.consistency.witness import recovery_pending, require_reviewed
 
 MAX_ASSUMPTIONS = 256
 MAX_UPSTREAM = 256
@@ -404,6 +405,7 @@ class ContractRegistry:
             with self.state.read() as connection:
                 latest = self._load(connection, scope, contract_id)
                 incomplete = _incomplete(connection, scope)
+                pending = recovery_pending(connection)
             if latest is None:
                 return unknown("contract_unavailable")
             if latest[0].revision != contract.revision:
@@ -411,6 +413,8 @@ class ContractRegistry:
                               revision=latest[0].revision, warnings=check.warnings)
             if incomplete:
                 return result(ContractStatus.UNKNOWN, [Reason("impact_incomplete")], warnings=check.warnings)
+            if pending:  # holds may be missing from a restored copy
+                return result(ContractStatus.UNKNOWN, [Reason("recovery_pending")], warnings=check.warnings)
             status = ContractStatus.VALID
         return result(status, reasons, revision=current, warnings=check.warnings,
                       observed_revisions=check.observed)
@@ -473,6 +477,8 @@ class ContractRegistry:
 
         Evidence is a live, unheld ``tool_result`` or ``user_verified`` chunk
         whose ``source_refs`` name the revision token it was gathered against.
+        If the sidecar was restored, it has to be newer than the end of that
+        recovery: older evidence may have been overtaken by a hold that is lost.
         """
         grant = authorize(self.directory, scope)
         now = self.clock.now()
@@ -481,6 +487,8 @@ class ContractRegistry:
             loaded = self._load(connection, scope, contract_id)
             if _incomplete(connection, scope):
                 raise ImpactIncomplete("an impact walk in this scope is incomplete; resume it first")
+            pending = recovery_pending(connection)
+            closed = None if pending else require_reviewed(connection)
         if loaded is None:
             raise NotFound("contract not found")
         contract, holds = loaded
@@ -489,6 +497,9 @@ class ContractRegistry:
         if contract.expires_at <= now:
             return Validation(ContractStatus.EXPIRED, contract_id, contract.revision, now,
                               (Reason("contract_expired"),))
+        if pending:  # the holds that evidence would have to answer may be missing
+            return Validation(ContractStatus.UNKNOWN, contract_id, contract.revision, now,
+                              (Reason("recovery_pending"),))
         check = self._check(contract, scope, grant)
         blocking = [r for r in check.reasons if r.code != "revision_changed"]
         if blocking:
@@ -505,7 +516,7 @@ class ContractRegistry:
                 raise EvidenceUnavailable("a held source is not readable, so its hold cannot be cleared")
             assert current.revision is not None
             needed.add(current.revision)
-        cited = self.evidence(evidence_ids, needed, scope, grant)
+        cited = self.evidence(evidence_ids, needed, scope, grant, not_before=None if closed is None else closed.at)
         # The new versions may have been derived from sources nobody watches yet.
         parents, notes = self._upstream(check.states, scope)
         check.warnings_list.extend(Reason(note) for note in notes)
@@ -515,7 +526,8 @@ class ContractRegistry:
             latest = self._load(connection, scope, contract_id)
             if latest is None or latest[0].revision != expected_revision:
                 raise RevisionConflict("the contract changed while evidence was being checked")
-            if self._changed_since(connection, scope, seq, touched):
+            if (self._changed_since(connection, scope, seq, touched) or recovery_pending(connection)
+                    or require_reviewed(connection) != closed):
                 raise RevisionConflict("a newer change arrived while evidence was being checked")
             for hold in latest[1]:
                 connection.execute(
@@ -552,6 +564,7 @@ class ContractRegistry:
         with self.state.read() as connection:
             loaded = self._load(connection, scope, contract_id)
             incomplete = _incomplete(connection, scope)
+            pending = recovery_pending(connection)
         if loaded is None:
             raise NotFound("contract not found")
         contract, holds = loaded
@@ -559,11 +572,12 @@ class ContractRegistry:
             raise RevisionConflict(f"contract is at revision {contract.revision}")
         check = self._check(contract, scope, grant)
         reasons = [*check.reasons, *(Reason("active_hold") for _ in holds)]
-        if reasons or incomplete:
+        if reasons or incomplete or pending:
             stale = any(r.code in _STALE_CODES for r in reasons)
             return Validation(
                 ContractStatus.STALE if stale else ContractStatus.UNKNOWN, contract_id, contract.revision,
-                now, tuple(reasons) or (Reason("impact_incomplete"),), check.warnings, check.observed,
+                now, tuple(reasons) or (Reason("impact_incomplete" if incomplete else "recovery_pending"),),
+                check.warnings, check.observed,
             )
         with self.state.transaction() as connection:
             latest = self._load(connection, scope, contract_id)
@@ -597,6 +611,28 @@ class ContractRegistry:
             self.state.audit(connection, scope, "contract_retired", "contract", contract_id,
                              from_state="active", to_state="retired", reason=reason,
                              open_holds=len(loaded[1]))
+
+    def hold_active(self, change_id: str, scope: Scope) -> None:
+        """Make every active contract of the pipeline need fresh evidence, whoever owns it. Reviewers only.
+
+        Each required assumption without an open hold gets one, also at a revision
+        that was resolved before. Repeating it with the same ``change_id`` adds nothing.
+        """
+        authorize(self.directory, scope, reviewer=True)
+        required = (
+            "SELECT a.contract_id, a.source_id FROM assumptions a JOIN contracts c ON c.principal_scope=a.principal_scope"
+            " AND c.pipeline_id=a.pipeline_id AND c.contract_id=a.contract_id WHERE a.principal_scope=? AND"
+            " a.pipeline_id=? AND a.required AND c.status='active' ORDER BY a.contract_id, a.key")
+        with self.state.read() as connection:
+            wanted = {row["source_id"] for row in connection.execute(required, scope.key)}
+        states = self.sources.resolve_many(wanted, self._pipeline_view(scope), now=self.clock.now())
+        lineages = {source_id: self.sources.lineage(state) for source_id, state in states.items()}
+        with self.state.transaction() as connection:
+            for contract_id, source_id in connection.execute(required, scope.key).fetchall():
+                if source_id in states:  # else it was registered just now, against what is current
+                    place_hold(self.state, connection, scope, contract_id, source_id, source_id,
+                               states[source_id].revision or f"{source_id}@{'0' * 16}", change_id=change_id,
+                               lineage=lineages[source_id], again=True)
 
     # -- helpers ---------------------------------------------------------
 
@@ -751,12 +787,15 @@ def watch(connection: sqlite3.Connection, scope: Scope, states: Iterable[SourceS
 
 def place_hold(
     state: Sidecar, connection: sqlite3.Connection, scope: Scope, contract_id: str, source_id: str,
-    via_id: str, required_revision: str, *, change_id: str, lineage: frozenset[str],
+    via_id: str, required_revision: str, *, change_id: str, lineage: frozenset[str], again: bool = False,
 ) -> bool:
     """Open a hold unless the contract already has, or has resolved, this exact change.
 
     Only the most recent hold on the source counts, so a source that returns
     to an earlier revision is held again. A newer hold replaces an open one.
+
+    ``again`` is for a change that is not in the source: it holds a revision that
+    was resolved before as well, unless a hold is open or this change had its own.
     """
     now = state.clock.now()
     marks = ",".join("?" * len(lineage))
@@ -764,9 +803,11 @@ def place_hold(
              f" AND source_id IN ({marks})")
     key = (*scope.key, contract_id, *sorted(lineage))
     latest = connection.execute(
-        f"SELECT status, required_revision FROM holds WHERE {where} ORDER BY rowid DESC LIMIT 1", key
+        f"SELECT status, required_revision, change_id FROM holds WHERE {where} ORDER BY rowid DESC LIMIT 1", key
     ).fetchone()
-    if latest is not None and latest["required_revision"] == required_revision:
+    if latest is not None and (
+            latest["status"] == "open" or latest["change_id"] == change_id if again
+            else latest["required_revision"] == required_revision):
         return False
     hold_id = f"hld_{uuid4().hex}"
     connection.execute(

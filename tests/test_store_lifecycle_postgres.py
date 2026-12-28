@@ -256,3 +256,57 @@ def test_inherited_ontology_store_keeps_parent_pool_alive() -> None:
     del ontology
     gc.collect()
     assert _wait_for(lambda: _active_connections() <= baseline)
+
+
+_OPEN = """
+import asyncio, sys
+from ncp.stores.pgvector import PgvectorStore
+from ncp.stores.pgvector_async import AsyncPgvectorStore
+
+async def open_async(dsn, schema):
+    store = AsyncPgvectorStore(dsn, schema=schema)
+    await store.open()
+    await store.close()
+
+print("ready", flush=True)
+for schema in sys.stdin:
+    try:
+        if sys.argv[1] == "sync":
+            PgvectorStore(sys.argv[2], schema=schema.strip()).close()
+        else:
+            asyncio.run(open_async(sys.argv[2], schema.strip()))
+        print("ok", flush=True)
+    except Exception as exc:
+        print(type(exc).__name__, *str(exc).replace(sys.argv[2], "").split("\\n")[:1], flush=True)
+"""
+
+
+@pytest.mark.parametrize("kinds", [["sync"] * 4, ["async"] * 4, ["sync", "async"] * 2], ids=["sync", "async", "mixed"])
+def test_processes_can_open_the_same_store_at_once(kinds: list[str]) -> None:
+    """Also a store that is not there yet. Its schema statements raced in the catalog, or deadlocked on their locks."""
+    import subprocess
+    import sys
+
+    import psycopg
+
+    openers = [subprocess.Popen([sys.executable, "-c", _OPEN, kind, str(LIVE_DSN)], text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE) for kind in kinds]
+    names = [f"ncp_lc_{uuid4().hex[:8]}" for _ in range(5)]
+    said = []
+    try:
+        for opener in openers:
+            assert opener.stdout is not None and opener.stdout.readline() == "ready\n"
+        for name in names:
+            for _ in ("new", "existing", "existing"):
+                for number, opener in enumerate(openers):  # the same schema, however it is spelled
+                    assert opener.stdin is not None
+                    opener.stdin.write((name.upper() if number % 2 else name) + "\n")
+                    opener.stdin.flush()
+                said += [opener.stdout.readline().strip() for opener in openers if opener.stdout is not None]
+    finally:
+        for opener in openers:
+            opener.communicate()
+        with psycopg.connect(LIVE_DSN, autocommit=True) as admin:
+            for name in names:
+                admin.execute(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+    assert said == ["ok"] * (len(names) * 3 * len(kinds))

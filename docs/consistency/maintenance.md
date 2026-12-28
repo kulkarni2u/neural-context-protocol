@@ -98,7 +98,11 @@ only its owner can open.
 | Stop all workers of a pipeline, on any process | `python -m ncp.consistency pause --state team.db --scope team --pipeline orders --reason "..."` |
 | Let them go on from the saved position | `python -m ncp.consistency resume --state team.db --scope team --pipeline orders --reason "..."` |
 | See lease, position and backlog | `python -m ncp.consistency status --state team.db` |
-| Back up, or restore to a new path | `python -m ncp.consistency backup --state team.db --to copy.db`, `... restore --from copy.db --to new.db` |
+| Back up, or restore to a path that is free (move the old file and its `-journal` away together) | `python -m ncp.consistency backup --state team.db --to copy.db`, `... restore --from copy.db --to new.db` |
+
+`pause` and `resume` also need `--project .` once the sidecar is
+[enrolled with a witness](../integration/README.md#recovering-a-sidecar). A restored copy
+stays closed for protected reads until `ncp knowledge reopen`.
 
 `pause` lasts across restarts until `resume`. Holds and quarantines stay in
 force while paused; only new detection, delivery and advice stop.

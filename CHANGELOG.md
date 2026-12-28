@@ -11,7 +11,21 @@ All notable changes to Neural Context Protocol will be documented in this file.
   timestamps keep sub-second precision. It rewrites the table under a 5s lock
   timeout; restart running workers afterwards. Precision already lost in old
   rows is not recovered. Migration 023 adds an index on `chunks.caused_by`.
-  Migration 024 adds `chunks.written_at_drift`.
+  Migration 024 adds `chunks.written_at_drift`. Migration 025 adds the table
+  `sidecar_witness`.
+- `python -m ncp.consistency restore` and `Sidecar.restore` now leave the copy
+  pending: protected reads pause and contracts are not `VALID` until a reviewer
+  has run `ncp knowledge reopen`. Upgrade every process that uses a sidecar
+  before you enrol it with a witness. Closing a recovery withdraws every branch
+  approval that is not used up: a reviewer approves again, and `apply` takes the
+  new approval id.
+- An audited write to a sidecar that is bound to a project now asks the store
+  once whether that project has a witness record, also if it was never enrolled;
+  if the store cannot be reached, the write is refused. After a recovery, only
+  evidence written later releases a hold or revalidates a task.
+- Protected reads need a store that can keep a witness record. SQLite and
+  pgvector do; a `BaseStore` of your own needs `get_sidecar_witness` and
+  `swap_sidecar_witness`, or a file in `[knowledge] witness` and an enrolment.
 
 ### Added
 
@@ -41,6 +55,15 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - `Visibility(..., strict=True)` and `[knowledge] strict_checks = true` go back to
   the slower checks of a guarded stream (see below). An older package refuses the
   new key.
+- A sidecar that was restored or fell behind is noticed, also by a new process.
+  `ncp knowledge witness --create` enrols it with a record of how far it has
+  got, in the store or in a file (`[knowledge] witness`). `ncp knowledge reopen`
+  lets reads go on: a reviewer of all its pipelines cites evidence and names the
+  missing holds, every source is read again, every task needs revalidation, and
+  branch approvals are withdrawn, so that none from a restored copy publishes.
+  In Python: `enrol`, `reopen` and `witness_status` in `ncp.integration`.
+  `python -m ncp.consistency pause|resume` take `--project` for an enrolled
+  sidecar. An older package refuses the new key `witness`.
 - `AsyncPgvectorStore` gained `async_peek_whispers` and
   `async_get_pipeline_goal_versions`; every store records what a turn rests on:
   `link_turn_sources` and `get_turn_sources`, on `AsyncPgvectorStore` only as
@@ -52,6 +75,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- pgvector: processes that open the same store at the same time no longer fail
+  with a deadlock, or a duplicate key while the schema is new. Opening a store
+  while another process writes to it can still end one of the two with an error.
 - Snapshots from the async pgvector store take `observed_at` from the row's
   creation time, as the sync ones do, instead of from the clock.
 - pgvector: the dashboard's chunk, turn and whisper listings, the

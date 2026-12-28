@@ -20,6 +20,7 @@ from ncp.consistency.demo import run_demo
 from ncp.consistency.errors import ConsistencyError, InvalidInput, NotFound, StateError
 from ncp.consistency.maintenance import Lease, MaintenanceLimits, MaintenanceReport
 from ncp.consistency.state import Sidecar
+from ncp.consistency.witness import Witness, configured_witness
 from ncp.consistency.wrapper import Consistency
 from ncp.principals import CAP_ADMIN, Principal
 from ncp.stores.factory import create_store
@@ -35,8 +36,10 @@ def _operator(principal_scope: str) -> StaticDirectory:
     return directory
 
 
-def _open(state: Sidecar, scope: Scope, directory: PrincipalDirectory, store: Any = None) -> Consistency:
-    return Consistency(state, store=store, directory=directory, scope=scope)
+def _open(
+    state: Sidecar, scope: Scope, directory: PrincipalDirectory, store: Any = None, witness: Witness | None = None,
+) -> Consistency:
+    return Consistency(state, store=store, directory=directory, scope=scope, witness=witness)
 
 
 def _print(value: object) -> None:
@@ -77,6 +80,8 @@ _state = click.option("--state", "state_path", type=click.Path(path_type=Path), 
                       help="The consistency sidecar.")
 _scope = click.option("--scope", "principal_scope", required=True, help="Principal scope (team or tenant).")
 _pipeline = click.option("--pipeline", required=True, help="NCP pipeline id.")
+_project = click.option("--project", type=click.Path(path_type=Path, exists=True, file_okay=False),
+                        help="NCP project of the sidecar; needed once it is enrolled with a witness.")
 
 
 @click.group(cls=_Group, help="Opt-in consistency overlay for NCP. Starts nothing on its own.")
@@ -152,8 +157,10 @@ def maintain(
     state = Sidecar(state_path)
     if no_access_filters and (filtered := _filtered(state, principal_scope, pipeline)):
         raise InvalidInput(f"these principals used an access filter, so --access-policy is needed: {filtered}")
-    guarded = _open(state, Scope(principal_scope, pipeline, principal),
-                    directory, create_store(load_config(cwd=project)))
+    config = load_config(cwd=project)
+    store = create_store(config)
+    guarded = _open(state, Scope(principal_scope, pipeline, principal), directory, store,
+                    configured_witness(config, store))
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
@@ -184,13 +191,19 @@ def status(state_path: Path, principal_scope: str | None, pipeline: str | None) 
             for team, pipe in _scopes(state, principal_scope, pipeline)[:_MAX_SCOPES]])
 
 
-def _pausing(state_path: Path, principal_scope: str, pipeline: str, reason: str, paused: bool) -> None:
+def _pausing(
+    state_path: Path, principal_scope: str, pipeline: str, reason: str, project: Path | None, paused: bool,
+) -> None:
     if not state_path.exists():
         raise StateError(f"no sidecar at {state_path}")
     state = Sidecar(state_path)
     if not _scopes(state, principal_scope, pipeline):
         raise NotFound("the sidecar holds nothing for this scope and pipeline; check the spelling")
-    guarded = _open(state, Scope(principal_scope, pipeline, "operator"), _operator(principal_scope))
+    witness = None
+    if project is not None:
+        config = load_config(cwd=project)
+        witness = configured_witness(config, create_store(config))
+    guarded = _open(state, Scope(principal_scope, pipeline, "operator"), _operator(principal_scope), witness=witness)
     (guarded.pause_maintenance if paused else guarded.unpause_maintenance)(reason)
     _print(guarded.maintenance_status())
 
@@ -200,9 +213,10 @@ def _pausing(state_path: Path, principal_scope: str, pipeline: str, reason: str,
 @_scope
 @_pipeline
 @click.option("--reason", required=True)
-def pause(state_path: Path, principal_scope: str, pipeline: str, reason: str) -> None:
+@_project
+def pause(state_path: Path, principal_scope: str, pipeline: str, reason: str, project: Path | None) -> None:
     """Stop workers of a pipeline at their next step. Holds stay in force."""
-    _pausing(state_path, principal_scope, pipeline, reason, True)
+    _pausing(state_path, principal_scope, pipeline, reason, project, True)
 
 
 @main.command()
@@ -210,9 +224,10 @@ def pause(state_path: Path, principal_scope: str, pipeline: str, reason: str) ->
 @_scope
 @_pipeline
 @click.option("--reason", required=True)
-def resume(state_path: Path, principal_scope: str, pipeline: str, reason: str) -> None:
+@_project
+def resume(state_path: Path, principal_scope: str, pipeline: str, reason: str, project: Path | None) -> None:
     """Let workers run again. They continue from the saved position."""
-    _pausing(state_path, principal_scope, pipeline, reason, False)
+    _pausing(state_path, principal_scope, pipeline, reason, project, False)
 
 
 @main.command()
@@ -227,7 +242,7 @@ def backup(state_path: Path, target: Path) -> None:
 @click.option("--from", "source", type=click.Path(path_type=Path), required=True)
 @click.option("--to", "target", type=click.Path(path_type=Path), required=True)
 def restore(source: Path, target: Path) -> None:
-    """Restore a backup to a new path. Poll afterwards."""
+    """Restore a backup to a new path. Protected reads stay paused until `ncp knowledge reopen`."""
     _print({"restored": str(Sidecar.restore(source, target).path)})
 
 

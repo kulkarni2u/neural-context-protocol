@@ -5,6 +5,12 @@
     python -m benchmarks.integration.streams --baseline /tmp/ncp-main --output streams-sqlite.json
     python -m benchmarks.integration.streams --baseline /tmp/ncp-main --backend pgvector --output streams-pgvector.json
 
+The sidecar is a legacy one unless ``--enrolled`` is given: then it has a
+witness, which this tree compares it with and a baseline from before the witness
+ignores. Run both, into files of their own, since a check can cost differently:
+
+    python -m benchmarks.integration.streams --baseline /tmp/ncp-main --enrolled --output streams-sqlite-enrolled.json
+
 Every size is seeded once. Each arm then reads that data in a process of its
 own: the baseline tree and this tree, in alternating order, and once this tree
 with its strict checks. The provider is local and never waits, so the time
@@ -18,8 +24,9 @@ task validation. It holds counts and times only: no text, no id and no
 principal. ``total`` includes the last check and what is stored after it.
 ``candidate_strict`` runs once, in the first pair: compare it with that pair.
 
-Timings are reported, not gated. The exit status is 1 if a stream did not finish
-or a stream went on after its source changed.
+Timings are reported, not gated. ``regressions`` lists where the median over the
+runs of p50 or p95 is more than 10% above the baseline's. The exit status is 1 if
+a stream did not finish or a stream went on after its source changed.
 """
 
 from __future__ import annotations
@@ -63,6 +70,8 @@ from benchmarks.integration.run import (
 ARMS = ("baseline", "candidate", "candidate_strict")
 TASK = "stream-task"
 SHORT, LONG = 21, 500
+MEASURES, RANKS = ("between_pieces", "first_piece", "total"), ("p50_ms", "p95_ms", "p99_ms")
+SLOWER = 0.1  # a change above this is listed
 
 
 def _config() -> NCPConfig:
@@ -78,6 +87,38 @@ def _open(new_store: Callable[[], Any], folder: Path, size: int) -> World:
     world.directory.grant(TEAM, Principal("ops", "ops", frozenset({PIPE}), frozenset({CAP_VERIFY})))
     world.held = set()
     return world
+
+
+# -- the witness -----------------------------------------------------------
+
+
+def _enrol(world: World) -> None:
+    """What a reviewer's enrolment leaves behind. Later writes through ``world.state`` move the witness too."""
+    from ncp.consistency.witness import ENROLMENT, Position, Record, StoreWitness, sidecar_scope
+    from ncp.integration.binding import expected_binding
+
+    witness = StoreWitness(world.store)
+    project = expected_binding(world.store, world.folder)["project"]
+
+    def reserve(before: Position, after: Position) -> tuple[str, str | None, str]:
+        return project, witness.read(project), Record("sc_bench", after, before).to_json()
+
+    world.state.witness = witness
+    with world.state.transaction(reserve=reserve) as connection:
+        world.state.audit(connection, sidecar_scope("ops"), "witness_enrolled", *ENROLMENT, to_state="enrolled",
+                          sidecar_id="sc_bench", project=project, location=witness.location)
+
+
+def _seen(world: World) -> tuple[tuple[int, str], str]:
+    """Where the audit of the sidecar is, and how that compares with the witness."""
+    from ncp.consistency.witness import StoreWitness, position, read_enrolment, read_record, standing
+    from ncp.integration.binding import expected_binding
+
+    witness = StoreWitness(world.store)
+    record = read_record(witness, expected_binding(world.store, world.folder)["project"])[1]
+    with world.state.read() as connection:
+        at = position(connection)
+        return at, standing(read_enrolment(connection), at, record, witness).value
 
 
 # -- one arm, in its own process -------------------------------------------
@@ -270,6 +311,8 @@ def _run(args: argparse.Namespace, size: int) -> list[dict[str, Any]]:
         with _stores(args.backend, folder, size, _config()) as new_store:
             seeding, world = _timed(lambda: World(new_store, folder, size, _config()))
             world.as_("agent").register(TASK, [Assumption("origin", "src0")], time.time() + 86400)
+            if args.enrolled:
+                _enrol(world)
             for held in args.held:
                 if held:
                     for index in range(0, size, HELD_EVERY):
@@ -284,12 +327,16 @@ def _run(args: argparse.Namespace, size: int) -> list[dict[str, Any]]:
                             "--backend", args.backend, "--sizes", str(size), "--streams", str(args.streams),
                             "--schema", getattr(world.store, "schema", ""),
                             *(["--strict"] if arm == "candidate_strict" else [])]
+                        before = _seen(world)[0]
                         done = subprocess.run(command, capture_output=True, text=True, check=False, env={
                             **os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])})
                         if done.returncode:
                             raise RuntimeError(done.stderr)
                         result = json.loads(done.stdout)
                         assert result.pop("package") == str(Path(tree).resolve()), "measured another tree"
+                        at, result["standing"] = _seen(world)
+                        if at != before:  # rows the witness was not told of: the next candidate would rightly refuse
+                            raise RuntimeError(f"the {arm} arm moved the audit position of the sidecar")
                         runs[arm].append(result)
                 out.append({"dependencies": size, "held": len(world.held), "seeding_seconds": round(seeding, 1),
                             "summary": _summary(runs), "runs": runs})
@@ -302,21 +349,47 @@ def _summary(runs: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for load in ("idle", "others_write"):
         for pieces in (str(SHORT), str(LONG)):
-            p95 = {arm: [run[load][pieces]["between_pieces"]["p95_ms"] for run in found] for arm, found in runs.items()}
-            middle = {arm: statistics.median(values) for arm, values in p95.items()}
+            row: dict[str, Any] = {}
+            for measure in MEASURES:
+                found = {arm: [run[load][pieces][measure] for run in of] for arm, of in runs.items()}
+                middle = {arm: {rank: statistics.median(v[rank] for v in values) for rank in RANKS}
+                          for arm, values in found.items()}
+                row[measure] = {
+                    "median": middle,
+                    "range_p95_ms": {arm: [min(v["p95_ms"] for v in values), max(v["p95_ms"] for v in values)]
+                                     for arm, values in found.items()},
+                    "candidate_p95_change": round(middle["candidate"]["p95_ms"] / middle["baseline"]["p95_ms"] - 1, 3),
+                }
+            between = row["between_pieces"]
             out[f"{load}_{pieces}"] = {
-                "median_p95_ms": middle, "range_p95_ms": {arm: [min(v), max(v)] for arm, v in p95.items()},
-                "candidate_p95_change": round(middle["candidate"] / middle["baseline"] - 1, 3),
-                "median_total_ms": {arm: statistics.median(r[load][pieces]["total"]["p50_ms"] for r in found)
-                                    for arm, found in runs.items()},
-                "median_first_piece_ms": {arm: statistics.median(r[load][pieces]["first_piece"]["p50_ms"] for r in found)
-                                          for arm, found in runs.items()},
+                **row,
+                "median_p95_ms": {arm: m["p95_ms"] for arm, m in between["median"].items()},
+                "range_p95_ms": between["range_p95_ms"], "candidate_p95_change": between["candidate_p95_change"],
+                "median_total_ms": {arm: m["p50_ms"] for arm, m in row["total"]["median"].items()},
+                "median_first_piece_ms": {arm: m["p50_ms"] for arm, m in row["first_piece"]["median"].items()},
             }
     out["runs"] = {arm: len(found) for arm, found in runs.items()}
+    out["statements"] = {arm: found[0]["statements"] for arm, found in runs.items()}
     out["statements_per_piece"] = {arm: found[0]["statements_per_piece"] for arm, found in runs.items()}
     out["peak_kib"] = {arm: statistics.median(run["peak_kib"] for run in found) for arm, found in runs.items()}
     out["reference_p95_ms"] = {arm: [run["reference"]["p95_ms"] for run in found] for arm, found in runs.items()}
     return out
+
+
+def regressions(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Where the candidate is slower. Both ranks, to tell a slower distribution from a slower tail."""
+    listed = []
+    for size in result["sizes"]:
+        for load in ("idle", "others_write"):
+            for pieces in (SHORT, LONG):
+                for measure in MEASURES:
+                    middle = size["summary"][f"{load}_{pieces}"][measure]["median"]
+                    values = {rank: {arm: middle[arm][rank] for arm in ("baseline", "candidate")}
+                              for rank in ("p50_ms", "p95_ms")}
+                    if any(v["candidate"] > v["baseline"] * (1 + SLOWER) for v in values.values()):
+                        listed.append({"dependencies": size["dependencies"], "held": size["held"], "load": load,
+                                       "pieces": pieces, "measure": measure, **values})
+    return listed
 
 
 def problems(result: dict[str, Any]) -> list[str]:
@@ -342,6 +415,7 @@ def main() -> int:
     parser.add_argument("--held", type=int, nargs="+", choices=(0, 1), default=[0, 1], help="without and with 10%% held")
     parser.add_argument("--pairs", type=int, default=5)
     parser.add_argument("--streams", type=int, default=10, help="21-piece streams per run and load")
+    parser.add_argument("--enrolled", action="store_true", help="give the sidecar a witness in the store")
     parser.add_argument("--output", type=Path)
     for name in ("--tree", "--folder", "--schema"):  # for the processes it starts
         parser.add_argument(name, help=argparse.SUPPRESS)
@@ -354,6 +428,7 @@ def main() -> int:
         parser.error("--baseline is required")
     result: dict[str, Any] = {
         "benchmark": "guarded streams, paired", "backend": args.backend, "pairs": args.pairs,
+        "enrolled": args.enrolled,
         "revision": _git("rev-parse", "HEAD"),
         "baseline_revision": _git("-C", str(args.baseline), "rev-parse", "HEAD"),
         "uncommitted_changes": bool(_git("status", "--porcelain", "--", "../../ncp", ".")),
@@ -362,8 +437,11 @@ def main() -> int:
         "sizes": [entry for size in args.sizes for entry in _run(args, size)],
     }
     result["problems"] = problems(result)
+    result["regressions"] = regressions(result)
     if args.output:
         args.output.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+    for slower in result["regressions"]:
+        print(f"slower than the baseline: {json.dumps(slower)}", file=sys.stderr)
     for problem in result["problems"]:
         print(problem, file=sys.stderr)
     return 1 if result["problems"] else 0

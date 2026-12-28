@@ -145,6 +145,129 @@ piece, totals, memory and a profile of a check. They come from 4 vCPUs of an Int
 Xeon at 2.30 GHz, Linux, Python 3.13.18, SQLite 3.55.0, PostgreSQL 16.16 with
 pgvector 0.6.0 and Redis 7.0.15 on the same machine.
 
+## Witness (Phase 4.5)
+
+A check now also reads the restore marks of the sidecar and the project's record
+in the store, and compares the two. `streams.py` compares that (`b9d950e`) with
+main before it (`103bcfc`) on the same data: 10,000 dependencies, five pairs in
+alternating order, every stream with `task_id`. A *legacy* sidecar was never
+enrolled; an *enrolled* one has its witness in the store. The baseline ignores it.
+
+```bash
+git worktree add /tmp/ncp-main 103bcfc
+python -m benchmarks.integration.streams --sizes 10000 --baseline /tmp/ncp-main --output streams-sqlite.json
+python -m benchmarks.integration.streams --sizes 10000 --baseline /tmp/ncp-main --enrolled --output streams-sqlite-enrolled.json
+# the same twice with --backend pgvector
+```
+
+Time between two pieces and time to the first piece in ms, before → after, median
+of the five runs. Increases above 10% are bold.
+
+SQLite:
+
+| Sidecar | Held | Pieces | p50 | p95 | p99 | First piece |
+|---|---|---|---|---|---|---|
+| legacy | none | 21, alone | 2.11 → 2.29 (+8%) | 3.15 → 3.10 (−2%) | 3.41 → 3.47 (+2%) | 446 → 432 |
+| legacy | none | 500, alone | 2.06 → 2.25 (+9%) | 2.33 → 2.64 (**+13%**) | 3.00 → 3.35 (**+12%**) | 437 → 433 |
+| legacy | none | 21, others write | 3.33 → 3.56 (+7%) | 4.82 → 4.94 (+2%) | 6.28 → 5.44 (−13%) | 463 → 456 |
+| legacy | none | 500, others write | 3.24 → 3.73 (**+15%**) | 4.75 → 5.27 (**+11%**) | 5.74 → 5.87 (+2%) | 493 → 471 |
+| legacy | 1,000 | 21, alone | 5.96 → 6.19 (+4%) | 7.60 → 9.12 (**+20%**) | 29.14 → 25.98 (−11%) | 411 → 428 |
+| legacy | 1,000 | 500, alone | 5.98 → 6.27 (+5%) | 7.53 → 9.15 (**+22%**) | 9.38 → 10.10 (+8%) | 426 → 434 |
+| legacy | 1,000 | 21, others write | 8.80 → 9.07 (+3%) | 12.28 → 12.71 (+3%) | 33.84 → 33.45 (−1%) | 483 → 521 |
+| legacy | 1,000 | 500, others write | 8.75 → 8.68 (−1%) | 12.19 → 12.14 (+0%) | 17.19 → 15.62 (−9%) | 474 → 477 |
+| enrolled | none | 21, alone | 2.09 → 2.29 (+9%) | 2.86 → 3.04 (+7%) | 3.60 → 3.46 (−4%) | 404 → 416 |
+| enrolled | none | 500, alone | 2.05 → 2.51 (**+22%**) | 2.38 → 3.27 (**+37%**) | 2.68 → 3.60 (**+34%**) | 404 → 414 |
+| enrolled | none | 21, others write | 3.00 → 3.61 (**+20%**) | 4.40 → 4.88 (**+11%**) | 5.11 → 5.88 (**+15%**) | 435 → 450 |
+| enrolled | none | 500, others write | 3.16 → 3.63 (**+15%**) | 4.71 → 4.84 (+3%) | 5.42 → 5.77 (+7%) | 445 → 457 |
+| enrolled | 1,000 | 21, alone | 5.93 → 6.17 (+4%) | 7.97 → 8.43 (+6%) | 26.67 → 23.95 (−10%) | 413 → 414 |
+| enrolled | 1,000 | 500, alone | 5.87 → 6.15 (+5%) | 8.57 → 7.89 (−8%) | 9.31 → 9.61 (+3%) | 415 → 422 |
+| enrolled | 1,000 | 21, others write | 8.43 → 8.70 (+3%) | 12.38 → 10.85 (−12%) | 28.49 → 28.70 (+1%) | 463 → 455 |
+| enrolled | 1,000 | 500, others write | 8.20 → 8.65 (+5%) | 10.45 → 11.73 (**+12%**) | 15.10 → 14.47 (−4%) | 453 → 447 |
+
+pgvector:
+
+| Sidecar | Held | Pieces | p50 | p95 | p99 | First piece |
+|---|---|---|---|---|---|---|
+| legacy | none | 21, alone | 2.80 → 2.85 (+2%) | 3.86 → 3.90 (+1%) | 4.46 → 4.63 (+4%) | 759 → 748 |
+| legacy | none | 500, alone | 2.60 → 2.78 (+7%) | 3.37 → 3.61 (+7%) | 4.01 → 4.19 (+5%) | 774 → 753 |
+| legacy | none | 21, others write | 2.87 → 3.29 (**+15%**) | 3.68 → 4.28 (**+16%**) | 4.38 → 5.01 (**+14%**) | 742 → 754 |
+| legacy | none | 500, others write | 2.81 → 3.21 (**+14%**) | 3.68 → 4.17 (**+13%**) | 4.30 → 4.79 (**+11%**) | 754 → 772 |
+| legacy | 1,000 | 21, alone | 8.71 → 9.20 (+6%) | 11.10 → 11.46 (+3%) | 11.78 → 14.02 (**+19%**) | 792 → 783 |
+| legacy | 1,000 | 500, alone | 8.79 → 10.21 (**+16%**) | 11.69 → 12.60 (+8%) | 36.70 → 37.38 (+2%) | 821 → 838 |
+| legacy | 1,000 | 21, others write | 10.63 → 10.43 (−2%) | 12.83 → 12.63 (−2%) | 34.68 → 14.86 (−57%) | 790 → 810 |
+| legacy | 1,000 | 500, others write | 10.65 → 10.62 (+0%) | 13.00 → 12.98 (+0%) | 36.95 → 37.80 (+2%) | 798 → 815 |
+| enrolled | none | 21, alone | 2.68 → 2.90 (+8%) | 3.63 → 4.00 (**+10%**) | 4.68 → 4.64 (−1%) | 773 → 746 |
+| enrolled | none | 500, alone | 2.62 → 2.84 (+9%) | 3.60 → 3.74 (+4%) | 4.17 → 4.27 (+2%) | 858 → 759 |
+| enrolled | none | 21, others write | 3.01 → 3.45 (**+15%**) | 3.88 → 4.54 (**+17%**) | 4.38 → 5.91 (**+35%**) | 757 → 769 |
+| enrolled | none | 500, others write | 2.95 → 3.26 (**+11%**) | 3.82 → 4.18 (+10%) | 4.31 → 4.79 (**+11%**) | 800 → 786 |
+| enrolled | 1,000 | 21, alone | 9.12 → 11.23 (**+23%**) | 13.75 → 13.89 (+1%) | 18.25 → 39.07 (**+114%**) | 829 → 924 |
+| enrolled | 1,000 | 500, alone | 10.22 → 9.43 (−8%) | 13.96 → 13.40 (−4%) | 46.73 → 41.13 (−12%) | 1059 → 973 |
+| enrolled | 1,000 | 21, others write | 10.65 → 10.87 (+2%) | 13.49 → 13.33 (−1%) | 39.65 → 20.60 (−48%) | 826 → 836 |
+| enrolled | 1,000 | 500, others write | 10.62 → 11.08 (+4%) | 13.44 → 14.06 (+5%) | 40.15 → 43.24 (+8%) | 861 → 783 |
+
+Statements (store + sidecar) are the same for legacy and enrolled sidecars:
+
+| Backend | Held | Per piece | Request with one piece |
+|---|---|---|---|
+| SQLite | none | 3+19 → 4+19 | 64+132 → 77+135 |
+| SQLite | 1,000 | 5+19 → 6+19 | 97+132 → 110+135 |
+| pgvector | none | 3+19 → 3+19 | 34+132 → 44+135 |
+| pgvector | 1,000 | 5+19 → 5+19 | 67+132 → 77+135 |
+
+Because p95 rose by more than 10% in several rows, the enrolled runs were repeated
+with ten pairs, and once with the same code in both arms to see what the machine
+alone does. p95 between two pieces:
+
+| Backend | Held | Pieces | First run, 5 pairs | Repeat, 10 pairs | Same code twice, 5 pairs |
+|---|---|---|---|---|---|
+| SQLite | none | 21, alone | +7% | 2.28 → 2.83 (**+24%**) | −2% |
+| SQLite | none | 500, alone | **+37%** | 2.18 → 2.50 (**+15%**) | −7% |
+| SQLite | none | 21, others write | **+11%** | 4.31 → 4.80 (**+11%**) | −4% |
+| SQLite | none | 500, others write | +3% | 4.18 → 4.93 (**+18%**) | −7% |
+| SQLite | 1,000 | 21, alone | +6% | 7.65 → 7.94 (+4%) | −1% |
+| SQLite | 1,000 | 500, alone | −8% | 6.92 → 7.57 (+9%) | −4% |
+| SQLite | 1,000 | 21, others write | −12% | 10.58 → 11.62 (+10%) | +1% |
+| SQLite | 1,000 | 500, others write | **+12%** | 10.78 → 11.32 (+5%) | +0% |
+| pgvector | none | 21, alone | **+10%** | 3.63 → 4.32 (**+19%**) | −5% |
+| pgvector | none | 500, alone | +4% | 3.64 → 3.75 (+3%) | −1% |
+| pgvector | none | 21, others write | **+17%** | 3.71 → 4.15 (**+12%**) | −3% |
+| pgvector | none | 500, others write | +10% | 3.91 → 4.18 (+7%) | +0% |
+| pgvector | 1,000 | 21, alone | +1% | 11.67 → 11.96 (+2%) | +1% |
+| pgvector | 1,000 | 500, alone | −4% | 11.27 → 12.22 (+8%) | −3% |
+| pgvector | 1,000 | 21, others write | −1% | 12.06 → 12.37 (+3%) | −5% |
+| pgvector | 1,000 | 500, others write | +5% | 12.50 → 13.36 (+7%) | +2% |
+
+- **A check is slower, and without holds often by more than 10%.** On SQLite the median
+  rises by 0.2 to 0.7 ms and p95 by 0.3 to 0.8 ms, or 11 to 24% in the repeat. On
+  pgvector p95 rises by 0.1 to 0.7 ms, 3 to 19%. The same code twice gives −7 to +2%,
+  so this is not noise. With 1,000 holds a check takes longer anyway, and the repeat
+  stays at or below 10%.
+- **One row with holds stays open.** The two legacy rows on SQLite above 10% (21 and 500
+  pieces, alone) were repeated with ten pairs as well: p95 7.29 → 8.99 (**+23%**) and
+  7.45 → 6.59 (−11%), the median +4 and +3%. The second was noise. The first came back,
+  but the single runs give 6.3 to 14.6 ms before and 6.3 to 12.2 after, and an enrolled
+  sidecar, which does the same work, gives +4%.
+- **Where it goes.** The profile of the repeat (SQLite, no holds) puts 0.20 ms on
+  reading and comparing the sidecar's marks and 0.04 ms on the store. It is spread
+  over several short steps, with no single one to remove. A legacy sidecar pays about
+  the same, because only the store can tell that it was never enrolled.
+- **While others write the median rises by about 0.5 ms instead of 0.25.** Two thirds of
+  that is proportional: with a second thread writing in the same process every check
+  takes about one and a half times as long. The rest is not explained. Shorter thread
+  switches (0.1 instead of 5 ms, `switch-interval-*.json`) did not remove it.
+- **No check was dropped to make this faster.** The sidecar, its witness, the holds and
+  the sources are still checked before every piece and at completion. An answer of 500
+  pieces takes up to about 0.3 s longer in total, with holds on pgvector up to 0.7 s.
+- p99 with 1,000 holds says little: one pause of 20 to 40 ms more or less decides it,
+  and both versions have them.
+- The first piece comes at about the same time, and peak memory is the same. No stream
+  was interrupted by unrelated writes, and none went on after its source was corrected.
+
+`phase45/` has all raw results, among them a third run on SQLite without holds
+(`repeat-2-*`, p95 +1 to +16%). They come from 4 vCPUs of an Intel Xeon at 2.30 GHz,
+Linux, Python 3.11.18, SQLite 3.45.1, PostgreSQL 16.16 with pgvector 1.0.0 and Redis
+7.4.12 on the same machine and nothing else running.
+
 ## Compared with the reviewed version
 
 The version before the review fixes (`526d81b`) was measured again right after,

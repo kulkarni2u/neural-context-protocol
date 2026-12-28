@@ -190,6 +190,7 @@ sidecar = ".ncp/consistency.db"          # relative to the project
 principal_scope = "team"
 access_policy = ".ncp/access.toml"       # one table per principal, or "none"
 principal = "alice"                      # who stdio and the CLI read as
+witness = "store"                        # or a file, see "Recovering a sidecar"
 
 [principals.alice]
 token_sha256 = "..."
@@ -209,7 +210,8 @@ ncp knowledge bind --principal rita --pipeline pipe --create
 ```
 
 `--create` makes a new, empty sidecar. Leave it out if you already have one, and
-never use it to replace a lost one: restore a backup.
+never use it to replace a lost one: restore a backup. Then
+[enrol the sidecar](#recovering-a-sidecar), so that an older copy of it is noticed.
 
 A half-configured `[knowledge]` stops the start. Changes to the principals, the
 access filters or the sidecar apply from the next request.
@@ -310,13 +312,255 @@ and no empty sidecar is created. The file is checked on each read, so reads
 work again once it is back.
 
 A sidecar that is older than one the process has already read is refused, since
-it would lift the holds placed in between. A new process cannot tell, and each
-`ncp knowledge` command is one: after you restore a backup, place the later
-holds again before protected work resumes.
+it would lift the holds placed in between. A new process, and each
+`ncp knowledge` command is one, can tell only if the sidecar was restored with
+`restore` or is enrolled with a witness: [Recovering a sidecar](#recovering-a-sidecar).
 
 The binding names the store by its connection target, so the DSN must contain
 the host and the database name. It is a row in the sidecar's audit trail, not a new schema version. An
 older NCP version can still open the file.
+
+## Recovering a sidecar
+
+An older copy of the sidecar looks valid; all it lacks is the holds placed since.
+Two things keep it from being believed:
+
+- `python -m ncp.consistency restore` marks the copy. Protected reads pause until a
+  reviewer has *reopened* it.
+- The *witness*, a record outside the sidecar, says how far the sidecar has got.
+  Each write of an audit row is announced there, committed, and confirmed. An
+  older copy is then refused however it got there. This starts when a reviewer
+  enrols the sidecar.
+
+### Enrol
+
+Do it once, right after `bind`, or for an existing sidecar while you know that it is
+the newest one. It needs a reviewer. First upgrade every process that uses the
+sidecar: an older NCP version ignores the witness, and what it writes looks like a
+rollback to the others.
+
+```bash
+ncp knowledge witness --principal rita --pipeline pipe --create
+ncp knowledge witness --principal rita --pipeline pipe           # compare; changes nothing
+```
+
+The record is kept in the NCP store, which notices a sidecar restored alone. If
+you restore store and sidecar together, keep it on a volume that is not restored
+with them:
+
+```toml
+[knowledge]
+witness = "/var/lib/ncp/witness.db"      # default "store"; relative to the project
+```
+
+Set the key, run `witness --create`, which also makes the file, and restart the
+processes that use the project. In between, reads pause. If the sidecar was
+enrolled before, or the store has a record of this project, `--create` refuses:
+change the key and [reopen](#reopen) with `--recreate-witness`. A host that builds
+`Visibility` or `Consistency` itself passes
+`witness=ncp.consistency.witness.configured_witness(config, store)`. With an async
+store, use `AsyncConsistency` without `witness=`, or wrap the store in `AsyncStoreBridge` first.
+
+A `BaseStore` of your own that does not implement `get_sidecar_witness` and
+`swap_sidecar_witness` cannot say whether the sidecar was enrolled, so protected reads
+pause with it, also without an enrolment. Implement both, or name a file as above and
+enrol the sidecar in it.
+
+There is one record per project path and witness, so one sidecar for each project
+path and store. Two hosts that have the project at the same path and share a store
+would take each other's record for their own. Give each host a witness file, or
+use different paths.
+
+### What a pause looks like
+
+Reads raise `VisibilityUnavailable`; the CLI and the MCP tools answer
+`{"available": false, "error": "visibility_unavailable"}`. The log has one line
+with numbers only, `protected reads refused: sidecar older_copy (seq=7,
+intended=12, confirmed=12)`, unless the reason is a restore, and the refusal is
+noted next to the record. `ncp knowledge witness` shows these notes, the numbers and
+the standing; it exits with 1 while reads are paused.
+
+| `standing` | Meaning | What to do |
+|---|---|---|
+| `legacy` | not enrolled; an older copy is noticed only after `restore` | enrol |
+| `confirmed` | in step | nothing |
+| `unconfirmed` | a crash right after a commit; nothing is lost | nothing, the next write confirms it |
+| `older_copy` | rows are missing that were certainly committed | put the newest file back, or reopen |
+| `unresolved` | a crash right before a commit, or the last write is gone | reopen |
+| `ahead` | the witness is older: the store was restored, or something wrote without the witness | find out which, then reopen |
+| `forked` | another history with the same length, for example a restored copy that is one row behind | put the right file back, or reopen |
+| `enrolment_missing` | a copy from before the enrolment, or an enrolment that was killed; it cannot be written either | put the newest file back, or reopen |
+| `witness_missing` | the record is gone, or the project or the witness was moved | put it back, or reopen with `--recreate-witness` |
+| `witness_damaged` | there is a record, but it cannot be read; or it says that the project was moved elsewhere from here, or copied and reopened there | if the project was moved, go on at its new place. Otherwise reopen with `--recreate-witness`. If the witness file is no database any more, move it away first |
+| `wrong_identity` | the sidecar of something else, or the witness was configured elsewhere | the right file; if only the place changed, reopen with `--recreate-witness` |
+
+If the newest file still exists, putting it back is always better: nothing is missing then.
+A sidecar and the `-journal` next to it belong together. Move both, never one
+of them, and first move away both files that are in the place: SQLite undoes in
+whatever file it finds there what the journal says, and nobody would notice.
+
+A command that only reads cannot clear up after a killed writer. It says so; run
+`ncp knowledge status` once, which opens the file for writing, and repeat it.
+
+### Reopen
+
+1. Stop the workers. Move the old sidecar away together with its `-journal`, if there
+   is one, and keep both: they may still tell which holds there were. Then restore
+   straight into place:
+
+   ```bash
+   mkdir .ncp/consistency.old && mv .ncp/consistency.db* .ncp/consistency.old/
+   python -m ncp.consistency restore --from backup.db --to .ncp/consistency.db
+   ```
+
+   Do not move a restored file over the old one: a journal that was left behind would
+   undo the restore, and with it the mark. `restore` refuses if there is one. It needs
+   a file system with hard links. If it was killed, it can leave a `.restore-*.tmp`
+   file behind: delete it and never open it.
+2. Look. This changes nothing and prints the *incident*, which rows are missing, and
+   what the copy holds in each pipeline:
+
+   ```bash
+   ncp knowledge reopen --principal rita --pipeline pipe --dry-run
+   ```
+
+3. Find out which holds were placed after the backup: from the log, the reviewers, an
+   `export-pending`. Write down what you did as evidence: a **new** `tool_result` or
+   `user_verified` chunk in that pipeline that cites the incident. The MCP tools are
+   paused as well, so write it with the bare store:
+
+   ```python
+   import ncp
+   from ncp.types import SubconsciousChunk
+
+   ncp.write_memory(SubconsciousChunk(
+       chunk_id="review-0412", layer="episodic", src="user_verified", written_by="rita", pipeline_id="pipe",
+       content="Compared the holds with the incident log of 12 April. One is missing: sub_topic_config.",
+       source_refs=["sidecar@1f0c5b7a9d3e2468"]), allow_duplicate=True)
+   ```
+
+4. Reopen. Name each missing hold, or state that there is none:
+
+   ```bash
+   ncp knowledge reopen --principal rita --pipeline pipe --reason "restored after disk failure" \
+       --evidence review-0412 --hold pipe sub_topic_config       # or --no-missing-holds
+   ```
+
+5. Every task now has to be [revalidated](../consistency/contracts.md) with fresh
+   evidence, and every [branch](../consistency/branches.md) that was not fully merged
+   has to be approved again. Start the workers again. A process that ran throughout a restore of a
+   sidecar that was never enrolled has to be restarted if it had read a newer one.
+
+Exit status: 0 closed, 1 still open (`still_open` says why; always after a dry run),
+2 refused. The report is printed either way. `missing` has the first and last number
+of the audit rows the file lacks: `null` if it lacks none, and `null` in place of a number
+that is not known. `scopes` lists for each pipeline what is on hold, and what was
+placed, had changed and was held for this incident. The counts are complete; ids are
+listed up to 100, and only of chunks that you may see. `approvals_withdrawn`
+counts the branch approvals that closing took back. If the store cannot be reached,
+the error is `store_unavailable` and the exit status 2. In Python: `witness_status`,
+`enrol` and `reopen` of `ncp.integration`; a refusal has the report as `exc.report`.
+
+What `reopen` does, in this order:
+
+- It needs a reviewer in **every** pipeline that has a row in the sidecar, whatever
+  the principal scope. `--pipeline` is where the evidence is.
+- It puts sidecar and witness in step again, with the recovery still pending. New
+  audit rows continue after the highest number the witness knows, so the gap stays
+  visible.
+- It places the stated holds, reads every watched source again, finishes impact
+  walks, and opens a hold for each required assumption of each active contract.
+  That covers a source that was changed and changed back meanwhile. Holds and
+  contracts of the copy are never cleared.
+- It closes the recovery, unless something is left over. In the same step it
+  withdraws every branch approval that is not used up, in all pipelines, with an
+  audit row for each. Both rows of the recovery stay in the audit trail, with reason
+  and evidence. Evidence that is older than this does not
+  revalidate a task and does not release a hold.
+
+A run that was refused, interrupted or killed can be repeated with the same
+arguments and the same evidence. Until it is closed, contracts are not `VALID`, cannot be
+revalidated or renewed, and protected reads pause. If the file is replaced again,
+that is another incident and needs its own evidence.
+
+If another reviewer has closed it before your holds were placed, or there is nothing
+to reopen, the error names those of your `--hold` that are not on hold. Place
+them with `Consistency.transition(chunk_id, revision, reason, to="quarantined")`.
+
+### Several principal scopes in one sidecar
+
+The command knows the principal scope of `[knowledge]` only, and refuses if the
+sidecar has rows of others. Reopen it in Python, with a directory that knows the
+reviewer in all of them. Holds in another scope are placed there, once the first
+call has put sidecar and witness in step:
+
+```python
+from ncp.config import load_config
+from ncp.consistency import Consistency, Scope, StaticDirectory
+from ncp.consistency.witness import configured_witness
+from ncp.integration import reopen
+from ncp.principals import Principal
+from ncp.stores.factory import create_store
+
+config = load_config(cwd=".")
+store = create_store(config)
+rita = Principal("rita", "rita", None, frozenset({"verify"}))
+directory = StaticDirectory()
+for team in ("team", "other"):
+    directory.grant(team, rita)
+
+given = dict(pipeline_id="pipe", principal="rita", directory=directory, reason="restored after disk failure",
+             evidence_ids=["review-0412"])
+reopen(config, store, **given)                       # still open: missing_holds_not_stated
+other = Consistency.open(config.project_root / config.knowledge.sidecar, store=store, directory=directory,
+                         scope=Scope("other", "pipe", "rita"), witness=configured_witness(config, store))
+other.transition("sub_topic_config", other.item_status("sub_topic_config").revision, "was on hold",
+                 to="quarantined")
+report = reopen(config, store, **given, holds=[("pipe", "another_chunk")])   # or no_missing_holds=True
+```
+
+### Moving a project or its store
+
+`ncp knowledge bind --replace` binds the sidecar to the new place. If the project
+directory moved, the record of the old one no longer counts: reads and writes of an
+enrolled sidecar pause as `witness_missing` until
+`ncp knowledge reopen --recreate-witness`. If the record of the old place is in the same
+witness, that puts a note there that the sidecar has moved. Whatever sidecar is at the
+old place then, an older copy or a new one included, is refused as `witness_damaged`, and a
+project that was copied and not moved pauses where it came from. To move back, do the
+same again: `bind --replace` and `reopen --recreate-witness`. If only the store moved,
+with its data, and the sidecar is in step, reads go on right after the bind.
+
+### What is not noticed
+
+- Store, sidecar and witness restored to the same moment. Only a witness outside
+  that set helps. Without one, keep the workers stopped after such a restore and
+  compare the holds by hand.
+- An older store under the current sidecar, if the witness is a file: holds still
+  apply, but a corrected chunk shows its old text again if no contract depends on
+  it. With the witness in the store the sidecar is `ahead`, and reads pause.
+- An older copy put in place by hand if the sidecar was never enrolled, or was enrolled
+  with a witness file and the key says `store` now.
+- Whoever can write to both the sidecar and the witness.
+- A branch merge that was published after a backup from before `propose_merge`. The
+  restored sidecar does not know that proposal, so an added entry can be stored a
+  second time if somebody proposes the branch again and a reviewer approves it. Check
+  for the entry before approving, and abandon the branch if it is there. A published
+  entry that has since been removed is likewise not recognised under another request id.
+- Two copies of a project, if a reviewer reopens the copy and afterwards the original:
+  both go on, each on its own.
+- An older NCP version ignores the witness and the mark of `restore`, and lets an
+  older copy through. Upgrade all processes first, and do not go back to one while a
+  recovery is pending.
+- `Consistency` itself does not compare with the witness when it reads, only when it
+  writes and before it publishes from a branch. While a recovery is pending, its `read`, `search` and `lookup_memo` refuse,
+  nothing is proposed, approved or published from a branch, no hold is released, and
+  `validate` is not `VALID`, but an older copy that was put in place by hand is noticed
+  only by its next write. Trusted hosts decide through a guard.
+
+A check reads the record together with the chunks it asks the store for, or opens the
+witness file once. A write of the sidecar costs one read and two writes of the record,
+and one read before it is enrolled. Writes are rare, reads are not cached.
 
 ## Supported reads and limits
 
@@ -359,6 +603,8 @@ older NCP version can still open the file.
    earlier package version. Leave protected work paused: reads without a guard
    return held chunks. Turning protection off never means that held knowledge
    was cleared.
+   An older package refuses the unknown key `witness`, and must not be used while a
+   [recovery](#recovering-a-sidecar) is pending.
 4. Before protected work resumes, compare the open holds with what changed in
    between. Turns and memos made meanwhile stay unreadable for guarded readers.
 

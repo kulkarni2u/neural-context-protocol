@@ -17,6 +17,15 @@ result = guarded.apply(approval.approval_id, request_id="merge-42")
 
 ## Rules
 
+- While a [recovery](../integration/README.md#recovering-a-sidecar) is pending, nothing can be
+  proposed, approved or applied.
+- Closing a recovery withdraws every approval in the sidecar that is not used up,
+  also the one of a partial merge or of a call that is under way. The restored file
+  may not know that the branch was abandoned or published since. A reviewer approves
+  the proposal again, and `apply` uses the new approval id. The old id stays refused
+  for good.
+- Before anything is published, the sidecar is compared with its witness. An older copy
+  publishes nothing, also if it has a valid approval.
 - A branch pins source revisions that are current when it is forked. Only its
   owner can see it, and reviewers who can read all its sources and evidence.
 - An entry is `agent_inferred` or `synthesis`, within NCP's own trust ceiling.
@@ -82,6 +91,14 @@ Finishing a `partial` merge depends on its `reason`:
 - `approval_expired`, `approver_not_authorized`: a reviewer calls `approve`
   again with the same proposal and digest. That renews the approval for the
   outstanding entries; its id does not change, so repeat the same `apply`.
+- After a recovery, `apply` refuses the old approval id. `approve` gives a new one:
+  use it with the same `request_id`. If the backup is from before the first `apply`,
+  the sidecar does not know that id; another one is refused with the right one named.
+  So is another proposal of the same branch, until the first one has been finished or
+  the branch abandoned.
+  If the store shows one merge under several request ids, or under another one than the
+  sidecar knows, every id is refused, since going on would store entries again:
+  `abandon` the branch.
 - `base_changed`: these entries were approved for a base that is gone. Call
   `abandon`, and fork again from current main for what is still wanted.
   Published entries stay.
@@ -95,7 +112,13 @@ An entry that was published and has since been removed from NCP is reported as
 Promoting a replacement supersedes the old chunk and is ingested like any
 other change, so contracts on the old version are held.
 
-Limits: the base is checked right before each write, but NCP has no
+Limits: a write that has passed its last check when a recovery closes can still
+land, so stop the workers before a recovery. A backup from before `propose_merge`
+does not know the proposal that was published, and it cannot be recognised: an added
+entry can be stored a second time if somebody proposes the branch again and a reviewer
+approves it. Check for it before approving, and abandon the branch if it is there.
+A published entry that has since been removed is not recognised under another request
+id. The base is checked right before each write, but NCP has no
 compare-and-set, so a bare writer can still get in between. That is reported
 as `not_linked`, and both versions stay visible until someone resolves it.
 Between writing an entry and retiring the old chunk, both are briefly visible.

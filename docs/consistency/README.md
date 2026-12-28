@@ -81,8 +81,28 @@ are logged as unavailable.
 - Migrations are versioned and checksummed. A file from a newer version, or
   with an edited migration, is refused.
 - `Sidecar.backup(path)` copies a consistent snapshot. `Sidecar.restore(backup,
-  path)` never overwrites a file; poll afterwards, because sources may have
-  moved since the backup.
+  path)` never overwrites a file, and needs a file system with hard links.
+- A sidecar and the `-journal` next to it belong together. Before you restore, or put
+  another file in place, move both away, and keep them. Restore straight into place
+  rather than moving the copy there: a journal left behind would undo it unnoticed.
+- A restored copy lacks the holds placed after the backup, so it is marked:
+  contracts are not `VALID` and protected reads pause until a reviewer has
+  reviewed it with `ncp knowledge reopen`, which also polls every source. See
+  [Recovering a sidecar](../integration/README.md#recovering-a-sidecar). A `restore`
+  that was killed can leave a `.restore-*.tmp` file: delete it, never open it.
+- A sidecar can be enrolled with a *witness* that notices older copies. From then on it
+  can be written only together with it: `Consistency` finds a witness in the store
+  by itself; one in a file has to be passed as `witness=`. A bare `Sidecar` needs
+  `Sidecar(path, witness=...)`, and the commands `pause` and `resume` need
+  `--project`. Without it a write is refused and nothing changes. The same goes for a
+  copy from before the enrolment, if it was bound to its project: a write looks for
+  the record of that project first.
+- A `backup` of an enrolled sidecar is a plain copy and does not touch the witness.
+  Restoring it always needs a review, even if nothing was written since. Evidence
+  from before the end of the review does not revalidate a contract and does
+  not release a hold.
+- `Consistency.validate`, `search` and `read` do not compare the sidecar with its
+  witness; writes and [guards](../integration/README.md) do. Decide through a guard.
 
 ## Access
 

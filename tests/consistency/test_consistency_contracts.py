@@ -8,12 +8,13 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ncp.consistency import Assumption, Comparison, ContractStatus
+from ncp.consistency import Assumption, Comparison, ContractStatus, Sidecar
 from ncp.consistency.contracts import ContractRegistry
 from ncp.consistency.errors import (
     AccessDenied,
@@ -25,6 +26,7 @@ from ncp.consistency.errors import (
     NotFound,
     RevisionConflict,
 )
+from ncp.consistency.witness import RECOVERY, sidecar_scope
 from ncp.context_policy import AccessFilter
 
 WEEK = 7 * 86400.0
@@ -564,3 +566,66 @@ def test_revalidation_watches_what_the_new_version_was_derived_from(world: Any) 
     world.write("q", "the upstream, rewritten")
     alice.poll()
     assert alice.validate(contract.contract_id, good.contract_revision).status is ContractStatus.STALE
+
+
+# -- after a restore -----------------------------------------------------------
+
+
+def test_revalidate_and_renew_wait_until_a_recovery_is_closed(world: Any, tmp_path: Path) -> None:
+    """The holds that the evidence would have to answer may be among the rows the copy lacks."""
+    contract, new = _stale(world)
+    proof = world.evidence("proof", new)
+    world.state = Sidecar.restore(world.state.backup(tmp_path / "b.db"), tmp_path / "r.db", clock=world.clock)
+    revision, before = _current(world, contract.contract_id), world.state.path.read_bytes()
+    for attempt in (partial(world.as_("alice").revalidate, contract.contract_id, revision, [proof]),
+                    partial(world.as_("alice").renew, contract.contract_id, revision, world.clock.now() + 2 * WEEK)):
+        found = attempt()
+        assert found.status is not ContractStatus.VALID
+    found = world.as_("alice").revalidate(contract.contract_id, revision, [proof])
+    assert (found.status, _codes(found)) == (ContractStatus.UNKNOWN, ["recovery_pending"])
+    assert world.state.path.read_bytes() == before
+    assert [h["status"] for h in world.rows("holds")] == ["open"]
+
+
+def test_a_recovery_that_is_closed_during_revalidate_needs_new_evidence(world: Any, monkeypatch: Any) -> None:
+    contract, new = _stale(world)
+    proof = world.evidence("proof", new)
+    alice = world.as_("alice")
+    real = alice.contracts.evidence
+
+    def evidence(*args: Any, **kwargs: Any) -> Any:
+        cited = real(*args, **kwargs)
+        with world.state.transaction() as connection:
+            for action in ("recovery_pending", "recovery_closed"):
+                world.state.audit(connection, sidecar_scope("rita"), action, *RECOVERY)
+        return cited
+
+    monkeypatch.setattr(alice.contracts, "evidence", evidence)
+    with pytest.raises(RevisionConflict):
+        alice.revalidate(contract.contract_id, _current(world, contract.contract_id), [proof])
+    assert [h["status"] for h in world.rows("holds")] == ["open"]
+
+
+def test_hold_active_holds_what_was_resolved_before_once_per_change(world: Any) -> None:
+    contract, new = _stale(world)
+    proof = world.evidence("proof", new)
+    world.write("extra", "optional")
+    optional = _register(world, Assumption("nice", "extra", required=False))
+    twice = _register(world, Assumption("a", "cust"), Assumption("b", "extra"), who="bob")
+    rita = world.as_("rita")
+    with pytest.raises(AccessDenied):
+        world.as_("alice").contracts.hold_active("again", world.as_("alice").scope)
+
+    rita.contracts.hold_active("first", rita.scope)
+    opened = {(h["contract_id"], h["source_id"], h["change_id"]) for h in world.rows("holds", "status='open'")}
+    assert opened == {(contract.contract_id, "cust", "c43"), (twice.contract_id, "cust", "first"),
+                      (twice.contract_id, "extra", "first")}, "one that is open already is enough"
+    assert _validate(world, optional.contract_id).valid
+
+    assert world.as_("alice").revalidate(contract.contract_id, _current(world, contract.contract_id), [proof]).valid
+    for change in ("second", "second"):
+        rita.contracts.hold_active(change, rita.scope)
+        assert len(world.rows("holds", "status='open'")) == 3, "the same revision is held again, but only once"
+    assert world.as_("alice").revalidate(contract.contract_id, _current(world, contract.contract_id), [proof]).valid
+    rita.contracts.hold_active("second", rita.scope)
+    assert _validate(world, contract.contract_id).valid, "a repeated run does not take back what was cleared"

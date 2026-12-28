@@ -22,6 +22,7 @@ from ncp.consistency.access import ConfigDirectory, PrincipalDirectory, Scope, a
 from ncp.consistency.clock import Clock
 from ncp.consistency.errors import AccessDenied, InvalidInput
 from ncp.consistency.state import Sidecar
+from ncp.consistency.witness import configured_witness
 from ncp.insights.coverage import Checklist, RequirementSpec
 from ncp.insights.coverage import coverage as assess_coverage
 from ncp.insights.debt import rank_issues
@@ -170,7 +171,7 @@ class KnowledgeService:
         self._visibility = Visibility(
             config.project_root / settings.sidecar, store=store, project=config.project_root,
             directory=directory or knowledge_directory(config), config=config, clock=clock,
-            strict=settings.strict_checks,
+            strict=settings.strict_checks, witness=configured_witness(config, store),
         )
 
     def guard(self, pipeline_id: object, principal: str | None = None) -> ReadGuard:
@@ -204,7 +205,7 @@ def bind(config: NCPConfig, store: Any, *, pipeline_id: str, principal: str, cre
     if create and path.exists():
         raise InvalidInput("the sidecar exists already; bind it without creating it")
     return bind_sidecar(
-        Sidecar(path, create=create), store=store, project=config.project_root,
+        Sidecar(path, create=create, witness=configured_witness(config, store)), store=store, project=config.project_root,
         directory=knowledge_directory(config), scope=Scope(str(settings.principal_scope), pipeline_id, principal),
         replace=replace,
     )

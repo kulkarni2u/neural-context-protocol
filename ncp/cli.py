@@ -25,7 +25,7 @@ from rich.table import Table
 import ncp
 from ncp.config import NCPConfig
 from ncp.stores.base import BaseStore
-from ncp.stores.base import NCPStoreUnavailableError
+from ncp.stores.base import NCPStoreError, NCPStoreUnavailableError
 from ncp.stores.factory import create_store
 from ncp.stores.migrations import PSYCOPG_MISSING_MESSAGE, MigrationError, psycopg_available
 from ncp.types import Whisper
@@ -3966,6 +3966,97 @@ def knowledge_bind_command(
     except (ConsistencyError, OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo("sidecar bound" if changed else "sidecar was bound already")
+
+
+def _knowledge_decision(cwd: Path | None, decide: Any) -> dict[str, Any]:
+    """Run a reviewer's command. A refusal is printed as JSON, with the report if there is one, and exits with 2."""
+    from ncp.config import load_config
+    from ncp.consistency.errors import ConsistencyError
+    from ncp.integration import recovery
+
+    try:
+        config = load_config(cwd=cwd or Path.cwd())
+        if not config.knowledge.enabled:
+            raise click.UsageError("[knowledge] is not enabled in .ncp/config.toml (see docs/integration/README.md)")
+        return decide(recovery, config, create_store(config))
+    except Exception as exc:
+        failure = _store_failure(exc)
+        if failure is not None:
+            code, message = "store_unavailable", (
+                f"the NCP store cannot be used ({failure}); repeat this with the same arguments once it can")
+        elif isinstance(exc, ConsistencyError):
+            code, message = exc.code, str(exc)
+        elif isinstance(exc, (OSError, ValueError, NotImplementedError)):
+            raise click.UsageError(str(exc)) from exc
+        else:
+            raise
+        click.echo(json.dumps({**getattr(exc, "report", {}), "error": code, "message": message}, indent=2))
+        raise SystemExit(2) from exc
+
+
+def _store_failure(exc: BaseException) -> str | None:
+    """The kind of a failure of the store, or None. Not its text, which can have the DSN in it."""
+    if isinstance(exc, (NCPStoreError, sqlite3.Error)):
+        return type(exc).__name__
+    for error in (exc, exc.__cause__):  # the witness reports a store that fails as its cause
+        if isinstance(error, NCPStoreError) or type(error).__module__.partition(".")[0] in (
+                "psycopg", "psycopg_pool", "redis"):
+            return type(error).__name__
+    return None
+
+
+def _reviewer_options(command: Any) -> Any:
+    for option in (
+        click.option("--cwd", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None,
+                     help="Project directory (default: current)."),
+        click.option("--principal", required=True, help="A reviewer (capability 'verify')."),
+        click.option("--pipeline", "pipeline_id", required=True, help="A pipeline that principal may use."),
+    ):
+        command = option(command)
+    return command
+
+
+@knowledge_group.command("witness")
+@_reviewer_options
+@click.option("--create", is_flag=True, help="Enrol the sidecar: from now on an older copy of it is noticed.")
+def knowledge_witness_command(cwd: Path | None, principal: str, pipeline_id: str, create: bool) -> None:
+    """Compare the sidecar with the record of how far it has got.
+
+    Exit status: 0 in order, 1 protected reads are paused, 2 refused.
+    """
+    report = _knowledge_decision(cwd, lambda recovery, config, store: (
+        recovery.enrol if create else recovery.witness_status)(
+            config, store, pipeline_id=pipeline_id, principal=principal))
+    click.echo(json.dumps(report, indent=2))
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
+@knowledge_group.command("reopen")
+@_reviewer_options
+@click.option("--reason", default="", help="Why reads may go on. Kept in the audit trail; required.")
+@click.option("--evidence", "evidence_ids", multiple=True, metavar="ID",
+              help="Chunk in --pipeline that cites the incident; required, repeatable. See `cite` in the report.")
+@click.option("--hold", "holds", nargs=2, multiple=True, metavar="PIPELINE CHUNK",
+              help="A chunk that was on hold and is not in this file. Repeatable.")
+@click.option("--no-missing-holds", is_flag=True, help="State that no hold is missing. This or --hold if rows are missing.")
+@click.option("--recreate-witness", is_flag=True, help="Accept that the witness is gone or was moved, and start a new one.")
+@click.option("--dry-run", is_flag=True, help="Only report, with the incident to cite. Changes nothing.")
+def knowledge_reopen_command(
+    cwd: Path | None, principal: str, pipeline_id: str, reason: str, evidence_ids: tuple[str, ...],
+    holds: tuple[tuple[str, str], ...], no_missing_holds: bool, recreate_witness: bool, dry_run: bool,
+) -> None:
+    """Let protected reads go on after the sidecar was restored or fell behind.
+
+    Start with --dry-run. Exit status: 0 closed, 1 still open (see
+    `still_open`; always after a dry run), 2 refused.
+    """
+    report = _knowledge_decision(cwd, lambda recovery, config, store: recovery.reopen(
+        config, store, pipeline_id=pipeline_id, principal=principal, reason=reason, evidence_ids=evidence_ids,
+        holds=holds, no_missing_holds=no_missing_holds, recreate_witness=recreate_witness, dry_run=dry_run))
+    click.echo(json.dumps(report, indent=2))
+    if not report["closed"]:
+        raise SystemExit(1)
 
 
 @main.group("ontology")

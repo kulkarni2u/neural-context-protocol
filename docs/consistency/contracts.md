@@ -17,7 +17,7 @@ the same on SQLite and pgvector.
 |---|---|---|
 | `VALID` | Every required assumption was read just now, at its expected revision, and there is no open hold. | |
 | `STALE` | Something the contract relies on changed. | `revision_changed`, `comparison_failed`, `freshness_exceeded`, `active_hold`, `contract_revision_superseded` |
-| `UNKNOWN` | It cannot be decided. Treat it as "do not proceed". | `evidence_unavailable`, `evidence_held`, `value_unreadable`\*, `type_mismatch`\*, `impact_incomplete`, `contract_unavailable` |
+| `UNKNOWN` | It cannot be decided. Treat it as "do not proceed". | `evidence_unavailable`, `evidence_held`, `value_unreadable`\*, `type_mismatch`\*, `impact_incomplete`, `contract_unavailable`, `recovery_pending`, `state_changed` (a guard could not settle on one state) |
 | `EXPIRED` | The contract's own expiry passed. | `contract_expired` |
 
 \* When the revision changed as well, the result is `STALE`.
@@ -52,7 +52,9 @@ an older revision gets `STALE`.
 - a live, unheld `tool_result` or `user_verified` chunk,
 - the current version of itself,
 - one whose `source_refs` contain the exact revision token it was gathered
-  against. Evidence for an older revision does not clear a newer hold.
+  against. Evidence for an older revision does not clear a newer hold,
+- if the sidecar was [restored](../integration/README.md#recovering-a-sidecar), written
+  after a reviewer reopened it.
 
 ## Impacts
 
