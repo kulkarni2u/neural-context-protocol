@@ -708,7 +708,7 @@ class Branches:
                                  " apply it with that request id")
         for other in sorted(published.keys() - {row["proposal_id"]}):
             raise TransitionRefused(f"another merge of this branch was started as request {min(published[other])} of"
-                                    f" proposal {other} before the recovery; finish that one first")
+                                    f" proposal {other} before the recovery; finish that one first, or abandon the branch")
 
     def _participants(
         self, row: sqlite3.Row, pins: Mapping[str, str], entries: Sequence[BranchEntry], scope: Scope
@@ -809,6 +809,7 @@ class Branches:
                     return "not_linked"
             new_revision = self._resolve(base, scope).revision
             if new_revision is not None:
+                self._require_reviewed(row, scope)
                 self.impacts.ingest(f"merge:{digest(request_id, entry.item_key)[:40]}", base, pins[base],
                                     new_revision, scope)
         return "published" if existing is None else "reconciled"
@@ -817,6 +818,7 @@ class Branches:
         """Record one entry's outcome. Callers may overlap: a lesser one never replaces a better one."""
         with self.state.transaction() as connection:
             current = self._proposal(connection, scope, "proposal_id", row["proposal_id"])
+            self._require_approval(current, row)
             results: dict[str, dict[str, str]] = json.loads(current["results_json"])
             known = _RANK.get(results.get(key, {}).get("state", ""), 0)
             if current["status"] == "applied" or known > _RANK.get(result["state"], 0):

@@ -2359,11 +2359,11 @@ def test_a_bound_proposal_that_published_after_the_backup_blocks_the_others(depl
 
 
 @pytest.mark.parametrize("approved_again", [False, True], ids=["withdrawn", "approved-again"])
-@pytest.mark.parametrize("when", ["before_the_edges", "before_the_supersede"])
+@pytest.mark.parametrize("when", ["before_the_edges", "before_the_supersede", "before_the_impact", "before_the_result"])
 def test_a_retry_under_way_completes_nothing_after_a_recovery(
     deployment, kind, monkeypatch, when, approved_again
 ) -> None:
-    """The chunk is there already; its edges and the retiring of what it replaces are writes too."""
+    """The chunk is there already; its edges, the retiring of what it replaces and the records of both are writes too."""
     async def main() -> None:
         async with deployment(kind) as d:
             scene = await _scene(d, kind)
@@ -2376,7 +2376,8 @@ def test_a_retry_under_way_completes_nothing_after_a_recovery(
 
             async def seen() -> tuple[Any, ...]:
                 replaced = (await d.raw("get_chunk_records_by_ids", ["cause"]))["cause"]["chunk"].superseded_by
-                return _stored(d), replaced, scene.rows("SELECT * FROM impacts ORDER BY 1, 2, 3")
+                return (_stored(d), replaced, scene.rows("SELECT * FROM impacts ORDER BY 1, 2, 3"),
+                        scene.rows("SELECT * FROM proposals"), scene.rows("SELECT * FROM audit ORDER BY seq"))
 
             async def recover() -> None:
                 _replace(scene, backup, "restore")
@@ -2390,8 +2391,12 @@ def test_a_retry_under_way_completes_nothing_after_a_recovery(
                 guarded = Consistency.open(
                     d.state.path, store=store, directory=d.directory, scope=d.scope("alice"), clock=d.clock,
                     witness=configured_witness(scene.config, store))
-                owner, name = ((guarded.branches, "_participants") if when == "before_the_edges"
-                               else (store, "add_chunk_edges"))
+                owner, name = {
+                    "before_the_edges": (guarded.branches, "_participants"),
+                    "before_the_supersede": (store, "add_chunk_edges"),
+                    "before_the_impact": (store, "supersede"),
+                    "before_the_result": (guarded.branches.impacts, "ingest"),
+                }[when]
                 real = getattr(owner, name)
 
                 def watched(*args: Any, **kwargs: Any) -> Any:
@@ -2407,12 +2412,13 @@ def test_a_retry_under_way_completes_nothing_after_a_recovery(
             with pytest.raises(TransitionRefused, match="withdrawn"):
                 await anyio.to_thread.run_sync(apply)
             assert await seen() == done[0], "nothing is written once the recovery is closed"
-            assert done[0][1] is None and _copies(d) == [1, 0]
+            chunk = Branches._chunk_id(d.scope(), proposal.proposal_id, "r1", "a")
+            retired = when in ("before_the_impact", "before_the_result")
+            assert done[0][1] == (chunk if retired else None) and _copies(d) == [1, 0]
 
             approval = fresh[0] if fresh else await _approve(scene, proposal)
             assert (await _apply(scene, approval.approval_id))["status"] == "applied"
-            (_, edges), replaced, _ = await seen()
-            chunk = Branches._chunk_id(d.scope(), proposal.proposal_id, "r1", "a")
+            (_, edges), replaced, *_ = await seen()
             assert replaced == chunk and _copies(d) == [1, 1]
             assert [e for e in edges if e[0] == chunk and e[2] == "derived_from"] != []
 

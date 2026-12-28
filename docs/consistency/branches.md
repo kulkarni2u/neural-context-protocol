@@ -94,7 +94,8 @@ Finishing a `partial` merge depends on its `reason`:
 - After a recovery, `apply` refuses the old approval id. `approve` gives a new one:
   use it with the same `request_id`. If the backup is from before the first `apply`,
   the sidecar does not know that id; another one is refused with the right one named.
-  So is another proposal of the same branch, until the first one has been finished.
+  So is another proposal of the same branch, until the first one has been finished or
+  the branch abandoned.
   If the store shows one merge under several request ids, or under another one than the
   sidecar knows, every id is refused, since going on would store entries again:
   `abandon` the branch.
