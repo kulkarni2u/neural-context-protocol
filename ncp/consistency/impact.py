@@ -22,6 +22,7 @@ from typing import Any, Protocol
 from ncp.consistency.access import (
     PrincipalDirectory, Scope, authorize, in_pipeline, require_text, require_token,
 )
+from ncp.consistency.changes import record_changes
 from ncp.consistency.clock import Clock
 from ncp.consistency.contracts import link, place_hold, watch
 from ncp.consistency.errors import (
@@ -213,7 +214,7 @@ class ImpactEngine:
                 impact_ref = "imp_" + digest(*scope.key, change_id)[:24]
                 now = self.clock.now()
                 self._commit(connection, scope, walk, affected, source, current_revision, change_id,
-                             impact_ref, prepared)
+                             impact_ref, prepared, 1)
                 connection.execute(
                     "INSERT INTO impacts (principal_scope, pipeline_id, change_id, impact_ref, payload_sha256,"
                     " actor, source_id, old_revision, new_revision, current_revision, out_of_order, status,"
@@ -280,7 +281,7 @@ class ImpactEngine:
         prepared = self._prepare(scope, walk, affected)
         with self.state.transaction() as connection:
             self._commit(connection, scope, walk, affected, row["source_id"], row["current_revision"],
-                         change_id, row["impact_ref"], prepared)
+                         change_id, row["impact_ref"], prepared, row["walk_revision"] + 1)
             updated = connection.execute(
                 "UPDATE impacts SET status=?, cursor_json=?, walk_revision=walk_revision+1, updated_at=?"
                 " WHERE seq=? AND walk_revision=?",
@@ -406,7 +407,7 @@ class ImpactEngine:
 
     def _commit(
         self, connection: sqlite3.Connection, scope: Scope, walk: Walk, affected: dict[str, str],
-        source_id: str, current_revision: str, change_id: str, impact_ref: str, prepared: Any,
+        source_id: str, current_revision: str, change_id: str, impact_ref: str, prepared: Any, walk_pass: int,
     ) -> None:
         """Open holds and queue warnings for the chunks reached in this pass.
 
@@ -417,6 +418,7 @@ class ImpactEngine:
             return
         lineage = frozenset(walk.lineage)
         owners: list[str] = []
+        held: list[str] = []
         for chunk_id in affected:
             rows = connection.execute(
                 "SELECT c.contract_id, c.principal, c.expires_at, a.key, a.expected_revision, a.required"
@@ -439,11 +441,15 @@ class ImpactEngine:
                     continue
                 opened = place_hold(self.state, connection, scope, row["contract_id"], source_id, chunk_id,
                                     current_revision, change_id=change_id, lineage=lineage)
+                if opened:
+                    held.append(row["contract_id"])
                 if opened or self._is_open(connection, scope, row["contract_id"], current_revision):
                     if row["contract_id"] not in walk.contracts:
                         walk.contracts.append(row["contract_id"])
                     if row["expires_at"] > self.clock.now():
                         owners.append(row["principal"])
+        # Each pass is a change of its own: a task it reaches may have been reported, and checked, before.
+        record_changes(self.state, connection, scope, held, "source_changed", f"impact:{change_id}:{walk_pass}")
         if self.planner is not None:
             # Same transaction as the holds: neither can exist without the other.
             self.planner.enqueue(connection, scope, Committed(

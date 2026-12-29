@@ -1,0 +1,28 @@
+{
+  "about": "A cursor from before a restore, or one that expired, is replaced. No event of the lost time is made up.",
+  "saved_cursor": "c10",
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c10",
+        "limit": 50
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [],
+        "next_cursor": "c200",
+        "has_more": false,
+        "resync_required": true
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c200",
+    "recheck": [],
+    "advisory": [],
+    "full_checks": 1,
+    "rejected": 0
+  }
+}

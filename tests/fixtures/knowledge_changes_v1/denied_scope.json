@@ -1,0 +1,24 @@
+{
+  "about": "A refusal has a fixed form and says nothing about what is protected.",
+  "saved_cursor": "c10",
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c10",
+        "limit": 50
+      },
+      "response": {
+        "available": false,
+        "error": "access_denied"
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c10",
+    "recheck": [],
+    "advisory": [],
+    "full_checks": 0,
+    "rejected": 1
+  }
+}

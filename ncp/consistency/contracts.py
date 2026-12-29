@@ -20,13 +20,14 @@ from uuid import uuid4
 from ncp.consistency.access import (
     Grant, PrincipalDirectory, Scope, authorize, in_pipeline, require_text, require_token,
 )
+from ncp.consistency.changes import record_changes
 from ncp.consistency.clock import Clock
 from ncp.consistency.errors import (
     AccessDenied, AssumptionFailed, EvidenceRejected, EvidenceUnavailable, ImpactIncomplete,
     InvalidInput, NotFound, RevisionConflict,
 )
 from ncp.consistency.sources import SourceState, Sources, is_held, read_value
-from ncp.consistency.state import Sidecar, dumps
+from ncp.consistency.state import Sidecar, digest, dumps
 from ncp.consistency.witness import recovery_pending, require_reviewed
 
 MAX_ASSUMPTIONS = 256
@@ -291,6 +292,7 @@ class ContractRegistry:
         self.state.audit(connection, scope, "contract_registered", "contract", contract.contract_id,
                          to_state="active", assumptions=len(contract.assumptions),
                          access_filtered=access_filtered)
+        self._changed(connection, scope, contract.contract_id, 1)
 
     # -- read ------------------------------------------------------------
 
@@ -458,12 +460,16 @@ class ContractRegistry:
                 return contract.revision
             if latest[0].revision != contract.revision:
                 return latest[0].revision  # already moved on; this reading is out of date
-            for required_revision, source_id in check.drift.items():
+            opened = [
                 place_hold(
                     self.state, connection, scope, contract.contract_id, source_id, source_id,
                     required_revision, change_id="validate",
                     lineage=lineages[source_id],
-                )
+                ) for required_revision, source_id in check.drift.items()
+            ]
+            if any(opened):
+                record_changes(self.state, connection, scope, [contract.contract_id], "source_changed",
+                               f"validate:{contract.contract_id}:{contract.revision}")
             refreshed = self._load(connection, scope, contract.contract_id)
             assert refreshed is not None
             return refreshed[0].revision
@@ -552,6 +558,7 @@ class ContractRegistry:
             self.state.audit(connection, scope, "contract_revalidated", "contract", contract_id,
                              from_state="held" if holds else "active", to_state="active",
                              holds_cleared=len(latest[1]), evidence=sorted(set(cited.values())))
+            self._changed(connection, scope, contract_id, new_revision)
         return Validation(ContractStatus.VALID, contract_id, new_revision, now, (), check.warnings,
                           check.observed)
 
@@ -589,6 +596,7 @@ class ContractRegistry:
             )
             new_revision = bump(connection, scope, contract_id, now)
             self.state.audit(connection, scope, "contract_renewed", "contract", contract_id, to_state="active")
+            self._changed(connection, scope, contract_id, new_revision)
         return Validation(ContractStatus.VALID, contract_id, new_revision, now, (), check.warnings,
                           check.observed)
 
@@ -607,10 +615,11 @@ class ContractRegistry:
                 "UPDATE contracts SET status='retired' WHERE principal_scope=? AND pipeline_id=? AND contract_id=?",
                 (*scope.key, contract_id),
             )
-            bump(connection, scope, contract_id, now)
+            new_revision = bump(connection, scope, contract_id, now)
             self.state.audit(connection, scope, "contract_retired", "contract", contract_id,
                              from_state="active", to_state="retired", reason=reason,
                              open_holds=len(loaded[1]))
+            self._changed(connection, scope, contract_id, new_revision)
 
     def hold_active(self, change_id: str, scope: Scope) -> None:
         """Make every active contract of the pipeline need fresh evidence, whoever owns it. Reviewers only.
@@ -628,13 +637,27 @@ class ContractRegistry:
         states = self.sources.resolve_many(wanted, self._pipeline_view(scope), now=self.clock.now())
         lineages = {source_id: self.sources.lineage(state) for source_id, state in states.items()}
         with self.state.transaction() as connection:
-            for contract_id, source_id in connection.execute(required, scope.key).fetchall():
-                if source_id in states:  # else it was registered just now, against what is current
-                    place_hold(self.state, connection, scope, contract_id, source_id, source_id,
+            opened = [
+                contract_id for contract_id, source_id in connection.execute(required, scope.key).fetchall()
+                if source_id in states  # else it was registered just now, against what is current
+                and place_hold(self.state, connection, scope, contract_id, source_id, source_id,
                                states[source_id].revision or f"{source_id}@{'0' * 16}", change_id=change_id,
                                lineage=lineages[source_id], again=True)
+            ]
+            if opened:
+                # What is held is part of it: with the same change_id, a contract registered since is another event.
+                held = connection.execute(
+                    "SELECT contract_id, revision FROM contracts WHERE principal_scope=? AND pipeline_id=? AND"
+                    " contract_id IN (SELECT value FROM json_each(?)) ORDER BY contract_id",
+                    (*scope.key, dumps(sorted(set(opened))))).fetchall()
+                record_changes(self.state, connection, scope, opened, "hold_changed",
+                               f"hold:{change_id}:{digest(*map(tuple, held))[:16]}")
 
     # -- helpers ---------------------------------------------------------
+
+    def _changed(self, connection: sqlite3.Connection, scope: Scope, contract_id: str, revision: int) -> None:
+        record_changes(self.state, connection, scope, [contract_id], "contract_changed",
+                       f"contract:{contract_id}:{revision}")
 
     def evidence(
         self, evidence_ids: Sequence[str], revisions: set[str], scope: Scope, grant: Grant,

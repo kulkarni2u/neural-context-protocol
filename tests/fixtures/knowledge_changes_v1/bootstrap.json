@@ -1,0 +1,28 @@
+{
+  "about": "A client without a cursor gets a fresh one and no events. It checks every tracked task before it saves the cursor.",
+  "saved_cursor": null,
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": null,
+        "limit": 50
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [],
+        "next_cursor": "c10",
+        "has_more": false,
+        "resync_required": true
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c10",
+    "recheck": [],
+    "advisory": [],
+    "full_checks": 1,
+    "rejected": 0
+  }
+}

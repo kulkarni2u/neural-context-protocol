@@ -1,0 +1,65 @@
+{
+  "about": "The client stopped before it saved c11 and gets the same page again.",
+  "saved_cursor": "c10",
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c10",
+        "limit": 50
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+          {
+            "event_id": "ev11",
+            "task_id": "size",
+            "kind": "source_changed",
+            "signal": "recheck",
+            "revision": 8,
+            "reason": "revision_changed",
+            "observed_at": "2026-12-29T18:00:00Z"
+          }
+        ],
+        "next_cursor": "c11",
+        "has_more": false,
+        "resync_required": false
+      }
+    },
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c10",
+        "limit": 50
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+          {
+            "event_id": "ev11",
+            "task_id": "size",
+            "kind": "source_changed",
+            "signal": "recheck",
+            "revision": 8,
+            "reason": "revision_changed",
+            "observed_at": "2026-12-29T18:00:00Z"
+          }
+        ],
+        "next_cursor": "c11",
+        "has_more": false,
+        "resync_required": false
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c11",
+    "recheck": [
+      "size"
+    ],
+    "advisory": [],
+    "full_checks": 0,
+    "rejected": 0
+  }
+}
