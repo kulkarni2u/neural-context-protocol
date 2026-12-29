@@ -98,6 +98,10 @@ class Deployment:
         assert await self.raw("write", chunk, allow_duplicate=True)
         return chunk_id
 
+    def state_rows(self, sql: str, *values: Any) -> list[tuple[Any, ...]]:
+        with self.state.read() as connection:
+            return [tuple(row) for row in connection.execute(sql, values)]
+
     async def edge(self, src: str, dst: str, edge_type: str = "derived_from") -> None:
         await self.raw("add_chunk_edges", [ChunkEdge(src_chunk_id=src, dst_chunk_id=dst, edge_type=edge_type)])
 

@@ -147,6 +147,11 @@ CHANGES: tuple[str, ...] = (
         {_NS}, principal TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
         task TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER, change TEXT NOT NULL, observed_at REAL NOT NULL,
         PRIMARY KEY (principal_scope, pipeline_id, principal, seq))""",
+    # The last deadline reported per contract, so that a worker says it once, also after a restart.
+    f"""CREATE TABLE IF NOT EXISTS change_marks (
+        {_NS}, contract_id TEXT NOT NULL, kind TEXT NOT NULL, generation TEXT NOT NULL,
+        revision INTEGER NOT NULL, at REAL NOT NULL,
+        PRIMARY KEY (principal_scope, pipeline_id, contract_id, kind))""",
 )
 
 # What every sidecar has.

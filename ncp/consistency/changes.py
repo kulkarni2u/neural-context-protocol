@@ -204,6 +204,11 @@ def prune_changes(connection: sqlite3.Connection, scope: Scope, now: float) -> i
 # -- reading --------------------------------------------------------------
 
 
+def require_limit(limit: object) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE:
+        raise InvalidInput(f"limit must be an integer from 1 to {MAX_PAGE}")
+
+
 def changes_page(
     connection: sqlite3.Connection, scope: Scope, project: str, cursor: str | None, limit: int = DEFAULT_PAGE,
     *, complete: bool = True,
@@ -213,8 +218,7 @@ def changes_page(
     ``complete=False`` says that some change of the pipeline is not followed up
     yet: then no page can be relied on, and the client has to look for itself.
     """
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE:
-        raise InvalidInput(f"limit must be an integer from 1 to {MAX_PAGE}")
+    require_limit(limit)
     feed = active_feed(connection)
     if feed is None:
         raise FeedOff("changes are not recorded for this sidecar")

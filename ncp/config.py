@@ -416,6 +416,28 @@ DEFAULT_CONFIG = {
 }
 
 
+class KnowledgeChangesConfig(BaseModel):
+    """``[knowledge.changes]``: the change feed and its tool. See ``docs/integration/changes.md``.
+
+    ``enabled`` offers the tool; changes are recorded once a reviewer has turned
+    the feed on for the sidecar, which is also when ``max_events`` (per
+    principal and pipeline) and ``max_age_seconds`` are taken over. The rest is
+    for the maintenance worker: how long before a deadline to warn, and how many
+    computed drift readings in a row have to reach ``drift_threshold``. Drift is
+    only looked at with ``[drift] drift_computed_enabled``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    max_events: int = Field(default=10_000, ge=100, le=1_000_000)
+    max_age_seconds: float = Field(default=7 * 86400.0, ge=60, allow_inf_nan=False)
+    expiry_horizon_seconds: float = Field(default=900.0, ge=0, allow_inf_nan=False)
+    # Lexical drift is 1 only if a task shares no word with the turns before it, and close to 1 for most others.
+    drift_threshold: float = Field(default=1.0, gt=0, le=1)
+    drift_readings: int = Field(default=3, ge=1, le=20)
+
+
 class KnowledgeConfig(BaseModel):
     """``[knowledge]``: protected reads and the knowledge tools. Off by default; see ``docs/integration``.
 
@@ -438,11 +460,14 @@ class KnowledgeConfig(BaseModel):
     access_policy: str | None = None
     strict_checks: bool = False
     witness: str = Field(default="store", min_length=1)
+    changes: KnowledgeChangesConfig = KnowledgeChangesConfig()
 
     @model_validator(mode="after")
     def _complete(self) -> KnowledgeConfig:
         if self.enabled and not (self.sidecar and self.principal_scope and self.access_policy):
             raise ValueError('[knowledge] needs sidecar, principal_scope and access_policy (a file, or "none")')
+        if self.changes.enabled and not self.enabled:
+            raise ValueError("[knowledge.changes] needs [knowledge]")
         return self
 
 
