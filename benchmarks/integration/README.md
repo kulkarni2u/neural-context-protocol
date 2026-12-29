@@ -399,8 +399,9 @@ Before is `554fb4d`:
 ## Following changes
 
 What [the change feed](../../docs/integration/changes.md) costs (`changes.py`), and the
-Kafka scenario from end to end (`changes_scenario.py`), at revision `cd4e6fc` on the
-machine above, one after another. Two minutes for both, on each backend:
+Kafka scenario from end to end (`changes_scenario.py`), at revision `cd4e6fc`, one after
+another, on 4 vCPUs of an Intel Xeon at 2.30 GHz with Python 3.13.18, so not on the machine
+of the tables above. Two minutes for both, on each backend:
 
 ```bash
 python -m benchmarks.integration.changes_scenario --output benchmarks/integration/phase6a/scenario-sqlite.json
