@@ -156,6 +156,10 @@ A sidecar on which the feed was never turned on is not changed by the upgrade.
 
 ## Limits
 
+- Stop a worker with `SIGTERM` or `SIGINT`, not `SIGKILL`. One that is killed right before a
+  commit leaves the sidecar [`unresolved`](README.md#what-a-pause-looks-like): as after a
+  restore, reads, writes and this tool pause until a reviewer has run `ncp knowledge reopen`.
+  This is not new with the feed.
 - Changes made to the store directly are found by the worker, so its interval is the
   delay. See [the latency window](../consistency/contracts.md#the-latency-window).
 - One task per event: a change that affects 50 tasks is 50 events.
