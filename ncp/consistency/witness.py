@@ -145,6 +145,14 @@ def bound_projects(connection: sqlite3.Connection) -> list[str]:
     return [row[0] for row in rows if row[0]]
 
 
+def bound_project(connection: sqlite3.Connection, principal_scope: str) -> str | None:
+    """The project this principal scope is bound to, if it is bound."""
+    row = connection.execute(
+        "SELECT json_extract(detail_json, '$.project') FROM audit WHERE principal_scope=? AND pipeline_id=?"
+        " AND entity_kind=? AND entity_id=? ORDER BY seq DESC LIMIT 1", (principal_scope, *BINDING)).fetchone()
+    return None if row is None else row[0]
+
+
 def read_enrolment(connection: sqlite3.Connection) -> Enrolment | None:
     return _enrolment(_ENROLMENTS.read(connection))
 

@@ -223,9 +223,27 @@ async def _elsewhere(scene: Scene, action: str, kill: Any = None, **options: Any
     return await anyio.to_thread.run_sync(lambda: _finish(_start(scene, action, kill, **options)))
 
 
+def _dies_after(store: Any, name: str) -> None:
+    if hasattr(store, "async_get_chunk_records_by_ids"):
+        name = f"async_{name}"
+        real = getattr(store, name)
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            await real(*args, **kwargs)
+            os._exit(9)
+    else:
+        real = getattr(store, name)
+
+        def call(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            real(*args, **kwargs)
+            os._exit(9)
+    setattr(store, name, call)
+
+
 def child(text: str) -> None:
     """Dies at ``kill``: ``["before" | "after", n]`` is around the n-th change of the witness, ``"link"`` after its file
-    is made, ``"written"`` after the first chunk that is written to the store."""
+    is made, ``"written"`` after the first chunk that is written to the store, ``["store", name]`` after the first call of
+    that method of the store."""
     spec = json.loads(text)
     changes = [0]
 
@@ -254,6 +272,8 @@ def child(text: str) -> None:
     config = load_config(cwd=spec["project"])
 
     def run(store: Any) -> dict[str, Any]:
+        if spec["kill"] and spec["kill"][0] == "store":
+            _dies_after(store, spec["kill"][1])
         try:
             action = _apply_here if spec["action"] == "apply" else getattr(recovery, spec["action"])
             found = action(config, store, **spec["options"])

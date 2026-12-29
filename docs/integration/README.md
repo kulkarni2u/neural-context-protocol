@@ -542,11 +542,12 @@ with its data, and the sidecar is in step, reads go on right after the bind.
 - An older copy put in place by hand if the sidecar was never enrolled, or was enrolled
   with a witness file and the key says `store` now.
 - Whoever can write to both the sidecar and the witness.
-- A branch merge that was published after a backup from before `propose_merge`. The
-  restored sidecar does not know that proposal, so an added entry can be stored a
-  second time if somebody proposes the branch again and a reviewer approves it. Check
-  for the entry before approving, and abandon the branch if it is there. A published
-  entry that has since been removed is likewise not recognised under another request id.
+- A published branch entry, if the backup is so old that it lacks the branch itself, or if
+  the store was restored together with the sidecar. The record of what was published is in
+  the store, under the branch and the entry: a new branch is another one, and an older
+  store has neither the record nor, usually, the chunk. See
+  [what a reviewer compares then](../consistency/branches.md#after-a-restore). Everything
+  else is recognised, also after a backup from before `propose_merge`.
 - Two copies of a project, if a reviewer reopens the copy and afterwards the original:
   both go on, each on its own.
 - An older NCP version ignores the witness and the mark of `restore`, and lets an
@@ -596,7 +597,9 @@ and one read before it is enrolled. Writes are rare, reads are not cached.
 ## Turning it off again
 
 1. Pause the workers that rely on protected reads and whatever changes
-   dependencies: `python -m ncp.consistency pause`.
+   dependencies: `python -m ncp.consistency pause`. Finish the merges that
+   `unfinished_merges()` lists, or do not touch their branches until you are back on this
+   version.
 2. Keep the sidecar, its pending events and its audit trail. They are the only
    record of what is held.
 3. Then set `[knowledge] enabled = false`, stop passing guards, or go back to the
