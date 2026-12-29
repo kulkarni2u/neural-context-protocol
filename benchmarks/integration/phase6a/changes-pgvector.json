@@ -1,0 +1,132 @@
+{
+ "benchmark": "changes",
+ "backend": "pgvector",
+ "commit": "cd4e6fc9a724c5d40367a9e0c1b7ee2be8e7b28d",
+ "dirty": false,
+ "python": "3.13.18",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+ "poll": {
+  "nothing_new": {
+   "p50_ms": 1.16,
+   "p95_ms": 1.38,
+   "n": 100
+  },
+  "page_of_50": {
+   "p50_ms": 1.38,
+   "p95_ms": 1.65,
+   "n": 100
+  },
+  "first_page": {
+   "p50_ms": 1.13,
+   "p95_ms": 1.34,
+   "n": 100
+  },
+  "status_of_one_task": {
+   "p50_ms": 6.34,
+   "p95_ms": 7.31,
+   "n": 100
+  },
+  "all_of_it": {
+   "events": 9950,
+   "pages": 100,
+   "seconds": 0.16
+  }
+ },
+ "producer": {
+  "1_tasks": {
+   "off": {
+    "p50_ms": 8.93,
+    "p95_ms": 10.4,
+    "n": 25
+   },
+   "on": {
+    "p50_ms": 9.1,
+    "p95_ms": 12.21,
+    "n": 25
+   }
+  },
+  "50_tasks": {
+   "off": {
+    "p50_ms": 12.71,
+    "p95_ms": 15.8,
+    "n": 25
+   },
+   "on": {
+    "p50_ms": 14.73,
+    "p95_ms": 18.03,
+    "n": 25
+   }
+  }
+ },
+ "sweep": {
+  "contracts": 1000,
+  "whole_pass_with_1000_warnings_s": 0.56,
+  "whole_pass_with_none_s": 0.29,
+  "warned": 1000,
+  "warned_again": 0
+ },
+ "delivery": {
+  "p50_ms": 477.09,
+  "p95_ms": 841.56,
+  "n": 20,
+  "worker_every_s": 1.0,
+  "client_every_s": 0.05,
+  "lost": 0
+ },
+ "recovery": {
+  "tasks": 500,
+  "feed_off": {
+   "p50_ms": 247.94,
+   "p95_ms": 251.26,
+   "n": 5
+  },
+  "feed_on": {
+   "p50_ms": 252.2,
+   "p95_ms": 309.38,
+   "n": 5
+  },
+  "old_cursors_resynced": 5
+ },
+ "warnings": {
+  "expiry": {
+   "tasks": 200,
+   "warned": 103,
+   "ran_out": 58,
+   "ran_out_reported": 58,
+   "warned_and_ran_out": 58,
+   "precision": 0.563,
+   "recall": 1.0,
+   "stopped_by_a_warning": 0
+  },
+  "drift": {
+   "tasks": 400,
+   "off_topic": 100,
+   "at_0.9": {
+    "warned": 400,
+    "off_topic": 100,
+    "precision": 0.25,
+    "recall": 1.0
+   },
+   "at_0.95": {
+    "warned": 96,
+    "off_topic": 95,
+    "precision": 0.99,
+    "recall": 0.95
+   },
+   "at_0.98": {
+    "warned": 79,
+    "off_topic": 79,
+    "precision": 1.0,
+    "recall": 0.79
+   },
+   "at_1.0": {
+    "warned": 18,
+    "off_topic": 18,
+    "precision": 1.0,
+    "recall": 0.18
+   },
+   "later_invalidated": "unavailable"
+  }
+ },
+ "problems": []
+}

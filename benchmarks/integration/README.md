@@ -396,6 +396,74 @@ Before is `554fb4d`:
 
 `phase5/startup-*.json` has all counts, with commits, sampled lock waits and messages.
 
+## Following changes
+
+What [the change feed](../../docs/integration/changes.md) costs (`changes.py`), and the
+Kafka scenario from end to end (`changes_scenario.py`), at revision `cd4e6fc` on the
+machine above, one after another. Two minutes for both, on each backend:
+
+```bash
+python -m benchmarks.integration.changes_scenario --output benchmarks/integration/phase6a/scenario-sqlite.json
+python -m benchmarks.integration.changes --output benchmarks/integration/phase6a/changes-sqlite.json
+```
+
+| p50 / p95 in ms | n | SQLite | pgvector |
+|---|---|---|---|
+| Poll, nothing new, 9,950 events in the stream | 100 | 1.0 / 1.0 | 1.2 / 1.4 |
+| Poll, a page of 50 | 100 | 1.2 / 1.2 | 1.4 / 1.7 |
+| `status` of one task, for comparison | 100 | 4.9 / 5.1 | 6.3 / 7.3 |
+| Recording a change that affects 1 task, feed off → on | 25 | 8.5 / 10.4 → 8.8 / 9.4 | 8.9 / 10.4 → 9.1 / 12.2 |
+| Recording a change that affects 50 tasks, feed off → on | 25 | 12.1 / 14.1 → 13.8 / 15.4 | 12.7 / 15.8 → 14.7 / 18.0 |
+| Closing a restore with 500 tasks, feed off → on | 5 | 241 / 244 → 241 / 301 | 248 / 251 → 252 / 309 |
+| Write of a source until a client has the event | 20 | 519 / 832 | 477 / 842 |
+
+- A poll reads the sidecar and the witness and nothing else, so its cost does not depend on
+  the project.
+- The delay is the interval of the worker, here 1 s, and hardly anything else.
+- One pass over 1,000 contracts that all need a warning takes 0.6 s, and 0.3 s when there is
+  nothing new to say. The second pass repeated 0 of the 1,000 warnings.
+
+**Warnings** on made-up histories with a fixed seed. They show how warnings are counted, not
+how good they are in real work:
+
+| | Warned | Right | Precision | Recall |
+|---|---|---|---|---|
+| Expiry within 15 minutes, 200 tasks, 58 ran out | 103 | 58 | 0.56 | 1.0 |
+| Drift ≥ 0.9, three times, 400 tasks, 100 off topic | 400 | 100 | 0.25 | 1.0 |
+| Drift ≥ 0.95 | 96 | 95 | 0.99 | 0.95 |
+| Drift ≥ 0.98 | 79 | 79 | 1.0 | 0.79 |
+| Drift = 1.0 (the default) | 18 | 18 | 1.0 | 0.18 |
+
+- The other 45 expiry warnings were for tasks that renewed in the last 15 minutes. All 58
+  contracts that ran out were reported, and no warning placed a hold.
+- At 0.9 the lexical score flags every task. The default misses most, but is not wrong here.
+- Whether tasks with drift were invalidated *later* is `"unavailable"`: made-up turns
+  cannot say.
+
+**The scenario** passes all its checks on both backends. `phase6a/scenario-*.json` has
+the checks, the counts and the recorded session, with ids and cursors replaced by names.
+13 events led to 13 alerts, none twice. Warnings paused nothing. With the feed, 0 model calls
+were spent on the outdated task, and 1 without it; the write was refused either way. The
+provider is a counter, so this says nothing about money.
+
+**Protected streams** against `3aba6a0`, the revision before the feed: 1,000 dependencies,
+enrolled, five pairs, run twice.
+
+```bash
+git worktree add /tmp/ncp-main 3aba6a0
+python -m benchmarks.integration.streams --baseline /tmp/ncp-main --enrolled --sizes 1000 --output benchmarks/integration/phase6a/streams-sqlite-enrolled.json
+```
+
+- Statements per piece and peak memory are the same in every row.
+- `regressions` lists 6 and 5 rows on SQLite, 3 and 2 on pgvector. As a control, the same
+  code was compared with itself (`control-*.json`): 2 rows on SQLite and 5 on pgvector, by
+  up to 25%. Most rows did not come back in the second run.
+- **One kind did**: the p95 of the *first* piece in 21-piece streams with nothing else
+  running, on SQLite with holds (+18% and +20%; control -3%) and on pgvector without
+  (+23% and +27%; control +8%). Its p50 is within 2% there, apart from +19% in the first
+  pgvector run. With 10 streams in a run, p95 is the slowest one. Opening a sidecar cold is not
+  slower than before. The cause was not found.
+
 ## Compared with the reviewed version
 
 The version before the review fixes (`526d81b`) was measured again right after,
