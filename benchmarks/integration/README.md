@@ -268,6 +268,42 @@ alone does. p95 between two pieces:
 Linux, Python 3.11.18, SQLite 3.45.1, PostgreSQL 16.16 with pgvector 1.0.0 and Redis
 7.4.12 on the same machine and nothing else running.
 
+## Opening a store (Phase 5A)
+
+`startup.py` opens pgvector stores while another connection writes, and counts what
+fails, waits, is lost or stays open: four openers start together, half of them sync and
+half async, and one writer never repeats a write. It needs a server that nothing else uses.
+
+```bash
+python -m benchmarks.integration.startup --output startup-after.json
+PYTHONPATH=/tmp/ncp-main python benchmarks/integration/startup.py --scenario current --output startup-before.json
+```
+
+Before is `554fb4d`:
+
+| Schema | | Rounds | Openers that failed | Writes that failed | Deadlocks | Opening, p50 / p95 in ms |
+|---|---|---|---|---|---|---|
+| up to date | before | 100 | 213 of 400, `40P01` | 177 of 523 | 390 | 2,028 / 4,039 |
+| up to date | after | 100 | 0 of 400 | 0 of 319 | 0 | 17 / 24 |
+| none yet | before | 10 | 0 of 40 | – | 0 | 114 / 151 |
+| none yet | after | 25 | 0 of 100 | – | 0 | 103 / 120 |
+| outdated | before | 10 | 14 of 40, `40P01` | 21 of 84 | 35 | 2,057 / 4,071 |
+| outdated | after | 25 | 0 of 100 | 0 of 273 | 0 | 43 / 52 |
+| outdated, the server ends one opener | after | 10 | that one, `57P01` | 0 of 124 | 0 | 45 / 53 |
+| outdated, a session keeps a lock | after | 1 | all 4, `55P03`, after 61 to 62 s | – | 0 | – |
+
+- With a schema that is up to date no opener and no writer waited for a lock: opening
+  one is a query on the catalog. Before, every opening ran all DDL and held the locks of
+  many tables at once.
+- No write that was acknowledged is missing, in either version. A write that fails is not
+  repeated by the store, so before the change each of them was lost to its caller.
+- After every round the schema was complete and no connection of an opener was left.
+- Before, the opening that should repair an interrupted one ended in a deadlock too, so
+  that row has no "before". Neither has the last: that version waits for the lock without
+  an end.
+
+`phase5/startup-*.json` has all counts, with commits, sampled lock waits and messages.
+
 ## Compared with the reviewed version
 
 The version before the review fixes (`526d81b`) was measured again right after,

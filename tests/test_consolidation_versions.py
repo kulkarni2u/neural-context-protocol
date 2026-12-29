@@ -91,6 +91,7 @@ async def test_async_consolidate_skips_superseded_and_repoints() -> None:
         {**_make_chunk_row(chunk_id="K", content=CONTENT, base_trust=0.9), "superseded_by": None},
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
     report = await store.async_consolidate()
     assert report.merge_log[0]["kept"] == "K" and report.merge_log[0]["merged"] == ["X"]

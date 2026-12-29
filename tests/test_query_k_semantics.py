@@ -186,7 +186,7 @@ def test_pgvector_vector_rerank_slice_respects_k() -> None:
         for i in range(10)
     ]
 
-    call_count = [0]
+    call_count = [1]  # opening the store reads its schema
 
     def factory(dsn: str) -> MagicMock:
         conn = MagicMock()
@@ -209,6 +209,7 @@ def test_pgvector_vector_rerank_slice_respects_k() -> None:
     mock_reranker.enabled = True
 
     store = _pgvector_store_with_factory(factory)
+    call_count[0] = 0
     store.reranker = mock_reranker
 
     # reranker.rerank returns same list; after fix, slice should be [:k] = [:8]

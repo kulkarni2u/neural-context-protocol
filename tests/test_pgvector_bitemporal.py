@@ -95,11 +95,11 @@ def test_pgvector_write_rejects_atomic_ownership_conflict() -> None:
 
 def test_pgvector_write_rejects_cross_pipeline_scalar_edge() -> None:
     conn = _make_mock_conn()
+    store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
     conn.cursor.return_value.fetchall.side_effect = [
         [],  # existing outgoing derivation edges
         [{"chunk_id": "victim", "pipeline_id": "pipeline_A", "base_trust": 0.8, "scope": "pipeline"}],
     ]
-    store = PgvectorStore("postgresql://localhost/test", connect_factory=lambda dsn: conn)
     store._soft_gc = MagicMock()  # type: ignore[method-assign]
     store._assert_src_immutable = MagicMock()  # type: ignore[method-assign]
     store._is_duplicate = MagicMock(return_value=False)  # type: ignore[method-assign]
@@ -327,12 +327,13 @@ async def test_async_pgvector_write_rejects_cross_pipeline_scalar_edge() -> None
     from ncp.stores.pgvector_async import AsyncPgvectorStore
 
     mock_pool = _make_async_pool()
+    with patch("psycopg_pool.AsyncConnectionPool", return_value=mock_pool):
+        store = AsyncPgvectorStore("postgresql://localhost/test")
+    await store.open()  # reads the schema
     mock_pool._cur.fetchall.side_effect = [
         [],  # existing outgoing derivation edges
         [{"chunk_id": "victim", "pipeline_id": "pipeline_A", "base_trust": 0.8, "scope": "pipeline"}],
     ]
-    with patch("psycopg_pool.AsyncConnectionPool", return_value=mock_pool):
-        store = AsyncPgvectorStore("postgresql://localhost/test")
 
     store._async_soft_gc = AsyncMock()  # type: ignore[method-assign]
     store._async_assert_src_immutable = AsyncMock()  # type: ignore[method-assign]

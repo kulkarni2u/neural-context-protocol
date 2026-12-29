@@ -46,7 +46,9 @@ class _FakeCursor:
         self._rows = []
         params = params or ()
 
-        if "CREATE EXTENSION IF NOT EXISTS vector;" in sql:
+        if "CREATE EXTENSION IF NOT EXISTS vector;" in sql or "SET LOCAL lock_timeout" in sql:
+            return
+        if "pg_catalog.pg_extension" in sql:  # which parts of the schema there are: none
             return
         if (
             "SELECT src, written_by, pipeline_id FROM" in normalized
@@ -543,9 +545,12 @@ def test_pgvector_store_initializes_schema_with_fake_connection() -> None:
     assert isinstance(store, PgvectorStore)
     assert connection.committed is True
     assert connection.closed is True
-    assert "CREATE EXTENSION IF NOT EXISTS vector;" in connection.cursors[0].executed[0]
-    assert "CREATE SCHEMA IF NOT EXISTS ncp_test;" in connection.cursors[0].executed[0]
-    assert "demo_chunks" in connection.cursors[0].executed[0]
+    look, lock, look_again, create = [sql for cursor in connection.cursors for sql in cursor.executed]
+    assert "pg_catalog" in look and look_again == look
+    assert "pg_advisory_xact_lock(hashtextextended(lower('ncp.schema:ncp_test'), 0))" in lock
+    assert "CREATE EXTENSION IF NOT EXISTS vector;" in create
+    assert "CREATE SCHEMA IF NOT EXISTS ncp_test;" in create
+    assert "demo_chunks" in create
 
 
 def test_pgvector_store_write_query_and_restart_with_fake_connection() -> None:

@@ -66,6 +66,13 @@ _DOWN_RE = re.compile(r"^\s*--\s*DOWN\s*$", re.MULTILINE | re.IGNORECASE)
 _UP_RE = re.compile(r"^\s*--\s*UP\s*$", re.MULTILINE | re.IGNORECASE)
 
 
+# The lock of a store that updates its schema when it is opened (PGVECTOR_SCHEMA_TEMPLATE): the two create the same
+# things. Until the transaction ends, or for all migrations of a run: between two of them a table may lack columns
+# that a store needs.
+_SCHEMA_KEY = "hashtextextended(lower('ncp.schema:{schema}'), 0)"
+_SCHEMA_LOCK = f"SELECT pg_advisory_xact_lock({_SCHEMA_KEY})"
+
+
 class MigrationRunner:
     def __init__(
         self,
@@ -148,7 +155,7 @@ class MigrationRunner:
         )
         cur = self._conn.cursor()
         try:
-            cur.execute(create_schema_sql)
+            cur.execute(f"{self._sub(_SCHEMA_LOCK)}; {create_schema_sql}")
             cur.execute(create_table_sql)
             self._conn.commit()
         finally:
@@ -219,10 +226,13 @@ class MigrationRunner:
                     "Could not acquire advisory lock — another migration may be running"
                 )
             applied: list[dict[str, Any]] = []
+            schema_locked = False
             try:
                 pending = self.pending()
                 if not pending:
                     return []
+                cur.execute(self._sub(f"SELECT pg_advisory_lock({_SCHEMA_KEY})"))
+                schema_locked = True
                 for mf in pending:
                     up_sql, _ = self.parse_sections(mf.path.read_text())
                     if not up_sql:
@@ -248,6 +258,8 @@ class MigrationRunner:
                 ) from exc
             finally:
                 try:
+                    if schema_locked:
+                        cur.execute(self._sub(f"SELECT pg_advisory_unlock({_SCHEMA_KEY})"))
                     cur.execute("SELECT pg_advisory_unlock(%s::bigint)", (lock_key,))
                     self._conn.commit()
                 except Exception:
@@ -306,6 +318,7 @@ class MigrationRunner:
                 # table gone by the time we tried to DELETE from it. Both run in
                 # one transaction, so on success they commit together and on
                 # DOWN failure the rollback restores the version row.
+                cur.execute(self._sub(_SCHEMA_LOCK))
                 cur.execute(f"DELETE FROM {self._vtable()} WHERE version = %s", (version,))
                 cur.execute(substituted)
                 self._conn.commit()

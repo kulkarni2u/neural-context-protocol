@@ -198,6 +198,7 @@ async def test_async_calibrate_batch_decay_eligible_chunk() -> None:
         src="agent_inferred",
     )
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = AsyncMock(side_effect=[[row], []])
 
     report = await store.async_calibrate(decay_factor=0.85)
@@ -225,6 +226,7 @@ async def test_async_calibrate_batch_decay_young_chunk_skipped() -> None:
         created_at=recent_created_at,
     )
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = AsyncMock(side_effect=[[row], []])
 
     report = await store.async_calibrate()  # default recency_half_life_seconds=14400
@@ -246,6 +248,7 @@ async def test_async_calibrate_feedback_mode_boosts_trust() -> None:
         retrieval_count=5,
     )
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = AsyncMock(side_effect=[[row], [], [], []])
 
     report = await store.async_calibrate(feedback_mode=True, feedback_weight=0.15)
@@ -269,6 +272,7 @@ async def test_async_calibrate_feedback_mode_rolls_up_reputation() -> None:
         written_by="agent_async",
     )
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = AsyncMock(side_effect=[[row], [], [], []])
 
     report = await store.async_calibrate(feedback_mode=True, feedback_weight=0.15)

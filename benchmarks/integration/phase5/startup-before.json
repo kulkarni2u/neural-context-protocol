@@ -1,0 +1,118 @@
+{
+ "ncp": "554fb4d",
+ "python": "3.13.18",
+ "openers": 4,
+ "scenarios": {
+  "current": {
+   "rounds": 100,
+   "openers": {
+    "40P01": 213,
+    "ok": 187
+   },
+   "messages": [
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 28059 waits for ShareLock on relation 33153 of database 16384; blocked by process 28049.\nProcess 28049 waits for RowExclusiveLock on relation 33124 of database 16384; blocked by process 28059.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 28066 waits for ShareLock on relation 33153 of database 16384; blocked by process 28049.\nProcess 28049 waits for RowExclusiveLock on relation 33124 of database 16384; blocked by process 28066.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 28086 waits for ShareLock on relation 33153 of database 16384; blocked by process 28049.\nProcess 28049 waits for RowExclusiveLock on relation 33124 of database 16384; blocked by process 28086.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 28130 waits for ShareLock on relation 33153 of database 16384; blocked by process 28051.\nProcess 28051 waits for RowExclusiveLock on relation 33124 of database 16384; blocked by process 28130.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 28184 waits for ShareLock on relation 33153 of database 16384; blocked by process 28049.\nProcess 28049 waits for RowExclusiveLock on relation 33124 of database 16384; blocked by process 28184.\nHINT:  See server log for query details."
+   ],
+   "open_ms": {
+    "p50": 2027.7,
+    "p95": 4039.3,
+    "max": 5039.3
+   },
+   "writer": {
+    "acknowledged": 346,
+    "errors": {
+     "40P01": 177
+    },
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 2027.3
+   },
+   "server": {
+    "commits": 4579,
+    "deadlocks": 390,
+    "lock_wait_samples": {
+     "opener:relation": 113967,
+     "opener:advisory": 168457,
+     "writer:relation": 113841
+    },
+    "samples": 115156,
+    "longest_wait_ms": 5020.8
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "first": {
+   "rounds": 10,
+   "openers": {
+    "ok": 40
+   },
+   "messages": [],
+   "open_ms": {
+    "p50": 114.3,
+    "p95": 151.1,
+    "max": 151.8
+   },
+   "writer": {
+    "acknowledged": 0,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 0.0
+   },
+   "server": {
+    "commits": 730,
+    "deadlocks": 0,
+    "lock_wait_samples": {
+     "opener:advisory": 717
+    },
+    "samples": 757,
+    "longest_wait_ms": 116.0
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "upgrade": {
+   "rounds": 10,
+   "openers": {
+    "40P01": 14,
+    "ok": 26
+   },
+   "messages": [
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 5964 waits for ShareLock on relation 64724 of database 59385; blocked by process 5947.\nProcess 5947 waits for RowExclusiveLock on relation 64695 of database 59385; blocked by process 5964.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 6109 waits for ShareLock on relation 64724 of database 59385; blocked by process 5946.\nProcess 5946 waits for RowExclusiveLock on relation 64695 of database 59385; blocked by process 6109.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 6181 waits for ShareLock on relation 64717 of database 59385; blocked by process 5947.\nProcess 5947 waits for RowExclusiveLock on relation 64724 of database 59385; blocked by process 6181.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 6446 waits for ShareLock on relation 64724 of database 59385; blocked by process 5946.\nProcess 5946 waits for RowExclusiveLock on relation 64695 of database 59385; blocked by process 6446.\nHINT:  See server log for query details.",
+    "DeadlockDetected: deadlock detected\nDETAIL:  Process 6612 waits for ShareLock on relation 64717 of database 59385; blocked by process 5946.\nProcess 5946 waits for RowExclusiveLock on relation 64724 of database 59385; blocked by process 6612.\nHINT:  See server log for query details."
+   ],
+   "open_ms": {
+    "p50": 2057.3,
+    "p95": 4070.9,
+    "max": 5059.2
+   },
+   "writer": {
+    "acknowledged": 63,
+    "errors": {
+     "40P01": 21
+    },
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 2020.7
+   },
+   "server": {
+    "commits": 10638,
+    "deadlocks": 35,
+    "lock_wait_samples": {
+     "control:relation": 24,
+     "writer:relation": 9970,
+     "opener:relation": 9983,
+     "opener:advisory": 16580
+    },
+    "samples": 10505,
+    "longest_wait_ms": 5018.4
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  }
+ },
+ "postgres": "16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)"
+}

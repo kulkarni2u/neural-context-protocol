@@ -1,0 +1,167 @@
+{
+ "ncp": "this tree",
+ "python": "3.13.18",
+ "openers": 4,
+ "scenarios": {
+  "current": {
+   "rounds": 100,
+   "openers": {
+    "ok": 400
+   },
+   "messages": [],
+   "open_ms": {
+    "p50": 16.6,
+    "p95": 23.5,
+    "max": 26.6
+   },
+   "writer": {
+    "acknowledged": 319,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 35.6
+   },
+   "server": {
+    "commits": 1862,
+    "deadlocks": 0,
+    "lock_wait_samples": {},
+    "samples": 941,
+    "longest_wait_ms": 0.0
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "first": {
+   "rounds": 25,
+   "openers": {
+    "ok": 100
+   },
+   "messages": [],
+   "open_ms": {
+    "p50": 103.4,
+    "p95": 120.4,
+    "max": 126.0
+   },
+   "writer": {
+    "acknowledged": 0,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 0.0
+   },
+   "server": {
+    "commits": 1811,
+    "deadlocks": 0,
+    "lock_wait_samples": {
+     "opener:advisory": 1825
+    },
+    "samples": 1233,
+    "longest_wait_ms": 103.9
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "upgrade": {
+   "rounds": 25,
+   "openers": {
+    "ok": 100
+   },
+   "messages": [],
+   "open_ms": {
+    "p50": 43.3,
+    "p95": 51.5,
+    "max": 54.1
+   },
+   "writer": {
+    "acknowledged": 273,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 25.5
+   },
+   "server": {
+    "commits": 1384,
+    "deadlocks": 0,
+    "lock_wait_samples": {
+     "control:relation": 26,
+     "opener:advisory": 457,
+     "writer:relation": 13,
+     "opener:relation": 28
+    },
+    "samples": 730,
+    "longest_wait_ms": 15.7
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "interrupted": {
+   "rounds": 10,
+   "openers": {
+    "ok": 30,
+    "57P01": 10
+   },
+   "messages": [
+    "AdminShutdown: terminating connection due to administrator command",
+    "NCPStoreUnavailableError: pgvector store operation failed at ...: terminating connection due to administrator command"
+   ],
+   "open_ms": {
+    "p50": 45.2,
+    "p95": 53.3,
+    "max": 53.6
+   },
+   "writer": {
+    "acknowledged": 124,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 27.3
+   },
+   "server": {
+    "commits": 853,
+    "deadlocks": 0,
+    "lock_wait_samples": {
+     "control:relation": 10,
+     "opener:advisory": 143,
+     "writer:relation": 6,
+     "opener:relation": 11
+    },
+    "samples": 533,
+    "longest_wait_ms": 13.0
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  },
+  "exhausted": {
+   "rounds": 1,
+   "openers": {
+    "55P03": 4
+   },
+   "messages": [
+    "NCPStoreUnavailableError: The pgvector schema 'ncp_open_815a9be6' is not up to date and could not be updated within 60 seconds, because another session keeps a lock (SQLSTATE 55P03, 18 attempts). What was done so far is kept: open the store again when the other session has finished.",
+    "NCPStoreUnavailableError: The pgvector schema 'ncp_open_815a9be6' is not up to date and could not be updated within 60 seconds, because another session keeps a lock (SQLSTATE 55P03, 19 attempts). What was done so far is kept: open the store again when the other session has finished.",
+    "NCPStoreUnavailableError: The pgvector schema 'ncp_open_815a9be6' is not up to date and could not be updated within 60 seconds, because another session keeps a lock (SQLSTATE 55P03, 20 attempts). What was done so far is kept: open the store again when the other session has finished."
+   ],
+   "open_ms": {
+    "p50": 61127.3,
+    "p95": 62162.4,
+    "max": 62162.4
+   },
+   "writer": {
+    "acknowledged": 3,
+    "errors": {},
+    "acknowledged_but_missing": 0,
+    "slowest_ms": 6.3
+   },
+   "server": {
+    "commits": 18494,
+    "deadlocks": 0,
+    "lock_wait_samples": {
+     "control:relation": 2,
+     "opener:advisory": 39266,
+     "opener:relation": 18117
+    },
+    "samples": 18517,
+    "longest_wait_ms": 2000.2
+   },
+   "schema_incomplete_after": 0,
+   "connections_left_open": 0
+  }
+ },
+ "postgres": "16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)"
+}

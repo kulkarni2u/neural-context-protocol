@@ -59,6 +59,7 @@ from ncp.stores.graph import (
     edge_target_hidden,
     resolve_caused_by_fallback,
 )
+from ncp.stores.pgvector_schema import SchemaSetup, next_step
 from ncp.stores.redis_coordination import RedisCoordination
 from ncp.stores.retrieval import (
     PG_CHUNK_COLUMNS,
@@ -97,9 +98,9 @@ def consolidation_lock_key(schema: str, table_prefix: str) -> int:
     return struct.unpack(">q", digest[:8])[0]
 
 
-# Every store that is opened runs this, in one transaction. The lock comes first: CREATE ... IF NOT EXISTS
-# races in the catalog, and two openers that ALTER the same tables deadlock. Schema names are not quoted, so
-# their case makes no difference to PostgreSQL.
+# An opened store runs what is missing of this, see pgvector_schema.py. The lock comes first: CREATE ... IF NOT
+# EXISTS races in the catalog, and two openers that ALTER the same tables deadlock. Schema names are not quoted,
+# so their case makes no difference to PostgreSQL.
 PGVECTOR_SCHEMA_TEMPLATE = """
 SELECT pg_advisory_xact_lock(hashtextextended(lower('ncp.schema:{schema}'), 0));
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -527,6 +528,8 @@ def _validate_identifier(value: str, *, field: str) -> str:
     allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
     if any(char not in allowed for char in cleaned):
         raise ValueError(f"{field} must contain only letters, digits, and underscores")
+    if cleaned[0].isdigit():
+        raise ValueError(f"{field} cannot start with a digit")
     return cleaned
 
 
@@ -647,7 +650,11 @@ class PgvectorStore(BaseStore):
         # persisted -- consumed by benchmarks/costs accounting.
         self._embedding_calls_tokens_est: int = 0
         self._retrieval_fallback_count: int = 0
-        self._init_db()
+        try:
+            self._init_db()
+        except BaseException:
+            self.close()  # nobody gets this store, so nobody else can close its pool
+            raise
 
     def embedding_tokens_estimate(self) -> int:
         """Running estimate of tokens passed to `embedding_adapter.embed()`
@@ -728,16 +735,24 @@ class PgvectorStore(BaseStore):
         ) from last_exc
 
     def _init_db(self) -> None:
-        schema_sql = PGVECTOR_SCHEMA_TEMPLATE.format(
-            schema=self.schema,
-            prefix=self.table_prefix,
-        )
-        with self._connect() as connection:
-            cursor = connection.cursor()
+        setup = SchemaSetup(PGVECTOR_SCHEMA_TEMPLATE, self.schema, self.table_prefix)
+        while not setup.done:
             try:
-                cursor.execute(schema_sql)
-            finally:
-                self._close_cursor(cursor)
+                with self._connect() as connection:
+                    cursor = connection.cursor()
+                    try:
+                        if getattr(connection, "autocommit", False) is True:  # a caller's connection
+                            cursor.execute("BEGIN")
+                        steps = setup.transaction()
+                        step = next_step(steps)
+                        while step is not None:
+                            cursor.execute(*step)
+                            step = next_step(steps, cursor.fetchall() if len(step) > 1 else None)
+                    finally:
+                        self._close_cursor(cursor)
+                setup.committed()
+            except Exception as exc:
+                time.sleep(setup.pause(exc))
 
     def _try_embed(self, text: str, *, pipeline_id: str | None, op: str) -> list[float] | None:
         """Best-effort embed for opportunistic (non-explicit-vector) call sites.

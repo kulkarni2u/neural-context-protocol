@@ -26,13 +26,16 @@ All notable changes to Neural Context Protocol will be documented in this file.
 - Protected reads need a store that can keep a witness record. SQLite and
   pgvector do; a `BaseStore` of your own needs `get_sidecar_witness` and
   `swap_sidecar_witness`, or a file in `[knowledge] witness` and an enrolment.
-
 - Publishing a branch (`apply`) needs a store that keeps witness records, or a witness
   file: a `BaseStore` of your own without `swap_sidecar_witness` answers `pending`
   with `publication_records_unsupported`. Upgrade every process that publishes
   before the next one does, and do not finish a merge with an older version: it
   ignores the records and stores entries again. `sidecar_witness` now also has
   rows whose key starts with `publication`; keep them when you roll back.
+- pgvector: a process with an older version still runs all DDL when it opens a
+  store, and can end a writer of any version with a deadlock. Restart them all.
+  A `schema` or `table_prefix` that starts with a digit, or a prefix so long that
+  two tables get the same name, is now a `ValueError`; neither has ever worked.
 
 ### Added
 
@@ -91,8 +94,15 @@ All notable changes to Neural Context Protocol will be documented in this file.
   names what a reviewer has to compare. `docs/consistency/branches.md` has the cases it
   cannot tell.
 - pgvector: processes that open the same store at the same time no longer fail
-  with a deadlock, or a duplicate key while the schema is new. Opening a store
-  while another process writes to it can still end one of the two with an error.
+  with a deadlock, or a duplicate key while the schema is new, and opening a store
+  no longer ends in a deadlock with a process that writes to it. A schema that is
+  up to date is only looked at: no DDL and no lock, so a role that may only read
+  and write can open it. Otherwise only what is missing is created, tables in use
+  one at a time. If another session keeps a lock, opening gives up after about 60
+  seconds with `NCPStoreUnavailableError`; before, it waited for as long as that
+  took. Writes are never repeated. An opening that fails or is cancelled closes its
+  connections. `ncp migrate` holds the same lock as an opening store until its last
+  migration.
 - Snapshots from the async pgvector store take `observed_at` from the row's
   creation time, as the sync ones do, instead of from the clock.
 - pgvector: the dashboard's chunk, turn and whisper listings, the
