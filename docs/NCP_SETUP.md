@@ -123,6 +123,15 @@ Equivalent local compose stack:
 ncp migrate apply --cwd /path/to/project
 ```
 
+A store that is opened checks its schema with one query. If tables, columns or
+indexes are missing, it creates them under a lock that `ncp migrate` takes too. It
+gives up after about 60 seconds if another session keeps a table locked, for example
+in a transaction that was left open, and says so. What it has done by then stays: end
+that session and open the store again. An index on a large table can take longer than
+that to build; other processes that start meanwhile fail with the same error, so apply
+migrations and open the store once before you start the others. The check does not
+replace the migrations: it finds what is missing, not columns with an older type.
+
 ### 4. Verify the scalable path
 
 ```bash

@@ -268,6 +268,134 @@ alone does. p95 between two pieces:
 Linux, Python 3.11.18, SQLite 3.45.1, PostgreSQL 16.16 with pgvector 1.0.0 and Redis
 7.4.12 on the same machine and nothing else running.
 
+## Protected reads after Phase 5A
+
+Two comparisons, not to be added up. **Phase 4.5 with Phase 4** is the section "Witness"
+above: a check got slower, without holds by 11 to 24% at p95 on SQLite and 3 to 19% on
+pgvector. Phase 5A does not win that back. **Phase 5A with `554fb4d`**, which already has
+Phase 4.5, is this section: `601370d`, the same command as above, 10,000 dependencies, five
+pairs in alternating order. The profile puts the time of a check where it was (without holds
+about 1.0 ms on the store and 1.0 ms on validating the task, half each), so nothing was
+optimized, and no check is cached or left out.
+
+Time between two pieces and time to the first piece in ms, before → after, median of the
+five runs. Increases above 10% are bold.
+
+SQLite:
+
+| Sidecar | Held | Pieces | p50 | p95 | p99 | First piece |
+|---|---|---|---|---|---|---|
+| legacy | none | 21, alone | 2.13 → 2.12 (−0%) | 2.98 → 2.88 (−3%) | 3.37 → 3.18 (−6%) | 370 → 369 |
+| legacy | none | 500, alone | 2.10 → 2.09 (−1%) | 2.23 → 2.24 (+0%) | 2.45 → 2.48 (+1%) | 367 → 367 |
+| legacy | none | 21, others write | 3.11 → 3.30 (+6%) | 4.31 → 4.48 (+4%) | 5.63 → 5.32 (−5%) | 408 → 410 |
+| legacy | none | 500, others write | 3.15 → 3.15 (−0%) | 4.34 → 4.27 (−2%) | 5.12 → 4.88 (−5%) | 434 → 442 |
+| legacy | 1,000 | 21, alone | 5.64 → 5.58 (−1%) | 8.42 → 8.29 (−2%) | 8.63 → 8.36 (−3%) | 383 → 373 |
+| legacy | 1,000 | 500, alone | 5.56 → 5.58 (+0%) | 5.91 → 6.08 (+3%) | 6.73 → 7.51 (**+12%**) | 374 → 372 |
+| legacy | 1,000 | 21, others write | 7.50 → 7.58 (+1%) | 9.47 → 9.41 (−1%) | 11.18 → 11.39 (+2%) | 416 → 420 |
+| legacy | 1,000 | 500, others write | 7.71 → 7.70 (−0%) | 9.60 → 10.69 (**+11%**) | 11.51 → 11.77 (+2%) | 415 → 429 |
+| enrolled | none | 21, alone | 2.18 → 2.17 (−0%) | 2.92 → 2.30 (−21%) | 3.12 → 2.60 (−17%) | 370 → 367 |
+| enrolled | none | 500, alone | 2.13 → 2.12 (−0%) | 2.27 → 2.24 (−1%) | 2.55 → 2.58 (+1%) | 365 → 366 |
+| enrolled | none | 21, others write | 3.30 → 3.33 (+1%) | 4.51 → 4.70 (+4%) | 5.01 → 5.64 (**+12%**) | 423 → 429 |
+| enrolled | none | 500, others write | 3.31 → 3.25 (−2%) | 4.61 → 4.69 (+2%) | 5.38 → 5.59 (+4%) | 447 → 438 |
+| enrolled | 1,000 | 21, alone | 5.61 → 5.64 (+1%) | 5.84 → 6.13 (+5%) | 8.03 → 7.65 (−5%) | 370 → 376 |
+| enrolled | 1,000 | 500, alone | 5.66 → 5.61 (−1%) | 5.86 → 5.94 (+1%) | 7.51 → 8.05 (+7%) | 497 → 374 |
+| enrolled | 1,000 | 21, others write | 7.79 → 7.69 (−1%) | 10.42 → 9.91 (−5%) | 11.59 → 11.28 (−3%) | 417 → 421 |
+| enrolled | 1,000 | 500, others write | 7.92 → 7.64 (−4%) | 10.91 → 9.17 (−16%) | 12.36 → 10.80 (−13%) | 415 → 418 |
+
+pgvector:
+
+| Sidecar | Held | Pieces | p50 | p95 | p99 | First piece |
+|---|---|---|---|---|---|---|
+| legacy | none | 21, alone | 2.14 → 2.15 (+0%) | 2.53 → 2.49 (−2%) | 2.79 → 2.70 (−3%) | 569 → 568 |
+| legacy | none | 500, alone | 2.11 → 2.12 (+0%) | 2.25 → 2.36 (+5%) | 2.33 → 2.68 (**+15%**) | 601 → 596 |
+| legacy | none | 21, others write | 2.27 → 2.26 (−0%) | 3.18 → 3.07 (−3%) | 3.45 → 3.49 (+1%) | 597 → 575 |
+| legacy | none | 500, others write | 2.27 → 2.24 (−2%) | 3.08 → 3.05 (−1%) | 3.29 → 3.36 (+2%) | 603 → 599 |
+| legacy | 1,000 | 21, alone | 6.37 → 6.37 (+0%) | 6.68 → 6.83 (+2%) | 7.00 → 7.94 (**+13%**) | 568 → 574 |
+| legacy | 1,000 | 500, alone | 6.28 → 6.31 (+1%) | 6.61 → 6.72 (+2%) | 7.16 → 8.22 (**+15%**) | 549 → 553 |
+| legacy | 1,000 | 21, others write | 7.54 → 7.32 (−3%) | 8.28 → 8.27 (−0%) | 8.79 → 8.62 (−2%) | 608 → 605 |
+| legacy | 1,000 | 500, others write | 7.47 → 7.28 (−3%) | 8.42 → 8.30 (−1%) | 9.22 → 8.72 (−5%) | 574 → 562 |
+| enrolled | none | 21, alone | 2.20 → 2.18 (−1%) | 2.47 → 2.52 (+2%) | 2.69 → 2.66 (−1%) | 576 → 576 |
+| enrolled | none | 500, alone | 2.21 → 2.17 (−2%) | 2.35 → 2.30 (−2%) | 2.53 → 2.48 (−2%) | 607 → 595 |
+| enrolled | none | 21, others write | 2.37 → 2.54 (+7%) | 3.14 → 3.43 (+9%) | 3.36 → 3.71 (**+10%**) | 583 → 598 |
+| enrolled | none | 500, others write | 2.33 → 2.28 (−2%) | 3.15 → 3.12 (−1%) | 3.47 → 3.50 (+1%) | 607 → 614 |
+| enrolled | 1,000 | 21, alone | 6.46 → 6.47 (+0%) | 6.90 → 6.91 (+0%) | 7.29 → 7.71 (+6%) | 586 → 583 |
+| enrolled | 1,000 | 500, alone | 6.37 → 6.48 (+2%) | 6.67 → 6.96 (+4%) | 8.51 → 7.83 (−8%) | 569 → 567 |
+| enrolled | 1,000 | 21, others write | 7.96 → 8.00 (+0%) | 9.36 → 9.28 (−1%) | 10.74 → 10.37 (−3%) | 631 → 615 |
+| enrolled | 1,000 | 500, others write | 8.16 → 8.21 (+1%) | 9.60 → 10.74 (**+12%**) | 10.88 → 12.23 (**+12%**) | 592 → 618 |
+
+Statements per piece and per request, and peak memory, are the same before and after, for
+every row. No stream was interrupted by unrelated writes, and none went on after its source
+was corrected.
+
+Every row with a p95 more than 10% higher, for any of the three times, was repeated with ten
+pairs, and most also with the same code in both arms (where both the first piece and the
+total rose, the first piece is shown). Change of p95:
+
+| Row | Time | 5 pairs | Repeat, 10 pairs | Same code twice, 5 pairs |
+|---|---|---|---|---|
+| SQLite, legacy, 1,000 held, 500 pieces, others write | between pieces | **+11%** | −5% | −0% |
+| SQLite, legacy, no holds, 21 pieces, alone | total | **+12%** | −2% | – |
+| SQLite, enrolled, no holds, 21 pieces, alone | first piece | **+19%** | **+26%** | +9% |
+| SQLite, enrolled, no holds, 21 pieces, others write | first piece | **+17%** | +5% | −6% |
+| SQLite, enrolled, 1,000 held, 21 pieces, alone | first piece | **+27%** | **+10%** | −26% |
+| pgvector, enrolled, 1,000 held, 500 pieces, others write | between pieces | **+12%** | +3% | +6% |
+| pgvector, enrolled, no holds, 21 pieces, alone | first piece | **+12%** | +5% | – |
+| pgvector, enrolled, no holds, 21 pieces, others write | first piece | **+10%** | −3% | – |
+
+- **Phase 5A does not make a check slower.** p50 is within 7% in all 32 rows, and within 4%
+  in the repeats. The two increases between pieces did not come back.
+- **The first piece on SQLite, enrolled and alone, was slower at p95 in the repeat too. That
+  is not this change.** All functions of NCP that run during a guarded stream were recorded:
+  on SQLite none of them differs from `554fb4d`, on pgvector only those that open the
+  store. The p95 of a run is the slowest of its ten streams, and the same code twice differs
+  by up to 26%. Over all 15 pairs, the slower arm is a coin toss (9 of 15; p = 0.14
+  without and 0.22 with holds).
+- The repeats have new rows above 10% (SQLite, enrolled, alone: between pieces +13% with 500
+  pieces and no holds, +25% with 21 pieces and 1,000 holds; SQLite, legacy, no holds, 21
+  pieces, others write: first piece +11%, total +12%), where the first run had −1, +5, −2
+  and −0%. They run the same code as before as well.
+- **Opening is what got faster**, on pgvector: see the next section.
+
+`phase5/` has all raw results. They come from 4 vCPUs of an Intel Xeon at 2.30GHz, Linux,
+Python 3.13.18, PostgreSQL 16.16 with pgvector 0.6.0 and Redis 7.0.15 on the same machine and
+nothing else running.
+
+## Opening a store (Phase 5A)
+
+`startup.py` opens pgvector stores while another connection writes, and counts what
+fails, waits, is lost or stays open: four openers start together, half of them sync and
+half async, and one writer never repeats a write. It needs a server that nothing else uses.
+
+```bash
+python -m benchmarks.integration.startup --output startup-after.json
+PYTHONPATH=/tmp/ncp-main python benchmarks/integration/startup.py --scenario current --output startup-before.json
+```
+
+Before is `554fb4d`:
+
+| Schema | | Rounds | Openers that failed | Writes that failed | Deadlocks | Opening, p50 / p95 in ms |
+|---|---|---|---|---|---|---|
+| up to date | before | 100 | 213 of 400, `40P01` | 177 of 523 | 390 | 2,028 / 4,039 |
+| up to date | after | 100 | 0 of 400 | 0 of 614 | 0 | 19 / 24 |
+| none yet | before | 10 | 0 of 40 | – | 0 | 114 / 151 |
+| none yet | after | 25 | 0 of 100 | – | 0 | 111 / 125 |
+| outdated | before | 10 | 14 of 40, `40P01` | 21 of 84 | 35 | 2,057 / 4,071 |
+| outdated | after | 25 | 0 of 100 | 0 of 365 | 0 | 52 / 60 |
+| outdated, the server ends one opener | after | 10 | that one, `57P01` | 0 of 145 | 0 | 54 / 63 |
+| outdated, a session keeps a lock | after | 1 | all 4, `55P03`, after 61 to 62 s | – | 0 | – |
+
+- With a schema that is up to date no opener and no writer waited for a lock: opening
+  one is a query on the catalog. Before, every opening ran all DDL and held the locks of
+  many tables at once.
+- No write that was acknowledged is missing, in either version. A write that fails is not
+  repeated by the store, so before the change each of them was lost to its caller.
+- After every round the schema was complete and no connection of an opener was left.
+- Before, the opening that should repair an interrupted one ended in a deadlock too, so
+  that row has no "before". Neither has the last: that version waits for the lock without
+  an end.
+
+`phase5/startup-*.json` has all counts, with commits, sampled lock waits and messages.
+
 ## Compared with the reviewed version
 
 The version before the review fixes (`526d81b`) was measured again right after,

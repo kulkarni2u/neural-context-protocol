@@ -147,6 +147,7 @@ async def test_async_consolidate_dry_run_no_writes() -> None:
         _make_chunk_row(chunk_id="c2", content=shared_content, base_trust=0.6),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     await store.async_consolidate(dry_run=True)
@@ -171,6 +172,7 @@ async def test_async_consolidate_performs_deletes_and_tombstones() -> None:
         _make_chunk_row(chunk_id="loser1", content=shared_content, base_trust=0.5),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     await store.async_consolidate(dry_run=False)
@@ -196,6 +198,7 @@ async def test_async_consolidate_updates_keeper_generation() -> None:
         _make_chunk_row(chunk_id="loser2", content=shared_content, base_trust=0.4),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     await store.async_consolidate(dry_run=False)
@@ -220,6 +223,7 @@ async def test_async_consolidate_emits_whisper_on_merge() -> None:
         _make_chunk_row(chunk_id="wl1", content=shared_content, base_trust=0.5),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     with patch.object(store, "_async_emit_consolidation_whisper", new_callable=AsyncMock) as mock_emit:
@@ -241,6 +245,7 @@ async def test_async_consolidate_no_whisper_on_dry_run() -> None:
         _make_chunk_row(chunk_id="wl2", content=shared_content, base_trust=0.5),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     with patch.object(store, "_async_emit_consolidation_whisper", new_callable=AsyncMock) as mock_emit:
@@ -264,6 +269,7 @@ async def test_async_consolidate_trust_floor_filters_low_trust() -> None:
         _make_chunk_row(chunk_id="lc2", content=shared_content, base_trust=0.08),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     report = await store.async_consolidate(trust_floor=0.10)
@@ -288,6 +294,7 @@ async def test_async_consolidate_report_counts() -> None:
         _make_chunk_row(chunk_id="rc_loser", content=shared_content, base_trust=0.4),
     ]
     store = _make_store()
+    await store.open()  # reads the schema
     store._test_cursor.fetchall = _rows_once(rows)
 
     report = await store.async_consolidate(dry_run=False)

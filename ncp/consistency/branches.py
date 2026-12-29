@@ -4,7 +4,9 @@ A branch pins the source revisions it started from and keeps its own entries
 in the sidecar, so ordinary NCP reads never see them. Promotion goes
 proposal -> review by someone else -> policy-checked NCP writes. The sidecar
 and the NCP store cannot commit together: each promotion has a stable chunk
-id, and a retry looks for that chunk before writing anything.
+id, and a retry looks for that chunk before writing anything. The store also
+keeps a record of what each entry was published as (:mod:`.publication`): a
+sidecar that has forgotten the proposal finds the chunk again by that.
 
 While the sidecar is a restored one that nobody has reviewed, nothing is
 proposed, approved or published: a hold on a base or on evidence may be missing.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -30,12 +33,13 @@ from ncp.consistency.clock import Clock
 from ncp.consistency.contracts import EVIDENCE_SRC, ContractRegistry
 from ncp.consistency.errors import (
     AccessDenied, ChangeConflict, ConsistencyError, EvidenceRejected, EvidenceUnavailable, InvalidInput,
-    NotFound, RevisionConflict, TransitionRefused,
+    NotFound, RevisionConflict, StateError, TransitionRefused,
 )
 from ncp.consistency.impact import ImpactEngine
-from ncp.consistency.sources import SourceState, Sources, is_held, require_revision, token_head
+from ncp.consistency.publication import STORED, Publication, Publications, identity
+from ncp.consistency.sources import SourceState, Sources, is_held, require_revision, revision_token, token_head
 from ncp.consistency.state import Sidecar, digest, dumps
-from ncp.consistency.witness import require_reviewed
+from ncp.consistency.witness import Closed, RecordsUnsupported, bound_project, require_reviewed
 from ncp.memory_policy import clamp_chunk_to_sources
 from ncp.stores.graph import may_supersede
 from ncp.types import ChunkEdge, ChunkLayer, SubconsciousChunk
@@ -44,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 MAIN = "main"
 MAX_ITEMS = 100
+_CREATED_BY = "ncp_consistency"
+_CHUNK_ID = re.compile(r"sub_[0-9a-f]{32}\Z")
 # A branch cannot claim to be an observation or a human statement.
 # The ceilings are the baseline's (``ncp.memory``, ``ncp.batch``).
 BRANCH_SRC_TRUST: dict[str, float] = {"agent_inferred": 0.60, "synthesis": 0.70}
@@ -120,7 +126,8 @@ class MergeResult:
     status: Literal["applied", "partial", "pending", "stale"]
     proposal_id: str
     request_id: str
-    # item key -> {"state": published|reconciled|<why not>, "chunk_id": ...}
+    # item key -> {"state": published|reconciled|<why not>, "chunk_id": ...}, and the "request_id" of an
+    # earlier proposal if the entry was published under that one and is not stored again.
     items: dict[str, dict[str, str]] = field(default_factory=dict)
     reason: str | None = None
     replayed: bool = False
@@ -133,6 +140,47 @@ _DONE = frozenset({"published", "reconciled"})
 _WAS_PUBLISHED = _DONE | {"withdrawn", "not_linked"}
 # Overlapping attempts keep the higher outcome of an entry; anything else counts 0.
 _RANK = {"not_linked": 1, "published": 2, "reconciled": 2, "withdrawn": 3}
+
+
+@dataclass(slots=True)
+class _Target:
+    """The chunk an entry is published as: its own, or the one an earlier proposal has claimed for it."""
+
+    entry: BranchEntry
+    chunk_id: str
+    request_id: str
+    own: bool = True
+
+    def follow(self, found: Publication) -> None:
+        self._become(found.chunk_id, found.request_id)
+
+    def resume(self, result: Mapping[str, str]) -> None:
+        """Stay with what this merge has reported already, whatever has become of the entry's evidence since."""
+        if result["state"] in _WAS_PUBLISHED:
+            self._become(result["chunk_id"], result.get("request_id", self.request_id))
+
+    def _become(self, chunk_id: str, request_id: str) -> None:
+        if chunk_id != self.chunk_id:
+            self.chunk_id, self.request_id, self.own = chunk_id, request_id, False
+
+    def result(self, state: str) -> dict[str, str]:
+        return {"state": state, "chunk_id": self.chunk_id, **({} if self.own else {"request_id": self.request_id})}
+
+
+@dataclass(slots=True)
+class _Before:
+    """What the store says about earlier publications of a branch, asked before the sidecar is locked."""
+
+    # Request ids that open proposals of the branch have published under, by proposal.
+    published: dict[str, set[str]] = field(default_factory=dict)
+    # Item key -> the record of an earlier proposal that covers the same entry.
+    known: dict[str, Publication] = field(default_factory=dict)
+    # Item key -> why nobody but a reviewer can say whether the entry is published already.
+    refused: dict[str, ConsistencyError] = field(default_factory=dict)
+    # Whether everyone involved may see the entries. Otherwise nobody is told what is refused.
+    allowed: bool = True
+    # None: neither the store nor a witness file can keep a record of what is published.
+    records: Publications | None = None
 
 
 def withdraw_approvals(state: Sidecar, connection: sqlite3.Connection, scope: Scope, **detail: Any) -> int:
@@ -547,11 +595,16 @@ class Branches:
         ``request_id`` is bound to the approval on first use. Call again with
         the same one after any interruption; nothing is published twice. A closed
         recovery withdraws the approval, also of a call that is under way.
+
+        An entry that an earlier proposal of the branch has published, which a
+        restored sidecar may not know, is not stored again: its result is
+        ``reconciled``, with the chunk id from then. If it says something else
+        now, or was removed since, or nobody can tell, the call is refused.
         """
         grant = authorize(self.directory, scope)
         require_token(request_id, "request_id")
         now = self.clock.now()
-        published = self._published_before_recovery(approval_id, scope, grant)
+        before = self._published_before(approval_id, request_id, scope, grant)
         with self.state.transaction() as connection:
             require_reviewed(connection)
             self.state.require_in_step(connection)  # the store is written before the first audit row
@@ -573,22 +626,33 @@ class Branches:
             ).fetchone()
             if self._merging(connection, scope, row["branch_id"], ("applying", "partial"), row["proposal_id"]):
                 raise TransitionRefused("another merge of this branch is unfinished; finish that one first")
-            self._require_first_request(published, row, request_id)
+            self._require_first_request(before.published, row, request_id)
+            # An unfinished merge goes on without these entries, and one that lacks access ends with that below.
+            if row["status"] == "approved" and before.allowed:
+                for refusal in before.refused.values():
+                    raise refusal
             connection.execute(
                 "UPDATE proposals SET request_id=?, status='applying', updated_at=? WHERE principal_scope=?"
                 " AND pipeline_id=? AND proposal_id=?", (request_id, now, *scope.key, row["proposal_id"]),
             )
         entries = _entries(row)
         pins: dict[str, str] = json.loads(row["base_json"])
-        ids = {e.item_key: self._chunk_id(scope, row["proposal_id"], request_id, e.item_key) for e in entries}
+        targets = {e.item_key: _Target(
+            e, self._chunk_id(scope, row["proposal_id"], request_id, e.item_key), request_id) for e in entries}
+        for key, found in before.known.items():
+            targets[key].follow(found)
+        for key, result in results.items():
+            targets[key].resume(result)
 
         def finish(status: Literal["partial", "pending", "stale"], reason: str) -> MergeResult:
-            return self._finish(row, request_id, status, reason, ids, scope)
+            return self._finish(row, request_id, status, reason, targets, scope)
 
         # Reconcile first: what an earlier, interrupted attempt already published.
-        records = self.sources.records(ids.values())
+        records = self.sources.records(target.chunk_id for target in targets.values())
         earlier = {key for key, result in results.items() if result["state"] in _WAS_PUBLISHED}
-        landed = earlier | {key for key, chunk_id in ids.items() if _is_live(records.get(chunk_id))}
+        # What another proposal has published is none of this merge's doing until this approval was used for it.
+        landed = earlier | {key for key, target in targets.items()
+                            if target.own and _is_live(records.get(target.chunk_id))}
         nothing_out: Literal["partial", "pending"] = "partial" if landed else "pending"
         reason, approver, author = self._participants(row, pins, entries, scope)
         if reason:
@@ -598,38 +662,43 @@ class Branches:
                 return finish("stale", f"branch_{branch['status']}")
             if branch["revision"] != row["branch_revision"]:
                 return finish("stale", "branch_changed")
-            if reason := self._outdated(row, pins, entries, ids, request_id, scope):
+            if reason := self._outdated(row, pins, targets, scope):
                 return finish("stale", reason)
         if not self.publishing:
             return finish(nothing_out, "publication_unavailable")
+        if before.records is None:
+            return finish(nothing_out, "publication_records_unsupported")
         # What already landed comes first: completing it needs no valid approval, a new write does.
-        for entry in sorted(entries, key=lambda e: e.item_key not in landed):
-            key, chunk_id = entry.item_key, ids[entry.item_key]
-            record = records.get(chunk_id)
+        for key in sorted(targets, key=lambda k: k not in landed):
+            target = targets[key]
+            record = records.get(target.chunk_id)
             if key in earlier and record is None:
                 # Published before and removed from the store since; do not bring it back.
-                self._save_result(row, key, {"state": "withdrawn", "chunk_id": chunk_id}, scope)
+                self._save_result(row, key, target.result("withdrawn"), scope)
                 continue
             if results.get(key, {}).get("state") in _DONE and _is_live(record):
                 continue
-            if record is None:
+            if key in before.refused and key not in landed:
+                self._save_result(row, key, target.result("publication_unclear"), scope)
+                continue
+            if key not in landed:
                 # Before every new write, not once per call: any of this may change in between.
                 reason, approver, author = self._participants(row, pins, entries, scope)
-                reason = (reason or self._outdated(row, pins, entries, ids, request_id, scope)
-                          or self._claim(row, scope))
+                reason = reason or self._outdated(row, pins, targets, scope) or self._claim(row, scope)
                 if reason:
                     break
-                record = self.sources.records([chunk_id]).get(chunk_id)
+                record = self.sources.records([target.chunk_id]).get(target.chunk_id)
             assert approver is not None
             try:
-                state = self._publish(row, entry, chunk_id, pins, scope, approver, author, request_id, record)
+                state = self._publish(row, target, pins, scope, approver, author, request_id, record,
+                                      before.records)
             except ConsistencyError as exc:
                 self._require_reviewed(row, scope)  # a refusal of the whole merge, not the outcome of this entry
                 state = exc.code
             except Exception as exc:  # the store failed: report it and stop, a retry reconciles
                 logger.warning("promotion of %s failed", key, exc_info=True)
                 state, reason = "uncertain", f"store_error:{type(exc).__name__}"
-            self._save_result(row, key, {"state": state, "chunk_id": chunk_id}, scope)
+            self._save_result(row, key, target.result(state), scope)
             if state == "uncertain":
                 break
         return finish("pending", reason or "some_entries_not_published")
@@ -646,55 +715,130 @@ class Branches:
         if row is not None and (row["proposer"] == scope.principal or grant.is_reviewer):
             raise _withdrawn(row["proposal_id"])
 
-    def _published_before_recovery(self, approval_id: str, scope: Scope, grant: Grant) -> dict[str, set[str]]:
-        """The request ids that open proposals of this approval's branch have published under, by proposal.
+    def _published_before(self, approval_id: str, request_id: str, scope: Scope, grant: Grant) -> _Before:
+        """What this approval's branch has published already, as far as the store knows.
 
-        A restored file may not know them, or not know that anything was written, and
-        chunk ids follow from the request id: every entry would be stored again. The
-        chunks do know it. That holds for each proposal of the branch, as a branch is
-        promoted once. Only a file that was recovered asks the store, and without the
-        write lock: what counts was published before the recovery, and one that is
-        closed meanwhile withdraws this approval.
+        Without the write lock: whoever is faster than this call is noticed by the claim of
+        the entry. An approval that is unknown, used up or not the caller's costs no store read.
         """
         with self.state.read() as connection:
-            if require_reviewed(connection) is None:
-                return {}
+            closed = require_reviewed(connection)
             row = connection.execute(
-                "SELECT branch_id, proposer, status FROM proposals WHERE principal_scope=? AND pipeline_id=?"
-                " AND approval_id=?", (*scope.key, approval_id),
+                "SELECT * FROM proposals WHERE principal_scope=? AND pipeline_id=? AND approval_id=?",
+                (*scope.key, approval_id),
             ).fetchone()
             if (row is None or row["status"] in ("applied", "stale")
                     or (row["proposer"] != scope.principal and not grant.is_reviewer)):
-                return {}
-            unfinished = connection.execute(
-                "SELECT proposal_id, items_json FROM proposals WHERE principal_scope=? AND pipeline_id=?"
-                " AND branch_id=? AND status NOT IN ('applied', 'stale')", (*scope.key, row["branch_id"]),
-            ).fetchall()
+                return _Before()
+            project = bound_project(connection, scope.principal_scope)
+            proposals = [] if closed is None else connection.execute(
+                "SELECT proposal_id, branch_id, request_id, status, items_json FROM proposals WHERE principal_scope=?"
+                " AND pipeline_id=?", scope.key).fetchall()
+            older = closed is not None and self._older_than(connection, row["branch_id"], closed, scope)
+        before = _Before()
+        entries = {entry.item_key: entry for entry in _entries(row)}
+        try:
+            before.records = Publications(self.sources.store, self.state.witness)
+            keys = {identity(scope, row["branch_id"], key): key for key in entries}
+            found = {keys[k]: record for k, record in before.records.find(list(keys)).items()}
+        except RecordsUnsupported:
+            before.records, found = None, {}
+        chunks = self.sources.records(record.chunk_id for record in found.values())
+        for key, record in found.items():
+            if record.chunk_id == self._chunk_id(scope, row["proposal_id"], request_id, key):
+                continue
+            why = record.differs(self._wanted(row, entries[key], request_id, scope, project, grant=grant))
+            chunk = chunks.get(record.chunk_id)
+            if why is None and record.state == STORED and not _is_live(chunk):
+                why = "and was removed since, and is not brought back"
+            if why is None:
+                before.known[key] = record
+                continue
+            # A claim without a chunk: the store refused it, or its writer stopped, or is not through yet.
+            was = "was published before" if record.state == STORED or chunk else (
+                "was to be published before and is not in the store")
+            before.refused[key] = ChangeConflict(
+                f"entry {key!r} of this branch {was}, as chunk {record.chunk_id} by request"
+                f" {record.request_id} of proposal {record.proposal_id}, {why}. Nothing was written: reject the"
+                " entry, or write what is still to be added under a new item key")
+        if closed is not None:
+            missing = [entry for key, entry in entries.items() if key not in found] if older and before.records else []
+            self._look_for_unrecorded(before, row, missing, proposals, scope, grant)
+        if before.refused:
+            before.allowed = self._participants(row, json.loads(row["base_json"]), list(entries.values()), scope)[0] is None
+        return before
+
+    @staticmethod
+    def _older_than(connection: sqlite3.Connection, branch_id: str, closed: Closed, scope: Scope) -> bool:
+        """Whether the branch was there before the recovery was closed, so that the file may have lost its merge."""
+        forked = connection.execute(
+            "SELECT MAX(seq) FROM audit WHERE principal_scope=? AND pipeline_id=? AND entity_kind='branch'"
+            " AND entity_id=? AND action='branch_forked'", (*scope.key, branch_id)).fetchone()[0]
+        return forked is None or forked < closed.seq
+
+    def _look_for_unrecorded(
+        self, before: _Before, row: sqlite3.Row, missing: Sequence[BranchEntry], proposals: Sequence[sqlite3.Row],
+        scope: Scope, grant: Grant,
+    ) -> None:
+        """After a recovery: what the chunks themselves tell about publications that have no record.
+
+        A restored file may not know a request id, or not know that anything was
+        written under it, and chunk ids follow from the request id: every entry would
+        be stored again. The chunks do know it. That holds for each proposal of the
+        branch, as a branch is promoted once. One that is closed meanwhile withdraws
+        this approval.
+
+        A proposal that the file has lost cannot be recognised. ``missing`` are the
+        entries of a branch from before the recovery without a record: if a chunk rests
+        on their evidence, was published by some branch and nothing says by which one,
+        an older version may have published them. A reviewer has to say.
+        """
         # evidence id -> the entries that cite it first, which is what their chunks name in caused_by.
         cited: dict[str, list[tuple[str, str]]] = {}
-        for proposal in unfinished:
-            for entry in _entries(proposal):
-                if entry.evidence_ids:
-                    cited.setdefault(entry.evidence_ids[0], []).append((proposal["proposal_id"], entry.item_key))
+        for proposal in proposals:
+            if proposal["branch_id"] == row["branch_id"] and proposal["status"] not in ("applied", "stale"):
+                for entry in _entries(proposal):
+                    if entry.evidence_ids:
+                        cited.setdefault(entry.evidence_ids[0], []).append((proposal["proposal_id"], entry.item_key))
         if not cited:
-            return {}
+            return
         # All of them: ours may be older than any number of other chunks that rest on the same evidence.
         edges = self.sources.store.get_chunk_edges(
             list(cited), edge_types=["caused_by", "derived_from"], direction="in", limit=None)
         records = self.sources.records(edge.src_chunk_id for edge in edges)
-        found: dict[str, set[str]] = {}
+        doubtful: dict[str, dict[str, SubconsciousChunk | None]] = {}
         for edge in edges:
             chunk = records.get(edge.src_chunk_id, {}).get("chunk")
-            if chunk is None or not chunk.source_refs:
-                continue
-            try:
-                first = require_token(chunk.source_refs[0], "request_id")
-            except InvalidInput:
-                continue  # no apply was ever made with that
-            for proposal_id, key in cited[edge.dst_chunk_id]:
-                if chunk.chunk_id == self._chunk_id(scope, proposal_id, first, key):
-                    found.setdefault(proposal_id, set()).add(first)
-        return found
+            first = None if chunk is None else _first_request(chunk)
+            if first is not None:
+                for proposal_id, key in cited[edge.dst_chunk_id]:
+                    if edge.src_chunk_id == self._chunk_id(scope, proposal_id, first, key):
+                        before.published.setdefault(proposal_id, set()).add(first)
+            # The mark is on the edges of every published chunk, and outlives it. A crash may have left none.
+            if (chunk is None or chunk.pipeline_id == scope.pipeline_id) and (
+                    edge.created_by == _CREATED_BY or (first is not None and _looks_published(chunk))):
+                doubtful.setdefault(edge.dst_chunk_id, {})[edge.src_chunk_id] = chunk
+        wanted = {e.evidence_ids[0] for e in missing if e.evidence_ids} & doubtful.keys()
+        if not wanted:
+            return
+        assert before.records is not None
+        candidates = {chunk_id: chunk for evidence_id in wanted for chunk_id, chunk in doubtful[evidence_id].items()}
+        explained = set(before.records.owners(sorted(candidates)))
+        for proposal in proposals:
+            requests = {proposal["request_id"], *(_first_request(c) for c in candidates.values() if c is not None)}
+            explained.update(self._chunk_id(scope, proposal["proposal_id"], request, entry.item_key)
+                             for entry in _entries(proposal) for request in requests if request is not None)
+        for entry in missing:
+            left = {} if not entry.evidence_ids else {
+                chunk_id: chunk for chunk_id, chunk in doubtful.get(entry.evidence_ids[0], {}).items()
+                if chunk_id not in explained}
+            if left:
+                shown = sorted(i for i, chunk in left.items() if chunk is not None and grant.can_see(
+                    chunk, scope.pipeline_id))[:5]
+                before.refused[entry.item_key] = TransitionRefused(
+                    f"entry {entry.item_key!r} may have been published before the recovery, by a version that kept no"
+                    f" record of it: {', '.join(shown) or 'a chunk that is gone or hidden'} rests on the same evidence."
+                    " Nothing was written: reject the entry if it is published, or put it into a new branch if not")
 
     @staticmethod
     def _require_first_request(published: Mapping[str, set[str]], row: sqlite3.Row, request_id: str) -> None:
@@ -732,8 +876,7 @@ class Branches:
         return None, approver, author
 
     def _outdated(
-        self, row: sqlite3.Row, pins: Mapping[str, str], entries: Sequence[BranchEntry], ids: Mapping[str, str],
-        request_id: str, scope: Scope,
+        self, row: sqlite3.Row, pins: Mapping[str, str], targets: Mapping[str, _Target], scope: Scope,
     ) -> str | None:
         """Why the approval no longer covers a new write: it expired, or a pinned source moved."""
         now = self.clock.now()
@@ -742,9 +885,10 @@ class Branches:
         states = self.sources.resolve_many(pins, self._view(scope), now=now)
         for source_id, pinned in pins.items():
             # This merge's own replacements of the source, under whichever id it was pinned.
-            ours = [e for e in entries if e.base_source_id is not None and pins[e.base_source_id] == pinned]
+            ours = [t for t in targets.values()
+                    if t.entry.base_source_id is not None and pins[t.entry.base_source_id] == pinned]
             if states[source_id].revision != pinned and not any(
-                _is_ours(states[source_id].chunk, entry, ids[entry.item_key], request_id) for entry in ours
+                _is_ours(states[source_id].chunk, target) for target in ours
             ):
                 return "base_changed"
         return None
@@ -765,24 +909,73 @@ class Branches:
             )
         return None
 
+    def _wanted(
+        self, row: sqlite3.Row, entry: BranchEntry, request_id: str, scope: Scope, project: str | None, *,
+        grant: Grant | None = None, evidence: Sequence[SubconsciousChunk] | None = None,
+    ) -> Publication:
+        """The record of ``entry`` as this merge would publish it, with its evidence as it is now if that is readable."""
+        if grant is not None:
+            try:
+                evidence = self._evidence(entry, scope, grant)
+            except ConsistencyError:
+                evidence = None
+        return Publication(
+            *scope.key, row["branch_id"], entry.item_key, project, row["proposal_id"], request_id,
+            self._chunk_id(scope, row["proposal_id"], request_id, entry.item_key),
+            digest("add" if entry.base_source_id is None else "replace", _payload(entry)),
+            None if evidence is None else digest("evidence", sorted(revision_token(chunk) for chunk in evidence)),
+        )
+
     def _publish(
-        self, row: sqlite3.Row, entry: BranchEntry, chunk_id: str, pins: Mapping[str, str], scope: Scope,
-        approver: Grant, author: str, request_id: str, record: dict[str, Any] | None,
+        self, row: sqlite3.Row, target: _Target, pins: Mapping[str, str], scope: Scope, approver: Grant, author: str,
+        request_id: str, record: dict[str, Any] | None, publications: Publications,
     ) -> str:
         """Write one entry and retire what it replaces. Returns its state."""
-        base = entry.base_source_id
-        existing = None if record is None else record.get("chunk")
-        if record is not None and (existing is None or record.get("tombstoned")):
-            return "withdrawn"
-        if existing is None:
-            evidence = self._evidence(entry, replace(scope, principal=approver.principal.name), approver)
-            if base is not None:
-                target = self._resolve(base, scope)
-                if not self._still_at(target, pins[base], {chunk_id}):
+        entry, base = target.entry, target.entry.base_source_id
+        reviewer = replace(scope, principal=approver.principal.name)
+        with self.state.read() as connection:
+            project = bound_project(connection, scope.principal_scope)
+        for _ in range(3):  # another caller may have claimed or stored the entry meanwhile: then once more
+            existing = None if record is None else record.get("chunk")
+            if record is not None and (existing is None or record.get("tombstoned")):
+                return "withdrawn"
+            if existing is not None and (
+                    existing.content != entry.content or target.request_id not in existing.source_refs):
+                return "identity_conflict"
+            evidence: list[SubconsciousChunk] | None = None
+            try:
+                evidence = self._evidence(entry, reviewer, approver)
+            except ConsistencyError:
+                if existing is None or not target.own:  # completing what this merge has written needs none
+                    raise
+            if existing is None and base is not None:
+                current = self._resolve(base, scope)
+                if not self._still_at(current, pins[base], {target.chunk_id}):
                     return "base_changed"
-                if target.chunk is not None and is_held(target.chunk, self.sources.held(self.state, scope)):
+                if current.chunk is not None and is_held(current.chunk, self.sources.held(self.state, scope)):
                     return "base_held"
-            chunk = _chunk(entry, chunk_id, scope, request_id, author, supersedes=None if base is None
+            if existing is not None and not target.own and is_held(existing, self.sources.held(self.state, scope)):
+                return "publication_held"
+            wanted = self._wanted(row, entry, request_id, scope, project, evidence=evidence)
+            self._require_reviewed(row, scope)
+            # From here on the entry has one chunk id, whatever becomes of this call and of the sidecar.
+            found = publications.claim(wanted)
+            if (existing is None or not target.own) and found.differs(wanted):
+                return "publication_changed"
+            if found.chunk_id == target.chunk_id and (existing is not None or found.state != STORED):
+                break
+            if existing is not None:
+                return "identity_conflict"  # stored under two ids already
+            target.follow(found)
+            record = self.sources.records([target.chunk_id]).get(target.chunk_id)
+            if record is None and found.state == STORED:
+                return "withdrawn"  # looked for after the record was read, so it is not just late
+        else:
+            raise StateError("the publication record of an entry keeps changing")
+        chunk_id = target.chunk_id
+        if existing is None:
+            assert evidence is not None
+            chunk = _chunk(entry, chunk_id, scope, target.request_id, author, supersedes=None if base is None
                            else token_head(pins[base]))
             # No higher than its weakest evidence (the store itself caps at the strongest).
             lowest = min(evidence, key=lambda c: c.base_trust)
@@ -791,12 +984,11 @@ class Branches:
             if not api.write_memory(chunk, store=self.sources.store, config=self.sources.config,  # type: ignore[arg-type]
                                     allow_duplicate=True):
                 return "refused_by_store"
-        elif existing.content != entry.content or request_id not in existing.source_refs:
-            return "identity_conflict"
         self._require_reviewed(row, scope)  # these are writes too, also for a chunk that was there already
+        publications.stored(found)
         self.sources.store.add_chunk_edges([
             ChunkEdge(src_chunk_id=chunk_id, dst_chunk_id=evidence_id, edge_type="derived_from",
-                      created_by="ncp_consistency") for evidence_id in entry.evidence_ids
+                      created_by=_CREATED_BY) for evidence_id in entry.evidence_ids
         ])
         if base is not None:
             old = token_head(pins[base])
@@ -810,7 +1002,7 @@ class Branches:
             new_revision = self._resolve(base, scope).revision
             if new_revision is not None:
                 self._require_reviewed(row, scope)
-                self.impacts.ingest(f"merge:{digest(request_id, entry.item_key)[:40]}", base, pins[base],
+                self.impacts.ingest(f"merge:{digest(target.request_id, entry.item_key)[:40]}", base, pins[base],
                                     new_revision, scope)
         return "published" if existing is None else "reconciled"
 
@@ -831,11 +1023,12 @@ class Branches:
 
     def _finish(
         self, row: sqlite3.Row, request_id: str, wanted: Literal["partial", "pending", "stale"], reason: str,
-        ids: Mapping[str, str], scope: Scope,
+        targets: Mapping[str, _Target], scope: Scope,
     ) -> MergeResult:
         """End this attempt. The outcome follows from what all attempts recorded, not from this one alone."""
         try:
-            visible = any(map(_is_live, self.sources.records(ids.values()).values()))
+            own = [target.chunk_id for target in targets.values() if target.own]
+            visible = any(map(_is_live, self.sources.records(own).values()))
         except Exception:  # the store is down: do not claim that nothing is visible
             logger.warning("could not check what the merge published", exc_info=True)
             visible = True
@@ -846,8 +1039,8 @@ class Branches:
             if current["status"] == "applied":
                 return MergeResult("applied", row["proposal_id"], request_id, results, replayed=True)
             self._require_approval(current, row)  # a withdrawn call does not say how the merge ends
-            for key, chunk_id in ids.items():
-                results.setdefault(key, {"state": "not_attempted", "chunk_id": chunk_id})
+            for key, target in targets.items():
+                results.setdefault(key, target.result("not_attempted"))
             states = {result["state"] for result in results.values()}
             abandoned = current["status"] == "stale" and connection.execute(
                 "SELECT 1 FROM branches WHERE principal_scope=? AND pipeline_id=? AND branch_id=?"
@@ -881,9 +1074,12 @@ class Branches:
                     [(now, *scope.key, row["branch_id"], key) for key in results],
                 )
             why = None if status == "applied" else reason
+            again: dict[str, Any] = {key: t.chunk_id for key, t in targets.items() if not t.own}
+            detail: dict[str, Any] = {"published_before": again} if again else {}
             self.state.audit(connection, scope, "merge_applied", "proposal", row["proposal_id"],
                              from_state=current["status"], to_state=stored, reason=why, request=request_id,
-                             items={key: value["state"] for key, value in results.items()})
+                             items={key: value["state"] for key, value in results.items()},
+                             **detail)
         return MergeResult(status, row["proposal_id"], request_id, results, why)
 
     def unfinished(self, scope: Scope, *, limit: int = 100) -> list[dict[str, str | None]]:
@@ -951,10 +1147,24 @@ def _is_live(record: Mapping[str, Any] | None) -> bool:
     return record is not None and record.get("chunk") is not None
 
 
-def _is_ours(chunk: SubconsciousChunk | None, entry: BranchEntry, chunk_id: str, request_id: str) -> bool:
-    """The chunk this merge wrote for ``entry``, as it wrote it."""
-    return (chunk is not None and chunk.chunk_id == chunk_id and chunk.content == entry.content
-            and request_id in chunk.source_refs)
+def _is_ours(chunk: SubconsciousChunk | None, target: _Target) -> bool:
+    """The chunk that was written for this entry, as it was written."""
+    return (chunk is not None and chunk.chunk_id == target.chunk_id and chunk.content == target.entry.content
+            and target.request_id in chunk.source_refs)
+
+
+def _first_request(chunk: SubconsciousChunk) -> str | None:
+    """The request id a published chunk names, or None if no ``apply`` was ever made with that."""
+    try:
+        return require_token(chunk.source_refs[0], "request_id") if chunk.source_refs else None
+    except InvalidInput:
+        return None
+
+
+def _looks_published(chunk: SubconsciousChunk | None) -> bool:
+    """In the form :func:`_chunk` gives to an entry."""
+    return (chunk is not None and _CHUNK_ID.match(chunk.chunk_id) is not None and chunk.src in BRANCH_SRC_TRUST
+            and len(chunk.source_refs) > 1 and chunk.source_refs[1] == chunk.caused_by)
 
 
 def _is_json(text: str) -> bool:

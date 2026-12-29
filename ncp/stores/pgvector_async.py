@@ -20,7 +20,7 @@ import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -63,6 +63,7 @@ from ncp.stores.pgvector import (
     consolidation_lock_key,
     tombstones_statement,
 )
+from ncp.stores.pgvector_schema import SchemaSetup, next_step
 from ncp.stores.redis_coordination import AsyncRedisCoordination
 from ncp.stores.retrieval import (
     PG_CHUNK_COLUMNS,
@@ -255,11 +256,12 @@ class AsyncPgvectorStore(BaseStore):
         try:
             await pool.open()
             await self._ainit_db()
-        except Exception:
-            try:
-                await pool.close()
-            except Exception:
-                pass
+        except BaseException:  # being cancelled too: nobody else knows this pool
+            with anyio.CancelScope(shield=True):
+                try:
+                    await pool.close()
+                except Exception:
+                    pass
             raise
         finally:
             self._opening_pool = None
@@ -312,24 +314,26 @@ class AsyncPgvectorStore(BaseStore):
     # ------------------------------------------------------------------
 
     async def _ainit_db(self) -> None:
-        schema_sql = PGVECTOR_SCHEMA_TEMPLATE.format(
-            schema=self.schema,
-            prefix=self.table_prefix,
-        )
-        target_pool = getattr(self, "_opening_pool", None) or self._apool
-        if target_pool is not None:
-            async with target_pool.connection() as conn:
-                try:
-                    async with conn.cursor() as cur:
-                        await cur.execute(schema_sql)
-                    await conn.commit()
-                except Exception:
-                    await conn.rollback()
-                    raise
-            return
-        async with self._aconnect() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(schema_sql)
+        pool = getattr(self, "_opening_pool", None) or self._apool
+        setup = SchemaSetup(PGVECTOR_SCHEMA_TEMPLATE, self.schema, self.table_prefix)
+        while not setup.done:
+            try:
+                async with pool.connection() as conn:
+                    try:
+                        async with conn.cursor() as cur:
+                            steps = setup.transaction()
+                            step = next_step(steps)
+                            while step is not None:
+                                await cur.execute(*step)
+                                step = next_step(steps, await cur.fetchall() if len(step) > 1 else None)
+                        await conn.commit()
+                    except Exception:
+                        with suppress(Exception):  # a lost connection must not hide why it was lost
+                            await conn.rollback()
+                        raise
+                setup.committed()
+            except Exception as exc:
+                await anyio.sleep(setup.pause(exc))
 
     # ------------------------------------------------------------------
     # SQL helpers (shared with sync store)
