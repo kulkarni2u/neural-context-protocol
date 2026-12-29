@@ -37,8 +37,22 @@ All notable changes to Neural Context Protocol will be documented in this file.
   A `schema` or `table_prefix` that starts with a digit, or a prefix so long that
   two tables get the same name, is now a `ValueError`; neither has ever worked.
 
+- `ncp knowledge feed on` marks a consistency sidecar as schema version 2, which an
+  older package cannot open. Upgrade and restart every process that uses the sidecar
+  first; one that is still running records no changes. Before a downgrade, run
+  `ncp knowledge feed remove`, and remove `[knowledge.changes]`. A sidecar on which it was
+  never turned on keeps version 1, and no NCP store is migrated.
+
 ### Added
 
+- Experimental, off by default: `[knowledge.changes]` and the MCP tool
+  `ncp_knowledge_changes`, a feed of the tasks to check again. Events are written in the
+  transaction of the change, name a task and nothing else, and are delivered at least
+  once through a cursor of one principal, pipeline and project; a restore, dropped events
+  or an unfinished impact walk ask for a check of everything. The maintenance worker
+  also reports contracts that ran out, and warns before that and about measured drift; a
+  warning stops nothing. `ncp knowledge changes|explain|feed` and, in Python,
+  `ncp.integration.changes`. `docs/integration/changes.md` has the contract, version 1.
 - Experimental, off by default: `ncp.integration`, one decision about what a
   caller may read. It combines the principal's access, the context policy and
   the quarantine holds in the consistency sidecar, on SQLite, sync and async
@@ -85,6 +99,8 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- `AsyncPgvectorStore`: `async_get_decision` and `async_query_decisions` failed with a
+  `KeyError` as soon as there was a decision to return.
 - A branch entry is no longer published twice after a restore from a backup that is
   older than `propose_merge`. The store records which chunk an entry of a branch was
   published as, before it is written; `apply` finds it under new proposal and request

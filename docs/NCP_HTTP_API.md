@@ -978,7 +978,9 @@ turn is stored but never shown again.
 | `ncp_knowledge_coverage` | `requirements` (1-100 objects with `key`, optional `min_roots`, `freshness_seconds`, `severity`, `require_verified`): which are verified, contested, stale, unverified, missing or unknown |
 | `ncp_knowledge_debt` | ranked weak spots with affected tasks and a suggested check; `limit` 1-100, default 20 |
 
-All three only read. `complete: false` means something may be missing.
+| `ncp_knowledge_changes` | only with `[knowledge.changes] enabled = true`: which of your tasks to check again since `cursor`; `limit` 1-100, default 50. See [Following changes](integration/changes.md) for the contract |
+
+All of them only read. `complete: false` means something may be missing.
 `{"available": false, "error": "..."}` means protected knowledge cannot be
 checked; it does not mean that nothing is held.
 

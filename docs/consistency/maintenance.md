@@ -9,13 +9,15 @@ exists only if you start one, and every entry point defaults to a dry run.
 
 1. Finishes impact walks that were cut short.
 2. Compares watched sources with the store and ingests what changed.
-3. Marks expired subscriptions.
-4. Delivers and retries queued warnings.
-5. Recommends revalidation for contracts with open holds.
-6. Recommends consolidation for watched sources with identical content.
+3. If [changes are recorded](../integration/changes.md): reports contracts that have run
+   out or are about to, and drops old events.
+4. Marks expired subscriptions.
+5. Delivers and retries queued warnings.
+6. Recommends revalidation for contracts with open holds.
+7. Recommends consolidation for watched sources with identical content.
 
-It never promotes a branch, clears a hold, changes a quarantine, deletes
-anything or calls a model. Unfinished merges only show up in the backlog.
+It never promotes a branch, clears a hold, changes a quarantine, calls a model or
+deletes anything but old events of that feed. Unfinished merges only show up in the backlog.
 
 ```python
 report = guarded.run_once()               # dry run: reads only

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 import sys
 from functools import partial
 from pathlib import Path
@@ -11,28 +14,30 @@ import anyio
 import anyio.to_thread
 import pytest
 
-from ncp.consistency import (
-    Assumption, AsyncConsistency, Comparison, WalkLimits,
-)
+import ncp.mcp.server as server
+from ncp.consistency import Assumption, AsyncConsistency, Comparison, MaintenanceLimits, Sidecar, WalkLimits
+from ncp.consistency.changes import parse_page
 from ncp.consistency.errors import (
-    NotFound,
+    AccessDenied, ConsistencyError, CursorRejected, FeedOff, InvalidInput, NotFound, TransitionRefused,
 )
 from ncp.consistency.sources import AsyncStoreBridge
 from ncp.consistency.witness import configured_witness
 from ncp.context_policy import AccessFilter
-from ncp.integration import enrol
+from ncp.integration import VisibilityUnavailable, enrol, reopen
 from ncp.integration.changes import explain, poll, risk_policy, switch
+from ncp.principals import PIPELINE_SCOPED_TOOLS
 from ncp.stores.factory import create_store
 from ncp.types import DecisionRecord, TurnRecord
 
-from test_interfaces import _configure
+from test_interfaces import Server, _cli, _configure, mcp_principal
 from test_visibility import PIPE, _bind, _visibility
 
 sys.path.append(str(Path(__file__).parents[1] / "consistency"))  # appended: there is a conftest there as well
+from feed_client import FeedClient  # noqa: E402
 
 DAY = 86400.0
 CHANGES = "[knowledge.changes]\nenabled = true\n"
-SCENARIO = "demo-kafka"
+EMPTY = {"events": [], "has_more": False, "resync_required": False}
 
 
 async def _start(d: Any, *, extra: str = "", feed: bool = True) -> Any:
@@ -89,6 +94,11 @@ async def _page(d: Any, cursor: str | None = None, who: str = "alice", limit: in
     return await _guarded(d, poll, cursor, limit, who=who)
 
 
+def _said(value: Any) -> str:
+    """Without the random ids, in which any number may occur."""
+    return re.sub(r"(ev_|c1\.)[0-9a-z_.]+|(?<=ctr_)[0-9a-f]+", "", json.dumps(value))
+
+
 # -- what is behind an event ----------------------------------------------------
 
 
@@ -119,7 +129,7 @@ def test_an_explanation_follows_stored_links_and_nothing_else(deployment, kind) 
             assert found["complete"] and found["task_id"] == "size" and links == {
                 ("chunk:kafka", "contract:ctr", "assumes"), ("chunk:kafka", "chunk:plan", "derived_from"),
                 ("chunk:plan", "contract:ctr", "assumes"), ("chunk:plan", "decision:d1", "considered")}
-            assert "250" not in str(found) and "secret" not in str(found)
+            assert "250" not in _said(found) and "secret" not in _said(found)
             # An event is known to its owner only, and a filter of the request counts.
             with pytest.raises(NotFound):
                 await _guarded(d, explain, event["event_id"], who="bob")
@@ -223,3 +233,407 @@ def test_only_measured_and_repeated_drift_is_a_warning(deployment, kind, case) -
             assert (await _act(d, "alice", "validate", d.contract.contract_id, 1)).valid
 
     anyio.run(main)
+
+
+# -- one feed, every interface -----------------------------------------------------
+
+
+async def _tool(d: Any, who: str, cursor: str | None, mcp: Server | None = None, **args: Any) -> Any:
+    mcp = mcp or Server(d)
+    token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, who))
+    try:
+        found = await mcp("ncp_knowledge_changes", **{"pipeline_id": PIPE, "cursor": cursor, **args})
+    finally:
+        server._CURRENT_PRINCIPAL.reset(token)
+    return json.loads(json.dumps(found))
+
+
+async def _tool_status(d: Any, who: str, task: str) -> Any:
+    mcp = Server(d)
+    token = server._CURRENT_PRINCIPAL.set(mcp_principal(mcp, who))
+    try:
+        return await mcp("ncp_knowledge_status", pipeline_id=PIPE, task_id=task)
+    finally:
+        server._CURRENT_PRINCIPAL.reset(token)
+
+
+async def _command(d: Any, *args: str) -> tuple[int, Any]:
+    return await anyio.to_thread.run_sync(partial(_cli, d, *args))
+
+
+def test_python_cli_and_mcp_serve_the_same_page(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            for who in ("alice", "bob"):
+                start = await _page(d, who=who)
+                assert start["resync_required"] and start["events"] == [] and not start["has_more"]
+            await _register(d, "theirs", "kafka", "bob")
+            start = (await _page(d))["next_cursor"]
+            await d.write("kafka", {"partition_count": 500})
+            await _work(d)
+            page = await _page(d, start)
+            assert set(page) == {"version", "pipeline_id", "events", "next_cursor", "has_more", "resync_required"}
+            [event] = page["events"]
+            assert (event["task_id"], event["kind"], event["signal"], event["reason"], event["revision"]) == (
+                "size", "source_changed", "recheck", "revision_changed", 2)
+            assert await _tool(d, "alice", start) == page
+            code, printed = await _command(d, "changes", "--pipeline", PIPE, "--cursor", start)
+            assert (code, printed) == (0, page)
+            code, printed = await _command(d, "explain", "--pipeline", PIPE, "--event", event["event_id"])
+            assert code == 0 and printed == await _guarded(d, explain, event["event_id"])
+            code, printed = await _command(d, "explain", "--pipeline", PIPE, "--event", "ev_nothing")
+            assert (code, printed) == (1, {"available": False, "error": "not_found"})
+            # A cursor belongs to whom it was given.
+            assert await _tool(d, "bob", start) == {"available": False, "error": "cursor_rejected"}
+            code, printed = await _command(d, "changes", "--pipeline", PIPE, "--principal", "bob", "--cursor", start)
+            assert (code, printed) == (1, {"available": False, "error": "cursor_rejected"})
+
+    anyio.run(main)
+
+
+def test_the_tool_is_there_only_with_its_own_switch(deployment) -> None:
+    async def main() -> None:
+        async with deployment() as d:
+            for extra, profile, there in (("", "full", False), (CHANGES, "full", True), (CHANGES, "standard", True),
+                                          (CHANGES, "core", False), ("[knowledge.changes]\n", "full", False)):
+                config = _configure(d, profile=profile, extra=extra)
+                mcp = Server(d)
+                assert ("ncp_knowledge_changes" in mcp.tools) is there
+                narrowed = server.narrow_tools(server.tools_for_config(config), profile="standard")
+                assert ("ncp_knowledge_changes" in {t["name"] for t in narrowed}) is there
+                assert ("ncp_knowledge_changes" in server.make_handlers(mcp.store, config=config)) is (extra == CHANGES)
+            code, out = await _command(d, "changes", "--pipeline", PIPE)
+            assert code == 2 and "[knowledge.changes]" in out
+
+    anyio.run(main)
+
+
+def test_what_cannot_be_served_is_refused_by_code(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d, feed=False)
+            assert await _tool(d, "alice", None) == {"available": False, "error": "changes_off"}
+            await _admin(d, switch, "on")
+            assert await _tool(d, "alice", "c10") == {"available": False, "error": "cursor_rejected"}
+            assert await _tool(d, "alice", None, pipeline_id="elsewhere") == {
+                "available": False, "error": "access_denied"}
+            for bad in (0, 101, -1, "5", True, 1.5, None):
+                with pytest.raises(ValueError):
+                    await _tool(d, "alice", None, limit=bad)
+            for pipeline in (None, "", "with space", 7):
+                with pytest.raises(ValueError):
+                    await _tool(d, "alice", None, pipeline_id=pipeline)
+            d.state.path.rename(d.state.path.with_suffix(".away"))
+            refused = await _tool(d, "alice", None)
+            assert refused == {"available": False, "error": "visibility_unavailable"}
+
+    anyio.run(main)
+
+
+def test_reading_writes_nothing(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            cursor = (await _page(d))["next_cursor"]
+            await d.write("kafka", {"partition_count": 500})
+            d.clock.advance(2 * DAY)  # and the contract has run out, which nobody has noticed
+            before = d.state.path.read_bytes()
+            for _ in range(3):
+                page = await _page(d, cursor)
+                assert {key: page[key] for key in EMPTY} == EMPTY
+            assert d.state.path.read_bytes() == before
+            # Only a check of the task tells, with or without a feed.
+            assert not (await _act(d, "alice", "validate", d.contract.contract_id, 1)).valid
+
+    anyio.run(main)
+
+
+# -- who may see what, at the moment of delivery --------------------------------------
+
+
+def test_access_that_ended_after_the_event_ends_the_delivery(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            cursor = (await _page(d))["next_cursor"]
+            await d.write("kafka", {"partition_count": 500})
+            await _work(d)
+            d.grant("alice", pipelines=("another",))
+            with pytest.raises(AccessDenied):
+                await _page(d, cursor)
+            [event] = d.state_rows("SELECT event_id FROM change_events")
+            with pytest.raises(AccessDenied):
+                await _guarded(d, explain, event[0])
+            d.grant("alice")
+            assert len((await _page(d, cursor))["events"]) == 1
+
+    anyio.run(main)
+
+
+def test_access_that_ends_while_the_page_is_read_gives_no_page(deployment, kind, monkeypatch) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            from ncp.integration import changes
+            real = changes.changes_page
+
+            def revoked(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("read after the access had ended")
+
+            opened = Sidecar.read
+
+            def read(self: Sidecar) -> Any:
+                d.grant("alice", pipelines=("another",))
+                return opened(self)
+
+            monkeypatch.setattr(changes, "changes_page", revoked)
+            monkeypatch.setattr(Sidecar, "read", read)
+            with pytest.raises(ConsistencyError) as refused:
+                await _page(d)
+            assert refused.value.code == "access_denied"
+            monkeypatch.setattr(changes, "changes_page", real)
+
+    anyio.run(main)
+
+
+def test_a_hold_after_the_event_hides_the_source_and_not_the_need_for_a_check(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            await _register(d, "elsewhere", "disk", "bob")
+            starts = {who: (await _page(d, who=who))["next_cursor"] for who in ("alice", "bob")}
+            await d.write("kafka", {"partition_count": 500})
+            await _work(d)
+            await _act(d, "rita", "transition", "kafka", 0, "SECRET reason", to="quarantined")
+            page = await _page(d, starts["alice"])
+            assert [e["kind"] for e in page["events"]] == ["source_changed", "hold_changed"]
+            assert not any(word in _said(page) for word in ("kafka", "SECRET", "500", "ctr_", "rita", "bob"))
+            for event in page["events"]:
+                found = await _guarded(d, explain, event["event_id"])
+                assert "SECRET" not in str(found) and all("kafka" not in link["from"] for link in found["links"])
+            # Nobody else's page tells that anything happened.
+            assert {k: v for k, v in (await _page(d, starts["bob"], who="bob")).items() if k in EMPTY} == EMPTY
+
+    anyio.run(main)
+
+
+def test_a_walk_that_is_not_finished_asks_for_a_check_of_everything(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            for n in range(3):
+                await d.write(f"dep{n}", {"partition_count": 250})
+                await d.edge(f"dep{n}", f"dep{n - 1}" if n else "kafka")
+            await _register(d, "last", "dep2")
+            cursor = (await _page(d))["next_cursor"]
+            old = (await _act(d, "alice", "source", "kafka")).revision
+            await d.write("kafka", {"partition_count": 500})
+            new = (await _act(d, "alice", "source", "kafka")).revision
+            await _act(d, "rita", "ingest", "c1", "kafka", old, new, limits=WalkLimits(max_nodes=1))
+            page = await _page(d, cursor)
+            assert page["resync_required"] and page["events"] == []
+            await _act(d, "rita", "resume", "c1")
+            page = await _page(d, page["next_cursor"])
+            assert "last" in {e["task_id"] for e in page["events"]} and not page["resync_required"]
+
+    anyio.run(main)
+
+
+# -- restores -------------------------------------------------------------------------
+
+
+def test_after_a_restore_nothing_is_served_until_it_is_closed_and_then_everything_is_checked(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            client_cursor = (await _page(d))["next_cursor"]
+            backup = d.state.backup(d.project / "backup.db")
+            await d.write("kafka", {"partition_count": 500})
+            await _work(d)
+            page = await _page(d, client_cursor)
+            assert len(page["events"]) == 1
+            # The file as it was before the event: its cursors look right, so the witness has to tell.
+            d.state.path.write_bytes(backup.read_bytes())
+            for cursor in (None, client_cursor, page["next_cursor"]):
+                with pytest.raises(VisibilityUnavailable):
+                    await _page(d, cursor)
+            assert await _tool(d, "alice", client_cursor) == {"available": False, "error": "visibility_unavailable"}
+            with pytest.raises(TransitionRefused):
+                await _admin(d, switch, "on")
+
+            incident = (await _admin(d, reopen, reason="", evidence_ids=(), dry_run=True))["incident"]
+            await d.write("proof", "looked into it", written_by="rita", source_refs=[incident])
+            report = await _admin(d, reopen, reason="restored", evidence_ids=["proof"], no_missing_holds=True)
+            assert report["closed"]
+            for cursor in (client_cursor, page["next_cursor"]):
+                found = await _page(d, cursor)
+                assert found["resync_required"] and found["events"] == [] and not found["has_more"]
+            # Closing the recovery has found the change again, so the check that is asked for sees it.
+            status = await _tool_status(d, "alice", "size")
+            assert status["requires_revalidation"]
+            await d.write("kafka", {"partition_count": 750})
+            await _work(d)
+            [later] = (await _page(d, found["next_cursor"]))["events"]
+            assert later["task_id"] == "size"
+            assert len({row[0] for row in d.state_rows("SELECT event_id FROM change_events")}) == 2
+
+    anyio.run(main)
+
+
+# -- the switch -------------------------------------------------------------------------
+
+
+def test_only_a_reviewer_of_an_enrolled_project_can_turn_it_on(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            d.config = _configure(d, extra=CHANGES)
+            _bind(d)
+            with pytest.raises(TransitionRefused, match="witness"):
+                await _admin(d, switch, "on")
+            await _admin(d, enrol)
+            for to in ("on", "off", "remove"):
+                with pytest.raises(AccessDenied):
+                    await _admin(d, switch, to, principal="alice")
+            assert await _admin(d, switch, "off") == {"recording": False, "changed": False, "schema_version": 1}
+            assert await _admin(d, switch, "on") == {"recording": True, "changed": True, "schema_version": 2}
+            cursor = (await _page(d))["next_cursor"]
+            assert (await _admin(d, switch, "off"))["changed"]
+            with pytest.raises(FeedOff):
+                await _page(d, cursor)
+            assert (await _admin(d, switch, "remove"))["schema_version"] == 1
+            assert (await _admin(d, switch, "on"))["schema_version"] == 2
+            assert (await _page(d, cursor))["resync_required"]
+            with pytest.raises(CursorRejected):
+                await _page(d, cursor[:-1] + ("0" if cursor[-1] != "0" else "1"))
+            with pytest.raises(InvalidInput):
+                await _page(d, cursor, limit=0)
+
+    anyio.run(main)
+
+
+def test_the_commands_of_an_operator(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d, feed=False)
+            as_rita = ("--pipeline", PIPE, "--principal", "rita")
+            code, out = await _command(d, "feed", "on", "--pipeline", PIPE, "--principal", "alice")
+            assert code == 2 and out["error"] == "access_denied"
+            code, out = await _command(d, "feed", "on", *as_rita)
+            assert (code, out) == (0, {"recording": True, "changed": True, "schema_version": 2})
+            code, out = await _command(d, "changes", "--pipeline", PIPE)
+            assert code == 0 and out["resync_required"]
+            assert (await _command(d, "changes", "--pipeline", PIPE, "--limit", "0"))[0] == 2
+            code, out = await _command(d, "feed", "remove", *as_rita)
+            assert (code, out["schema_version"]) == (0, 1)
+            assert await _command(d, "changes", "--pipeline", PIPE) == (
+                1, {"available": False, "error": "changes_off"})
+
+    anyio.run(main)
+
+
+# -- at the same time -------------------------------------------------------------------
+
+
+def test_readers_and_writers_at_the_same_time_lose_nothing(deployment, kind) -> None:
+    """Contracts are renewed by several writers while a client follows with small pages and crashes in between."""
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            contracts = [await _register(d, f"task{n}", "disk") for n in range(4)]
+            answers: list[Any] = []
+
+            async def renew(contract: Any) -> None:
+                for revision in range(1, 6):
+                    await _act(d, "alice", "renew", contract.contract_id, revision, d.clock.now() + DAY + revision)
+
+            async def follow(client: FeedClient, done: anyio.Event) -> None:
+                async def fetch_once(crash: bool) -> bool:
+                    try:
+                        page = await _page(d, client.cursor, limit=client.limit)
+                    except VisibilityUnavailable as exc:  # may refuse while many write, never answer wrongly
+                        page = {"available": False, "error": exc.code}
+                    answers.append(page)
+                    client.fetch = lambda request: page
+                    return client.step(crash=crash)
+
+                for n in range(10_000):
+                    last = done.is_set()
+                    more = await fetch_once(n % 3 == 0)
+                    if last and not more and n % 3 and not client.rejected_last:
+                        return
+                    await anyio.sleep(0)
+
+            client = _Counting(fetch=lambda request: None, pipeline_id=PIPE, limit=3)
+            await _until_started(d, client)
+            done = anyio.Event()
+            async with anyio.create_task_group() as group:
+                group.start_soon(follow, client, done)
+                async with anyio.create_task_group() as writers:
+                    for contract in contracts:
+                        writers.start_soon(renew, contract)
+                done.set()
+            stored = d.state_rows("SELECT event_id FROM change_events WHERE seq>? ORDER BY seq", client.since)
+            assert [e.event_id for e in client.events] == [row[0] for row in stored] and len(stored) == 20
+            for contract in contracts:
+                revisions = [e.revision for e in client.events if e.task_id == contract.task]
+                assert revisions == [2, 3, 4, 5, 6]
+
+    anyio.run(main)
+
+
+class _Counting(FeedClient):
+    since = 0
+    rejected_last = False
+
+    def step(self, *, crash: bool = False) -> bool:
+        before = self.rejected
+        more = super().step(crash=crash)
+        self.rejected_last = self.rejected > before
+        return more
+
+
+async def _until_started(d: Any, client: Any) -> None:
+    page = await _page(d, limit=client.limit)
+    client.fetch = lambda request: page
+    client.step()
+    [[client.since]] = d.state_rows("SELECT COALESCE(MAX(seq),0) FROM change_events")
+
+
+def test_a_client_never_logs_what_an_event_is_about(deployment, kind, caplog) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            await d.write("kafka", "SECRET partitions")
+            with caplog.at_level(logging.DEBUG, logger="ncp"):
+                cursor = (await _page(d))["next_cursor"]
+                await _work(d, limits=MaintenanceLimits(500, 50, 30.0))
+                await _act(d, "rita", "transition", "kafka", 0, "SECRET reason", to="quarantined")
+                await _page(d, cursor)
+            assert "SECRET" not in caplog.text
+
+    anyio.run(main)
+
+
+# -- the published contract ------------------------------------------------------------
+
+
+def test_the_published_schema_is_what_is_served() -> None:
+    from ncp.consistency.changes import ChangePage
+
+    published = json.loads((Path(__file__).parents[2] / "docs" / "integration" / "changes.schema.json").read_text())
+    assert published == ChangePage.model_json_schema()
+    page = parse_page({"version": 1, "pipeline_id": PIPE, "events": [], "next_cursor": "c1", "has_more": False,
+                       "resync_required": True}, PIPE)
+    assert set(published["properties"]) == set(page.model_dump())
+    tool = server.CHANGES_MCP_TOOL["inputSchema"]
+    assert "ncp_knowledge_changes" in PIPELINE_SCOPED_TOOLS
+    assert tool["required"] == ["pipeline_id"] and set(tool["properties"]) == {"pipeline_id", "cursor", "limit"}  # type: ignore[index]
+
+
+def test_the_example_pages_match_the_published_schema() -> None:
+    schema = json.loads((Path(__file__).parents[2] / "docs" / "integration" / "changes.schema.json").read_text())
+    guide = (Path(__file__).parents[2] / "docs" / "integration" / "changes.md").read_text()
+    [example] = re.findall(r'^\{"version".*?\n```', guide, re.S | re.M)
+    assert set(json.loads(example.removesuffix("```"))) == set(schema["properties"])
+    parse_page(json.loads(example.removesuffix("```")), "demo-kafka")

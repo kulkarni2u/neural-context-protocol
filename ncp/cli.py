@@ -3942,6 +3942,43 @@ def knowledge_debt_command(cwd: Path | None, principal: str | None, pipeline_id:
     _knowledge_report(cwd, pipeline_id, principal, lambda service, guard: service.debt(guard=guard, limit=limit))
 
 
+@knowledge_group.command("changes")
+@_knowledge_options
+@click.option("--cursor", default=None, help="next_cursor of the last page that was handled. Leave out to start.")
+@click.option("--limit", type=int, default=50, show_default=True, help="Events per page (1-100).")
+def knowledge_changes_command(
+    cwd: Path | None, principal: str | None, pipeline_id: str, cursor: str | None, limit: int,
+) -> None:
+    """One page of changes to this principal's tasks, as ncp_knowledge_changes returns it."""
+    _knowledge_feed(cwd, pipeline_id, principal, lambda changes, guard: changes.poll(guard, cursor, limit))
+
+
+@knowledge_group.command("explain")
+@_knowledge_options
+@click.option("--event", "event_id", required=True, help="event_id of a change.")
+def knowledge_explain_command(cwd: Path | None, principal: str | None, pipeline_id: str, event_id: str) -> None:
+    """The stored links from what changed to the task, and to decisions and chunks that rest on it."""
+    _knowledge_feed(cwd, pipeline_id, principal, lambda changes, guard: changes.explain(guard, event_id))
+
+
+def _knowledge_feed(cwd: Path | None, pipeline_id: str, principal: str | None, build: Any) -> None:
+    from ncp.config import load_config
+    from ncp.consistency.errors import InvalidInput
+    from ncp.integration import changes, service
+
+    try:
+        config = load_config(cwd=cwd or Path.cwd())
+        if not config.knowledge.changes.enabled:
+            raise click.UsageError("[knowledge.changes] is not enabled in .ncp/config.toml (see docs/integration/changes.md)")
+        knowledge = service.KnowledgeService(config, _resolve_runtime_store(config))
+        report = changes.answer(lambda: build(changes, knowledge.guard(pipeline_id, principal)))
+    except (InvalidInput, ValueError) as exc:
+        raise click.UsageError(str(exc)) from exc
+    click.echo(json.dumps(report, indent=2))
+    if "error" in report:
+        raise SystemExit(1)
+
+
 @knowledge_group.command("bind")
 @click.option("--cwd", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None,
               help="Project directory (default: current).")
@@ -4057,6 +4094,23 @@ def knowledge_reopen_command(
     click.echo(json.dumps(report, indent=2))
     if not report["closed"]:
         raise SystemExit(1)
+
+
+@knowledge_group.command("feed")
+@click.argument("to", type=click.Choice(["on", "off", "remove"]))
+@_reviewer_options
+def knowledge_feed_command(to: str, cwd: Path | None, principal: str, pipeline_id: str) -> None:
+    """Record changes for ncp_knowledge_changes, for every pipeline of the sidecar.
+
+    `off` stops recording and keeps everything. `remove` does the same and lets a
+    package without the feed open the sidecar. After `on`, every client checks
+    all of its tasks once.
+    """
+    from ncp.integration import changes
+
+    report = _knowledge_decision(cwd, lambda _, config, store: changes.switch(
+        config, store, to, pipeline_id=pipeline_id, principal=principal))  # type: ignore[arg-type]
+    click.echo(json.dumps(report, indent=2))
 
 
 @main.group("ontology")

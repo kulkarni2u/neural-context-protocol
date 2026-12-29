@@ -984,6 +984,26 @@ KNOWLEDGE_MCP_TOOLS: list[dict[str, object]] = [
         },
     },
 ]
+# Besides [knowledge], this one needs [knowledge.changes].
+CHANGES_MCP_TOOL: dict[str, object] = {
+    "name": "ncp_knowledge_changes",
+    "description": (
+        "What changed for your tasks since the last call: oldest first, each event at least once. signal=recheck: "
+        "check the task (ncp_knowledge_status with task_id) before its next step; signal=advisory only warns. Pass "
+        "next_cursor of the last page you have handled; leave cursor out the first time. resync_required=true: "
+        "check every task you follow, and only then keep next_cursor. An event is no permission to read or write "
+        "anything. {available:false, error} means that changes cannot be followed, not that there are none."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "pipeline_id": {"type": "string", "description": "Pipeline to follow."},
+            "cursor": {"type": ["string", "null"], "description": "Opaque: next_cursor of an earlier page."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+        },
+        "required": ["pipeline_id"],
+    },
+}
 KNOWLEDGE_TOOL_NAMES = frozenset(str(tool["name"]) for tool in KNOWLEDGE_MCP_TOOLS)
 # All that is left of the other tools while [knowledge] is enabled: these read through the guard or only write.
 PROTECTED_TOOL_NAMES = frozenset({
@@ -1034,7 +1054,9 @@ def tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:
     if config.knowledge.enabled:
         tools = [tool for tool in tools if str(tool["name"]) in PROTECTED_TOOL_NAMES]
         tools = [_with_arguments(tool, _PROTECTED_ARGS.get(str(tool["name"]), {})) for tool in tools]
-        return tools if config.tool_profile in ("minimal", "core") else [*tools, *KNOWLEDGE_MCP_TOOLS]
+        if config.tool_profile in ("minimal", "core"):
+            return tools
+        return [*tools, *KNOWLEDGE_MCP_TOOLS, *([CHANGES_MCP_TOOL] if config.knowledge.changes.enabled else [])]
     if config.tool_profile not in ("minimal", "core") and config.ontology.enabled:
         tools += ONTOLOGY_MCP_TOOLS
     if config.ontology.enabled and config.ontology.provider != "disabled":
@@ -1076,7 +1098,7 @@ def narrow_tools(
     elif wanted == "core":
         names = CORE_TOOL_NAMES
     elif wanted == "standard":
-        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES | KNOWLEDGE_TOOL_NAMES
+        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES | KNOWLEDGE_TOOL_NAMES | {str(CHANGES_MCP_TOOL["name"])}
     else:
         raise ValueError(
             f"unknown tool profile {profile!r}; expected one of {', '.join(TOOL_PROFILES)}"
@@ -1409,7 +1431,8 @@ def make_handlers(
             ProtectedReads, conflict, memo_signature, new_context_id, refusing, without_other_chunks,
         )
 
-        protected = ProtectedReads(KnowledgeService(config, store), current_principal)
+        protected = ProtectedReads(KnowledgeService(config, store), current_principal,
+                                   changes=config.knowledge.changes.enabled)
 
     sessions: dict[str, FetchSession] = {}
     sessions_lock = threading.Lock()

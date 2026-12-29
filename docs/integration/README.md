@@ -180,7 +180,7 @@ against holds.
 ## A whole project
 
 `[knowledge]` puts the project's MCP server behind guards and adds three
-reports. It needs [principals](../NCP_HTTP_API.md) and names, for each of them,
+reports, and a [feed of changes](changes.md) if you turn it on. It needs [principals](../NCP_HTTP_API.md) and names, for each of them,
 an access filter:
 
 ```toml
@@ -606,7 +606,9 @@ and one read before it is enrolled. Writes are rare, reads are not cached.
    earlier package version. Leave protected work paused: reads without a guard
    return held chunks. Turning protection off never means that held knowledge
    was cleared.
-   An older package refuses the unknown key `witness`, and must not be used while a
+   An older package refuses the unknown key `witness` and the section
+   `[knowledge.changes]`, cannot open a sidecar before
+   [`ncp knowledge feed remove`](changes.md#going-back), and must not be used while a
    [recovery](#recovering-a-sidecar) is pending.
 4. Before protected work resumes, compare the open holds with what changed in
    between. Turns and memos made meanwhile stay unreadable for guarded readers.
