@@ -41,7 +41,9 @@ import anyio.to_thread
 from ncp.config import NCPConfig
 from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize, require_token
 from ncp.consistency.clock import Clock, SystemClock
-from ncp.consistency.contracts import ContractRegistry, ContractStatus, _incomplete, active_contracts
+from ncp.consistency.contracts import (
+    ContractRegistry, ContractStatus, _incomplete, active_contracts, contract_set_id,
+)
 from ncp.consistency.errors import ConsistencyError, StateError
 from ncp.consistency.sources import AsyncStoreBridge, Sources, revision_token
 from ncp.consistency.state import Sidecar, digest, dumps, hold_rows, ids_of_holds
@@ -166,6 +168,9 @@ class TaskValidation:
     # ``code`` and, for one assumption, the ``key`` the caller gave it.
     warnings: tuple[tuple[str, str | None], ...] = ()
     authorizes_write: Literal[False] = False
+    # Opaque; names every active contract and its revision. Only with VALID. ``revision`` alone does not say which
+    # contract it is about: see :func:`ncp.consistency.contracts.contract_set_id`.
+    contract_set_id: str | None = None
 
     @property
     def requires_revalidation(self) -> bool:
@@ -174,7 +179,7 @@ class TaskValidation:
     def to_dict(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id, "status": self.status.value, "checked_at": self.checked_at,
-            "registered": self.registered, "revision": self.revision,
+            "registered": self.registered, "revision": self.revision, "contract_set_id": self.contract_set_id,
             "requires_revalidation": self.requires_revalidation,
             "warnings": [{"code": code} if key is None else {"code": code, "key": key} for code, key in self.warnings],
             "authorizes_write": False,
@@ -372,7 +377,10 @@ class Visibility:
         """Re-check every active contract this principal has for a task; the worst one counts.
 
         ``revision`` is the revision of the newest contract the caller holds;
-        an older one is STALE. Drift found here is recorded as a hold on the
+        an older one is STALE. It says nothing about which contract that is: a
+        replacement starts at revision 1 again, so a caller that has to know
+        whether it is still the same agreement compares ``contract_set_id``.
+        Drift found here is recorded as a hold on the
         contract, as :meth:`ncp.consistency.Consistency.validate` does, unless
         ``record`` is False.
 
@@ -387,13 +395,14 @@ class Visibility:
             answer, stands = self._validate(scope, task_id, revision, record)
             if stands:
                 return answer
-        return replace(answer, status=ContractStatus.UNKNOWN,
+        return replace(answer, status=ContractStatus.UNKNOWN, contract_set_id=None,
                        warnings=tuple(sorted((*answer.warnings, ("state_changed", None)), key=_by_code)))
 
     def _validate(self, scope: Scope, task_id: str, revision: int | None, record: bool) -> tuple[TaskValidation, bool]:
         """An answer, and whether it stands: False only for VALID, if the sidecar no longer shows what it rests on."""
         with self.reading(scope) as connection:
             active = active_contracts(connection, scope, task_id)
+            identity = contract_set_id(connection, scope, task_id)
             held = frozenset(ids_of_holds(hold_rows(connection, scope)))
         with _unavailable():
             contracts = ContractRegistry(self._open(), _Holding(self.sources, held), self.directory, self.clock)
@@ -419,8 +428,9 @@ class Visibility:
         if answer.requires_revalidation:
             return answer, True
         with self.reading(scope) as connection:
-            return answer, (
-                active_contracts(connection, scope, task_id) == active and not _incomplete(connection, scope)
+            # The same identity means the same contracts at the same revisions.
+            return replace(answer, contract_set_id=identity), (
+                contract_set_id(connection, scope, task_id) == identity and not _incomplete(connection, scope)
                 and ids_of_holds(hold_rows(connection, scope)) <= held)
 
     def require_store(self, store: Any) -> None:

@@ -974,7 +974,7 @@ turn is stored but never shown again.
 
 | Tool | Purpose |
 |------|---------|
-| `ncp_knowledge_status` | unresolved dependency changes in `pipeline_id`; with `task_id`, whether that task's registered assumptions still hold (`requires_revalidation`). Reviewers also get `open_holds` |
+| `ncp_knowledge_status` | unresolved dependency changes in `pipeline_id`; with `task_id`, whether that task's registered assumptions still hold (`requires_revalidation`) and which agreement that is about (`contract_set_id`, opaque; [an equal `revision` is not enough](integration/README.md#the-same-agreement)). Reviewers also get `open_holds` |
 | `ncp_knowledge_coverage` | `requirements` (1-100 objects with `key`, optional `min_roots`, `freshness_seconds`, `severity`, `require_verified`): which are verified, contested, stale, unverified, missing or unknown |
 | `ncp_knowledge_debt` | ranked weak spots with affected tasks and a suggested check; `limit` 1-100, default 20 |
 

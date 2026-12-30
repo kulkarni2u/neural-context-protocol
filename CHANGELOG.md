@@ -42,9 +42,18 @@ All notable changes to Neural Context Protocol will be documented in this file.
   first; one that is still running records no changes. Before a downgrade, run
   `ncp knowledge feed remove`, and remove `[knowledge.changes]`. A sidecar on which it was
   never turned on keeps version 1, and no NCP store is migrated.
+- A client that keeps a plan or an approval for a task has to compare
+  `contract_set_id`, not `revision`: a contract that replaces another can have the
+  same number. Clients that compare only the number stay open to that until they
+  are upgraded. No migration; an older server does not send the field.
 
 ### Added
 
+- `ncp_knowledge_status`, `ncp knowledge status --task` and `TaskValidation` report
+  `contract_set_id` for a `VALID` task: an opaque digest of all active contracts of the
+  caller for it and their revisions. It changes when one of them is registered, replaced,
+  retired, held, revalidated or renewed, and with every restore or review of the sidecar.
+  `docs/integration/README.md#the-same-agreement` has the rules for clients.
 - Experimental, off by default: `[knowledge.changes]` and the MCP tool
   `ncp_knowledge_changes`, a feed of the tasks to check again. Events are written in the
   transaction of the change, name a task and nothing else, and are delivered at least

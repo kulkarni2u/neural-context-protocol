@@ -46,6 +46,15 @@ an older revision gets `STALE`.
 | active, held | `retire` | retired | A reason; holds and audit rows are kept |
 | retired | anything | retired | Final; reported as `contract_unavailable` |
 
+### Whether it is still the same agreement
+
+The revision counts the changes of one contract. A contract that replaces
+another starts at 1, so an equal number does not mean an equal contract, and a
+task can have several active contracts of which only the newest one's number is
+reported. [`guard.validate(task)`](../integration/README.md#the-same-agreement)
+therefore also returns `contract_set_id`: whoever keeps a plan or an approval
+keeps that, and compares it.
+
 `validate` can only make a contract worse. The only way out of a hold is
 `revalidate`, and its evidence must be:
 

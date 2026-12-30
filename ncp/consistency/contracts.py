@@ -28,7 +28,7 @@ from ncp.consistency.errors import (
 )
 from ncp.consistency.sources import SourceState, Sources, is_held, read_value
 from ncp.consistency.state import Sidecar, digest, dumps
-from ncp.consistency.witness import recovery_pending, require_reviewed
+from ncp.consistency.witness import last_recovery, recovery_pending, require_reviewed
 
 MAX_ASSUMPTIONS = 256
 MAX_UPSTREAM = 256
@@ -770,6 +770,30 @@ def active_contracts(connection: sqlite3.Connection, scope: Scope, task: str) ->
         (*scope.key, scope.principal, task),
     ).fetchall()
     return [(row["contract_id"], int(row["revision"])) for row in rows]
+
+
+def contract_set_id(connection: sqlite3.Connection, scope: Scope, task: str) -> str | None:
+    """An opaque name for all of this principal's active contracts for a task, as they are now; None without any.
+
+    A revision only counts the changes of one contract, and a new contract
+    starts at 1 again. So two readings are about the same agreement only if this
+    is equal: it changes when a contract is registered, replaced, retired, held,
+    revalidated or renewed, and with every restore of the sidecar and every
+    review of one. It is a digest, so it names no contract to who sees it, and it
+    is bound to the scope: nobody else's reading has the same one.
+    """
+    rows = connection.execute(
+        "SELECT contract_id, revision, updated_at FROM contracts WHERE principal_scope=? AND pipeline_id=?"
+        " AND principal=? AND task=? AND status='active' ORDER BY contract_id",
+        (*scope.key, scope.principal, task),
+    ).fetchall()
+    if not rows:
+        return None
+    recovery = last_recovery(connection)
+    return "cset_" + digest(
+        "contract-set/1", *scope.key, scope.principal, task, None if recovery is None else list(recovery),
+        [[row["contract_id"], int(row["revision"]), float(row["updated_at"])] for row in rows],
+    )
 
 
 def _incomplete(connection: sqlite3.Connection, scope: Scope) -> bool:

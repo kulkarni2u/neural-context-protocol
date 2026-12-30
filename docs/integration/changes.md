@@ -61,7 +61,9 @@ after changing them. Every `feed on` makes all clients check their tasks once.
 | `drift_risk` | `advisory` | `drift_high` | the turns done for the task keep drifting away from it |
 
 `revision` is that of the task's contract when the event was recorded, or `null` if
-it is not known. Ids and cursors are opaque: compare them for equality, never by order.
+it is not known. A replacement starts at 1 again, so do not compare it with the revision of
+a saved plan: check the task and compare its
+[`contract_set_id`](README.md#the-same-agreement). Ids and cursors are opaque: compare them for equality, never by order.
 
 [`changes.schema.json`](changes.schema.json) is the JSON Schema of a page.
 `tests/fixtures/knowledge_changes_v1/` has one example each for a first call, a page,
