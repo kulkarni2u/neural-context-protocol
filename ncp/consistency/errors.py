@@ -81,6 +81,24 @@ class StateBusy(StateError):
     code = "state_busy"
 
 
+class FeedOff(ConsistencyError):
+    """Changes are not recorded for this sidecar, so there is nothing to follow."""
+
+    code = "changes_off"
+
+
+class CursorRejected(ConsistencyError):
+    """Not a cursor, or one that somebody else was given."""
+
+    code = "cursor_rejected"
+
+
+class PageRejected(ConsistencyError):
+    """An answer that a client of the change feed must not act on."""
+
+    code = "page_rejected"
+
+
 class LeaseLost(ConsistencyError):
     """The worker no longer holds the single-writer lease; nothing was committed."""
 

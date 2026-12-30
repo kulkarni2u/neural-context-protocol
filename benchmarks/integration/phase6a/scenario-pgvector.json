@@ -1,0 +1,1358 @@
+{
+ "backend": "pgvector",
+ "ok": true,
+ "checks": {
+  "the tool is offered": true,
+  "a new client checks everything first": true,
+  "both tasks run": true,
+  "the affected task is named, and no other": true,
+  "it pauses before another model call": true,
+  "independent work goes on": true,
+  "without the feed the call is spent, and the write refused all the same": true,
+  "a duplicate page has the same events and no second alert": true,
+  "a crash before the checkpoint repeats the page and not the alert": true,
+  "a new contract lets the task go on": true,
+  "a page that is not understood changes nothing": true,
+  "an expiry is announced once": true,
+  "a warning alone stops nothing": true,
+  "the expiry itself stops the task with polling off": true,
+  "and is delivered": true,
+  "a cursor of somebody else is refused": true,
+  "another pipeline is refused": true,
+  "the other scope is told nothing": true,
+  "access that ended before the delivery ends it": true,
+  "a hold is delivered without what is held": true,
+  "an older copy is refused, and the place stays": true,
+  "no write while that is so": true,
+  "after it is closed, the client checks everything": true,
+  "and the hold is still there": true,
+  "no message and no log names what is behind an event": true,
+  "one alert for each event": true
+ },
+ "counts": {
+  "change_to_delivery_s": 0.95,
+  "model_calls_spent_on_stale_work": {
+   "with_feed": 0,
+   "without": 1
+  },
+  "pauses_by_warnings_alone": 0,
+  "alerts": 13,
+  "events": 13,
+  "duplicate_alerts": 0,
+  "model_calls": {
+   "size": 3,
+   "retention": 2
+  },
+  "writes": {
+   "size": 3,
+   "retention": 2
+  },
+  "full_checks_and_rechecks": 13
+ },
+ "slack": [
+  "recheck: size (revision_changed)",
+  "recheck: size (contract_changed)",
+  "recheck: size (contract_changed)",
+  "recheck: size (contract_changed)",
+  "recheck: size (contract_changed)",
+  "recheck: size (contract_changed)",
+  "advisory: size (expiry_near)",
+  "recheck: size (contract_changed)",
+  "recheck: size (revision_changed)",
+  "recheck: size (contract_changed)",
+  "recheck: size (hold_changed)",
+  "recheck: retention (contract_changed)",
+  "recheck: retention (contract_changed)"
+ ],
+ "trace": [
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": null,
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-1",
+    "has_more": false,
+    "resync_required": true
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+0s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+0s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+0s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "retention",
+     "status": "VALID",
+     "checked_at": "T+0s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+0s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+0s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+0s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "retention",
+     "status": "VALID",
+     "checked_at": "T+0s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-1",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-1",
+      "task_id": "size",
+      "kind": "source_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "revision_changed",
+      "observed_at": "T+1s"
+     }
+    ],
+    "next_cursor": "cursor-2",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+1s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "STALE",
+     "checked_at": "T+1s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "active_hold"
+      },
+      {
+       "code": "comparison_failed",
+       "key": "partitions"
+      },
+      {
+       "code": "revision_changed",
+       "key": "partitions"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 3
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+1s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "retention",
+     "status": "VALID",
+     "checked_at": "T+1s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+1s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "STALE",
+     "checked_at": "T+1s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "active_hold"
+      },
+      {
+       "code": "comparison_failed",
+       "key": "partitions"
+      },
+      {
+       "code": "revision_changed",
+       "key": "partitions"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 3
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-1",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-1",
+      "task_id": "size",
+      "kind": "source_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "revision_changed",
+      "observed_at": "T+1s"
+     }
+    ],
+    "next_cursor": "cursor-2",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "STALE",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "active_hold"
+      },
+      {
+       "code": "comparison_failed",
+       "key": "partitions"
+      },
+      {
+       "code": "revision_changed",
+       "key": "partitions"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 3
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-2",
+    "limit": 1
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-2",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     }
+    ],
+    "next_cursor": "cursor-3",
+    "has_more": true,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-2",
+    "limit": 1
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-2",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     }
+    ],
+    "next_cursor": "cursor-3",
+    "has_more": true,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-3",
+    "limit": 1
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-3",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     }
+    ],
+    "next_cursor": "cursor-4",
+    "has_more": true,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-4",
+    "limit": 1
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-4",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     }
+    ],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+2s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+2s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-5",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-5",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-5",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     },
+     {
+      "event_id": "event-6",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+2s"
+     },
+     {
+      "event_id": "event-7",
+      "task_id": "size",
+      "kind": "expiry_risk",
+      "signal": "advisory",
+      "revision": 1,
+      "reason": "expiry_near",
+      "observed_at": "T+3s"
+     }
+    ],
+    "next_cursor": "cursor-6",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+4s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+4s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+4s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+4s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+4s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "size",
+     "status": "VALID",
+     "checked_at": "T+4s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+9s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+9s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-6",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-8",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+9s"
+     }
+    ],
+    "next_cursor": "cursor-7",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+9s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 0,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+9s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "watcher",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-7"
+   },
+   "answer": {
+    "available": false,
+    "error": "cursor_rejected"
+   }
+  },
+  {
+   "principal": "billing",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka"
+   },
+   "answer": {
+    "available": false,
+    "error": "access_denied"
+   }
+  },
+  {
+   "principal": "billing",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-billing"
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-billing",
+    "events": [],
+    "next_cursor": "cursor-8",
+    "has_more": false,
+    "resync_required": true
+   }
+  },
+  {
+   "principal": "billing",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-billing",
+    "cursor": "cursor-8"
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-billing",
+    "events": [],
+    "next_cursor": "cursor-8",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-7"
+   },
+   "answer": {
+    "available": false,
+    "error": "access_denied"
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-7",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-9",
+      "task_id": "size",
+      "kind": "source_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "revision_changed",
+      "observed_at": "T+10s"
+     },
+     {
+      "event_id": "event-10",
+      "task_id": "size",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "contract_changed",
+      "observed_at": "T+10s"
+     },
+     {
+      "event_id": "event-11",
+      "task_id": "size",
+      "kind": "hold_changed",
+      "signal": "recheck",
+      "revision": 2,
+      "reason": "hold_changed",
+      "observed_at": "T+10s"
+     }
+    ],
+    "next_cursor": "cursor-9",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+10s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+10s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+10s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+10s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+10s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+10s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-9",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [
+     {
+      "event_id": "event-12",
+      "task_id": "retention",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+11s"
+     },
+     {
+      "event_id": "event-13",
+      "task_id": "retention",
+      "kind": "contract_changed",
+      "signal": "recheck",
+      "revision": 1,
+      "reason": "contract_changed",
+      "observed_at": "T+11s"
+     }
+    ],
+    "next_cursor": "cursor-10",
+    "has_more": false,
+    "resync_required": false
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+11s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "retention",
+     "status": "VALID",
+     "checked_at": "T+11s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+11s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 1,
+    "requires_revalidation": false,
+    "task": {
+     "task_id": "retention",
+     "status": "VALID",
+     "checked_at": "T+11s",
+     "registered": true,
+     "revision": 1,
+     "requires_revalidation": false,
+     "warnings": [],
+     "authorizes_write": false,
+     "warning_count": 0
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-10",
+    "limit": 50
+   },
+   "answer": {
+    "available": false,
+    "error": "visibility_unavailable"
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": false,
+    "error": "visibility_unavailable"
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_changes",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "cursor-10",
+    "limit": 50
+   },
+   "answer": {
+    "version": 1,
+    "pipeline_id": "demo-kafka",
+    "events": [],
+    "next_cursor": "cursor-11",
+    "has_more": false,
+    "resync_required": true
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "size"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+12s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 2,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "size",
+     "status": "EXPIRED",
+     "checked_at": "T+12s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "contract_expired"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  },
+  {
+   "principal": "planner",
+   "tool": "ncp_knowledge_status",
+   "arguments": {
+    "pipeline_id": "demo-kafka",
+    "task_id": "retention"
+   },
+   "answer": {
+    "available": true,
+    "pipeline_id": "demo-kafka",
+    "as_of": "T+12s",
+    "complete": true,
+    "truncated": false,
+    "unresolved_impacts": 2,
+    "requires_revalidation": true,
+    "task": {
+     "task_id": "retention",
+     "status": "STALE",
+     "checked_at": "T+12s",
+     "registered": true,
+     "revision": 2,
+     "requires_revalidation": true,
+     "warnings": [
+      {
+       "code": "active_hold"
+      }
+     ],
+     "authorizes_write": false,
+     "warning_count": 1
+    }
+   }
+  }
+ ]
+}

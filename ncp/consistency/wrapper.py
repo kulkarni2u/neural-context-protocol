@@ -17,6 +17,7 @@ from ncp.consistency.access import Grant, PrincipalDirectory, Scope, authorize
 from ncp.consistency.branches import (
     Approval, Branch, BranchEntry, Branches, Difference, MergeResult, Proposal,
 )
+from ncp.consistency.changes import ChangeFeed, Retention
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.contracts import Assumption, Contract, ContractRegistry, Validation
 from ncp.consistency.impact import ImpactEngine, ImpactResult, WalkLimits
@@ -29,6 +30,7 @@ from ncp.consistency.notify import (
 from ncp.consistency.quarantine import (
     GuardedChunk, GuardedReads, ItemStatus, Quarantine, QuarantinePolicy, Recommendation, SignalKind, State,
 )
+from ncp.consistency.risks import RiskPolicy
 from ncp.consistency.sources import SourceState, Sources
 from ncp.consistency.state import Sidecar
 from ncp.consistency.witness import StoreWitness, Witness
@@ -43,7 +45,7 @@ class Consistency:
         clock: Clock | None = None, config: NCPConfig | None = None, limits: WalkLimits | None = None,
         transport: Transport | None = None, delivery: DeliveryPolicy | None = None,
         ontology: OntologyPaths | None = None, quarantine_policy: QuarantinePolicy | None = None,
-        publishing: bool = True, witness: Witness | None = None,
+        publishing: bool = True, witness: Witness | None = None, risks: RiskPolicy | None = None,
     ) -> None:
         self.state = state
         self.scope = scope
@@ -64,7 +66,9 @@ class Consistency:
         self.reads = GuardedReads(state, self.sources, directory, self.clock)
         self.branches = Branches(state, self.sources, directory, self.clock, self.contracts, self.impacts,
                                  publishing=publishing)
-        self.maintenance = Maintenance(state, self.sources, directory, self.clock, self.impacts, self.notifier)
+        self.changes = ChangeFeed(state, directory, self.clock)
+        self.maintenance = Maintenance(state, self.sources, directory, self.clock, self.impacts, self.notifier,
+                                       risks=risks)
 
     @classmethod
     def open(
@@ -218,6 +222,17 @@ class Consistency:
 
     def unfinished_merges(self) -> list[dict[str, str | None]]:
         return self.branches.unfinished(self.scope)
+
+    # -- change feed ---------------------------------------------------------
+
+    def enable_changes(self, retention: Retention | None = None) -> None:
+        self.changes.enable(self.scope, retention)
+
+    def disable_changes(self) -> bool:
+        return self.changes.disable(self.scope)
+
+    def remove_changes(self) -> bool:
+        return self.changes.remove(self.scope)
 
     # -- maintenance (feature 12) --------------------------------------------
 

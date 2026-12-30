@@ -136,4 +136,26 @@ V1: tuple[str, ...] = (
     " BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END",
 )
 
+# The change feed (ncp.consistency.changes). IF NOT EXISTS, because a downgrade leaves the tables behind.
+CHANGES: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS change_feed (
+        one INTEGER PRIMARY KEY CHECK (one = 1), feed_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        max_events INTEGER NOT NULL, max_age_seconds REAL NOT NULL, updated_at REAL NOT NULL)""",
+    # One stream per principal and pipeline: seq has no gaps, and only its oldest rows are ever deleted.
+    # ``change`` is the change itself and, on a second line, what was behind it for this task at that moment.
+    f"""CREATE TABLE IF NOT EXISTS change_events (
+        {_NS}, principal TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+        task TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER, change TEXT NOT NULL, observed_at REAL NOT NULL,
+        PRIMARY KEY (principal_scope, pipeline_id, principal, seq))""",
+    # The last deadline reported per contract, so that a worker says it once, also after a restart.
+    f"""CREATE TABLE IF NOT EXISTS change_marks (
+        {_NS}, contract_id TEXT NOT NULL, kind TEXT NOT NULL, generation TEXT NOT NULL,
+        revision INTEGER NOT NULL, at REAL NOT NULL,
+        PRIMARY KEY (principal_scope, pipeline_id, contract_id, kind))""",
+)
+
+# What every sidecar has.
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, V1),)
+# What a reviewer can add to one, and take away again, so that a package without it can still open the others.
+OPTIONAL: tuple[tuple[int, tuple[str, ...]], ...] = ((2, CHANGES),)

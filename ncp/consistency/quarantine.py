@@ -12,6 +12,7 @@ NCP store still returns them.
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -19,12 +20,13 @@ from typing import Any, Literal
 from ncp.consistency.access import (
     Grant, PrincipalDirectory, Scope, authorize, require_text, require_token,
 )
+from ncp.consistency.changes import active_feed, record_changes
 from ncp.consistency.clock import Clock
 from ncp.consistency.contracts import ContractRegistry
 from ncp.consistency.errors import (
     AccessDenied, EvidenceRejected, EvidenceUnavailable, InvalidInput, NotFound, RevisionConflict, TransitionRefused,
 )
-from ncp.consistency.sources import Sources, is_held, revision_token
+from ncp.consistency.sources import Sources, SourceState, is_held, revision_token
 from ncp.consistency.state import Sidecar, dumps
 from ncp.consistency.witness import require_reviewed
 from ncp.stores.graph import parse_supersedes_ids
@@ -261,12 +263,13 @@ class Quarantine:
             self.contracts.readable_evidence(evidence_id, actor, grant)
         covered = self.sources.copies(item)
         covered.update(self.sources.aliases(covered).values())
+        versions = self._versions(item_id, covered)
         now = self.clock.now()
         with self.state.transaction() as connection:
             if to == "restored" and require_reviewed(connection) != closed:
                 raise RevisionConflict("the sidecar was restored and reviewed while this release was being checked")
             row = connection.execute(
-                "SELECT revision FROM quarantines WHERE principal_scope=? AND pipeline_id=? AND item_id=?",
+                "SELECT revision, covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=? AND item_id=?",
                 (*actor.key, item_id),
             ).fetchone()
             if (0 if row is None else int(row["revision"])) != expected_revision:
@@ -282,7 +285,30 @@ class Quarantine:
             self.state.audit(connection, actor, "state_changed", "item", item_id, from_state=current.state,
                              to_state=to, reason=reason, evidence_id=evidence_id,
                              item_revision=item_revision, revision=expected_revision + 1)
+            if HELD_STATES & {current.state, to}:
+                before = [] if row is None else json.loads(row["covered_json"])
+                self._holds_changed(connection, actor, versions | set(before), f"{item_id}:{expected_revision + 1}")
         return ItemStatus(item_id, to, expected_revision + 1, now)
+
+    def _versions(self, item_id: str, covered: set[str]) -> set[str]:
+        """The ids a contract may know the held text by. Asking one contract too many is safe, one too few is not."""
+        with self.state.read() as connection:
+            if active_feed(connection) is None:
+                return covered
+        return set(self.sources.lineage(SourceState(item_id, chain=tuple(sorted(covered)))))
+
+    def _holds_changed(
+        self, connection: sqlite3.Connection, scope: Scope, versions: set[str], change: str
+    ) -> None:
+        relying = connection.execute(
+            "SELECT DISTINCT dependent_id FROM dependencies WHERE principal_scope=? AND pipeline_id=?"
+            " AND dependent_kind='contract' AND required AND source_id IN (SELECT value FROM json_each(?))"
+            " AND EXISTS (SELECT 1 FROM contracts c WHERE c.principal_scope=dependencies.principal_scope"
+            " AND c.pipeline_id=dependencies.pipeline_id AND c.contract_id=dependent_id AND c.status='active')",
+            (*scope.key, dumps(sorted(versions))),
+        ).fetchall()
+        record_changes(self.state, connection, scope, [row[0] for row in relying], "hold_changed", f"item:{change}",
+                       sources=versions)
 
     def history(self, item_id: str, scope: Scope) -> list[dict[str, Any]]:
         """Every signal and state change recorded for an item, oldest first."""

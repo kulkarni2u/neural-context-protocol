@@ -103,6 +103,9 @@ So for changes made outside the wrapper the window is at most your polling
 interval plus the time one pass takes. Within it, a contract can read `VALID`
 although something *upstream* of its sources moved.
 
+An agent does not have to ask about each task to find out: `ncp_knowledge_changes`
+[names the tasks](../integration/changes.md) that a `poll` or `ingest` found.
+
 `ncp.api.subscribe` can wake a poller sooner. It is only a hint: it can miss
 messages, so polling is what makes the result correct.
 

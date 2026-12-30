@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from ncp.consistency.access import Scope
 from ncp.consistency.clock import Clock, SystemClock
 from ncp.consistency.errors import StateBusy, StateError
-from ncp.consistency.schema import APPLICATION_ID, MIGRATIONS
+from ncp.consistency.schema import APPLICATION_ID, MIGRATIONS, OPTIONAL
 
 if TYPE_CHECKING:
     from ncp.consistency.witness import Reservation, Reserve, Witness
@@ -106,6 +106,7 @@ class Sidecar:
         self.lock_attempts = max(1, int(lock_attempts))
         self.lock_wait_ms = max(1, int(lock_wait_ms))
         self._migrations = tuple(migrations)
+        self._optional = tuple(m for m in OPTIONAL if m[0] > self.latest_version)
         if not self.create:
             if not self.path.exists():
                 raise StateError(f"no sidecar at {self.path}; this open does not create one")
@@ -274,23 +275,25 @@ class Sidecar:
 
     @property
     def latest_version(self) -> int:
+        """The version every sidecar is brought to. One that has an optional part is newer."""
         return self._migrations[-1][0]
 
     def _check_version(self, connection: sqlite3.Connection, *, allow_older: bool) -> int:
         application_id = connection.execute("PRAGMA application_id").fetchone()[0]
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        version = version_of(connection)
         tables = connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
         if application_id != APPLICATION_ID and (tables or not allow_older):
             raise StateError(f"{self.path} is not an NCP consistency sidecar")
-        if version > self.latest_version:
+        known = (*self._migrations, *self._optional)
+        if version > known[-1][0]:
             raise StateError(
-                f"sidecar schema v{version} is newer than this package supports (v{self.latest_version})"
+                f"sidecar schema v{version} is newer than this package supports (v{known[-1][0]})"
             )
         if version < self.latest_version and not allow_older:
             raise StateError(f"sidecar schema v{version} needs a migration; open it for writing first")
         if version:
             applied = dict(connection.execute("SELECT version, checksum FROM schema_migrations").fetchall())
-            for number, statements in self._migrations:
+            for number, statements in known:
                 if number <= version and applied.get(number) != _checksum(statements):
                     raise StateError(f"sidecar migration v{number} does not match this package")
         return version
@@ -306,25 +309,37 @@ class Sidecar:
                         "CREATE TABLE IF NOT EXISTS schema_migrations"
                         " (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at REAL NOT NULL)"
                     )
-                for number, statements in self._migrations:
-                    if number <= version:
-                        continue
-                    for statement in statements:
-                        connection.execute(statement)
-                    connection.execute(
-                        "INSERT INTO schema_migrations VALUES (?, ?, ?)",
-                        (number, _checksum(statements), self.clock.now()),
-                    )
-                    connection.execute(f"PRAGMA user_version={int(number)}")
+                self._apply(connection, version, self._migrations)
                 self._retry(lambda: connection.execute("COMMIT"))
             except BaseException:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
 
+    def _apply(self, connection: sqlite3.Connection, version: int, migrations: Migrations) -> None:
+        for number, statements in migrations:
+            if number <= version:
+                continue
+            for statement in statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations VALUES (?, ?, ?)",
+                (number, _checksum(statements), self.clock.now()),
+            )
+            connection.execute(f"PRAGMA user_version={int(number)}")
+
+    def add_optional(self, connection: sqlite3.Connection) -> None:
+        """Bring the file to the newest version this package knows, in the caller's transaction."""
+        self._apply(connection, version_of(connection), self._optional)
+
+    def drop_optional(self, connection: sqlite3.Connection) -> None:
+        """Let packages without the optional parts open the file again. Tables stay, with what is in them."""
+        connection.execute("DELETE FROM schema_migrations WHERE version>?", (self.latest_version,))
+        connection.execute(f"PRAGMA user_version={int(self.latest_version)}")
+
     def schema_version(self) -> int:
         with self.read() as connection:
-            return int(connection.execute("PRAGMA user_version").fetchone()[0])
+            return version_of(connection)
 
     # -- audit -----------------------------------------------------------
 
@@ -457,6 +472,10 @@ class Sidecar:
             working.unlink(missing_ok=True)
         _sync_directory(target.parent)
         return cls(target, clock=clock, create=False)
+
+
+def version_of(connection: sqlite3.Connection) -> int:
+    return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
 
 def hold_rows(connection: sqlite3.Connection, scope: Scope) -> list[str]:

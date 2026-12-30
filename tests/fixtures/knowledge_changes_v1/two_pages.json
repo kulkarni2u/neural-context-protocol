@@ -1,0 +1,74 @@
+{
+  "about": "Oldest first; the second page starts at the cursor of the first.",
+  "saved_cursor": "c10",
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c10",
+        "limit": 2
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+          {
+            "event_id": "ev11",
+            "task_id": "size",
+            "kind": "source_changed",
+            "signal": "recheck",
+            "revision": 8,
+            "reason": "revision_changed",
+            "observed_at": "2026-12-29T18:00:00Z"
+          },
+          {
+            "event_id": "ev12",
+            "task_id": "size",
+            "kind": "contract_changed",
+            "signal": "recheck",
+            "revision": 9,
+            "reason": "contract_changed",
+            "observed_at": "2026-12-29T18:04:00Z"
+          }
+        ],
+        "next_cursor": "c12",
+        "has_more": true,
+        "resync_required": false
+      }
+    },
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c12",
+        "limit": 2
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+          {
+            "event_id": "ev13",
+            "task_id": "size",
+            "kind": "hold_changed",
+            "signal": "recheck",
+            "revision": null,
+            "reason": "hold_changed",
+            "observed_at": "2026-12-29T18:05:00Z"
+          }
+        ],
+        "next_cursor": "c13",
+        "has_more": false,
+        "resync_required": false
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c13",
+    "recheck": [
+      "size"
+    ],
+    "advisory": [],
+    "full_checks": 0,
+    "rejected": 0
+  }
+}

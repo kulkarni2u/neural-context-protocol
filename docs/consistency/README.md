@@ -69,6 +69,7 @@ are logged as unavailable.
 - [Warnings and quarantine](warnings-and-quarantine.md): recipients, delivery, holding items back.
 - [Knowledge branches](branches.md): competing explanations, review, promotion.
 - [Maintenance](maintenance.md): polling, retries, running and stopping a worker.
+- [Following changes](../integration/changes.md): an opt-in feed of the tasks to check again.
 
 ## The sidecar
 

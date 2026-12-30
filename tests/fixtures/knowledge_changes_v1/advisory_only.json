@@ -1,0 +1,49 @@
+{
+  "about": "Warnings never ask for a pause.",
+  "saved_cursor": "c13",
+  "exchanges": [
+    {
+      "request": {
+        "pipeline_id": "demo-kafka",
+        "cursor": "c13",
+        "limit": 50
+      },
+      "response": {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+          {
+            "event_id": "ev14",
+            "task_id": "size",
+            "kind": "expiry_risk",
+            "signal": "advisory",
+            "revision": 9,
+            "reason": "expiry_near",
+            "observed_at": "2026-12-29T18:10:00Z"
+          },
+          {
+            "event_id": "ev15",
+            "task_id": "size",
+            "kind": "drift_risk",
+            "signal": "advisory",
+            "revision": 9,
+            "reason": "drift_high",
+            "observed_at": "2026-12-29T18:11:00Z"
+          }
+        ],
+        "next_cursor": "c15",
+        "has_more": false,
+        "resync_required": false
+      }
+    }
+  ],
+  "expect": {
+    "cursor": "c15",
+    "recheck": [],
+    "advisory": [
+      "size"
+    ],
+    "full_checks": 0,
+    "rejected": 0
+  }
+}

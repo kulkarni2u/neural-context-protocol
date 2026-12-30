@@ -82,6 +82,7 @@ PIPELINE_SCOPED_TOOLS = frozenset({
     "ncp_knowledge_status",
     "ncp_knowledge_coverage",
     "ncp_knowledge_debt",
+    "ncp_knowledge_changes",
     "ncp_lookup_memo",
     "ncp_record_memo",
     "ncp_verify_memo",

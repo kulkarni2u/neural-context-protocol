@@ -1,0 +1,127 @@
+{
+  "$defs": {
+    "ChangeEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "task_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Task Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "source_changed",
+            "hold_changed",
+            "contract_changed",
+            "expiry_risk",
+            "drift_risk"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "signal": {
+          "enum": [
+            "recheck",
+            "advisory"
+          ],
+          "title": "Signal",
+          "type": "string"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Revision"
+        },
+        "reason": {
+          "enum": [
+            "revision_changed",
+            "hold_changed",
+            "contract_changed",
+            "expiry_near",
+            "drift_high"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "observed_at": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$",
+          "title": "Observed At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "task_id",
+        "kind",
+        "signal",
+        "revision",
+        "reason",
+        "observed_at"
+      ],
+      "title": "ChangeEvent",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Version 1 of a page. Anything else is refused as a whole.",
+  "properties": {
+    "version": {
+      "maximum": 1,
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "pipeline_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Pipeline Id",
+      "type": "string"
+    },
+    "events": {
+      "items": {
+        "$ref": "#/$defs/ChangeEvent"
+      },
+      "maxItems": 100,
+      "title": "Events",
+      "type": "array"
+    },
+    "next_cursor": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Next Cursor",
+      "type": "string"
+    },
+    "has_more": {
+      "title": "Has More",
+      "type": "boolean"
+    },
+    "resync_required": {
+      "title": "Resync Required",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "version",
+    "pipeline_id",
+    "events",
+    "next_cursor",
+    "has_more",
+    "resync_required"
+  ],
+  "title": "ChangePage",
+  "type": "object"
+}

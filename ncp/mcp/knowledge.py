@@ -8,9 +8,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from ncp.consistency.changes import DEFAULT_PAGE
 from ncp.consistency.errors import ConsistencyError, InvalidInput
 from ncp.consistency.state import digest
-from ncp.integration import service
+from ncp.integration import changes, service
 from ncp.integration.service import KnowledgeService
 from ncp.integration.visibility import ReadGuard
 from ncp.principals import _MEMO_TOOLS, Principal, ToolAuthorizer
@@ -65,9 +66,11 @@ class ProtectedReads:
     known: it is stored, and guarded reads leave it out.
     """
 
-    def __init__(self, knowledge: KnowledgeService, principal: Callable[[], Principal | None]) -> None:
+    def __init__(self, knowledge: KnowledgeService, principal: Callable[[], Principal | None], *,
+                 changes: bool = False) -> None:
         self._knowledge = knowledge
         self._principal = principal
+        self._changes = changes
         self._callers: dict[tuple[str, str], _Caller] = {}
         self._lock = threading.Lock()
 
@@ -180,7 +183,14 @@ class ProtectedReads:
             return service.answer(lambda: service.debt(
                 guard=self.guard(args.get("pipeline_id")), limit=args.get("limit", 20)))  # type: ignore[arg-type]
 
-        return {"ncp_knowledge_status": status, "ncp_knowledge_coverage": coverage, "ncp_knowledge_debt": debt}
+        def followed(args: dict[str, object]) -> object:
+            return changes.answer(lambda: changes.poll(
+                self.guard(args.get("pipeline_id")), args.get("cursor"),  # type: ignore[arg-type]
+                args.get("limit", DEFAULT_PAGE)))  # type: ignore[arg-type]
+
+        handlers: dict[str, Handler] = {
+            "ncp_knowledge_status": status, "ncp_knowledge_coverage": coverage, "ncp_knowledge_debt": debt}
+        return {**handlers, "ncp_knowledge_changes": followed} if self._changes else handlers
 
 
 def memo_signature(guard: ReadGuard, signature: str) -> str:

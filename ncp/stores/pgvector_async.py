@@ -2954,7 +2954,7 @@ class AsyncPgvectorStore(BaseStore):
                     (decision_id,),
                 )
                 rows = await self._afetchall(cur)
-        return None if not rows else PgvectorStore._row_to_decision(rows[0])
+        return None if not rows else PgvectorStore._row_to_decision(list(rows[0].values()))
 
     async def async_query_decisions(
         self,
@@ -2993,7 +2993,7 @@ class AsyncPgvectorStore(BaseStore):
                     (*params, *order_params, max(1, int(k))),
                 )
                 rows = await self._afetchall(cur)
-        return [PgvectorStore._row_to_decision(row) for row in rows]
+        return [PgvectorStore._row_to_decision(list(row.values())) for row in rows]
 
     async def async_link_decision_outcome(self, decision_id: str, outcome_id: str) -> bool:
         async with self._aconnect() as conn:

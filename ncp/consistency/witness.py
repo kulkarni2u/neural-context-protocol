@@ -109,6 +109,12 @@ class Closed(NamedTuple):
     at: float
 
 
+def last_recovery(connection: sqlite3.Connection) -> Closed | None:
+    """The row that began or ended the last recovery. It changes with every restore and every review of one."""
+    row = _RECOVERIES.read(connection)
+    return None if row is None else Closed(row["seq"], row["at"])
+
+
 def require_reviewed(connection: sqlite3.Connection) -> Closed | None:
     """Refuse a restored sidecar until a reviewer has closed the recovery: holds may be missing from it.
 

@@ -2,7 +2,8 @@
 
 Every pass first finishes truncated impact walks, because those keep a whole
 pipeline ``UNKNOWN``. Then, from the saved position: poll watched sources,
-expire subscriptions, deliver queued warnings, recommend revalidation,
+report contracts that ran out or are about to (with the change feed on), expire
+subscriptions, deliver queued warnings, recommend revalidation,
 recommend consolidation. Work is done in small units and the position is saved
 after each, so a killed pass continues where it stopped.
 
@@ -24,10 +25,12 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from ncp.consistency.access import PrincipalDirectory, Scope, authorize, in_pipeline, require_text
+from ncp.consistency.changes import prune_changes
 from ncp.consistency.clock import Clock
 from ncp.consistency.errors import AccessDenied, ConsistencyError, InvalidInput, LeaseLost, StateBusy
 from ncp.consistency.impact import ImpactEngine
 from ncp.consistency.notify import Notifier
+from ncp.consistency.risks import RiskPolicy, RiskSweep
 from ncp.consistency.sources import SourceState, Sources, is_held
 from ncp.consistency.state import Sidecar, digest, dumps, fenced
 
@@ -123,6 +126,7 @@ class Maintenance:
     def __init__(
         self, state: Sidecar, sources: Sources, directory: PrincipalDirectory, clock: Clock,
         impacts: ImpactEngine, notifier: Notifier, *, timer: Callable[[], float] = time.monotonic,
+        risks: RiskPolicy | None = None,
     ) -> None:
         self.state = state
         self.sources = sources
@@ -131,6 +135,7 @@ class Maintenance:
         self.impacts = impacts
         self.notifier = notifier
         self.timer = timer
+        self.risks = RiskSweep(state, sources, clock, risks or RiskPolicy())
 
     # -- plan ------------------------------------------------------------
 
@@ -555,7 +560,33 @@ class _Pass:
             if following is None:
                 return self._walks()  # what this stage itself had to cut short
 
+    def _risks(self) -> None:
+        """Look at the deadlines of contracts, and drop events that are too old. Nothing to do while the feed is off.
+
+        Not a stage of its own: an earlier package could not go on from a position whose name it does not know.
+        """
+        risks = self.owner.risks
+        if not risks.on():
+            return
+        while True:
+            left = self._tick()
+            rows = risks.contracts(self.scope, self.cursor["after"], min(left, _PAGE))
+            if not rows:
+                break
+            findings = risks.look(self.scope, rows)
+
+            def report(connection: sqlite3.Connection, findings: list[Any] = findings) -> None:
+                for kind, amount in risks.record(connection, self.scope, findings).items():
+                    self._count(f"{kind}_reported", amount)
+
+            self._save({"stage": "subscriptions", "after": rows[-1]["contract_id"]}, report)
+            self.rows += len(rows)
+        with self.state.transaction() as connection:
+            risks.forget(connection, self.scope)
+            self._count("changes_dropped", prune_changes(connection, self.scope, self.owner.clock.now()))
+
     def _subscriptions(self) -> None:
+        self._risks()
         while True:
             left = self._tick()
             with self.state.transaction() as connection:

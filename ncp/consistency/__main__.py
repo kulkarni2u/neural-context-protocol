@@ -19,6 +19,7 @@ from ncp.consistency.access import ConfigDirectory, PrincipalDirectory, Scope, S
 from ncp.consistency.demo import run_demo
 from ncp.consistency.errors import ConsistencyError, InvalidInput, NotFound, StateError
 from ncp.consistency.maintenance import Lease, MaintenanceLimits, MaintenanceReport
+from ncp.consistency.risks import RiskPolicy
 from ncp.consistency.state import Sidecar
 from ncp.consistency.witness import Witness, configured_witness
 from ncp.consistency.wrapper import Consistency
@@ -38,8 +39,9 @@ def _operator(principal_scope: str) -> StaticDirectory:
 
 def _open(
     state: Sidecar, scope: Scope, directory: PrincipalDirectory, store: Any = None, witness: Witness | None = None,
+    risks: RiskPolicy | None = None,
 ) -> Consistency:
-    return Consistency(state, store=store, directory=directory, scope=scope, witness=witness)
+    return Consistency(state, store=store, directory=directory, scope=scope, witness=witness, risks=risks)
 
 
 def _print(value: object) -> None:
@@ -157,10 +159,13 @@ def maintain(
     state = Sidecar(state_path)
     if no_access_filters and (filtered := _filtered(state, principal_scope, pipeline)):
         raise InvalidInput(f"these principals used an access filter, so --access-policy is needed: {filtered}")
+    from ncp.integration.changes import risk_policy
+
     config = load_config(cwd=project)
     store = create_store(config)
-    guarded = _open(state, Scope(principal_scope, pipeline, principal), directory, store,
-                    configured_witness(config, store))
+    witness = configured_witness(config, store)
+    guarded = _open(state, Scope(principal_scope, pipeline, principal), directory, store, witness,
+                    risk_policy(config, store, state.path, directory=directory, witness=witness))
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
