@@ -1,0 +1,38 @@
+{
+  "fixtures": "intelligence_v1",
+  "fixture_version": 1,
+  "kinds": {
+    "retrieval": {
+      "schema_version": 1,
+      "schema": "retrieval.v1.schema.json"
+    },
+    "outcome": {
+      "schema_version": 1,
+      "schema": "outcome.v1.schema.json"
+    }
+  },
+  "reserved_kinds": [
+    "finding",
+    "verification",
+    "proposal",
+    "decision"
+  ],
+  "scenarios": {
+    "F01": "f01_baseline.json",
+    "F02": "f02_missing_input.json",
+    "F03": "f03_replacement.json"
+  },
+  "reserved_scenarios": {
+    "F04": "conflict (phase 8)",
+    "F05": "revocation (phase 8)",
+    "F06": "policy change (phase 9)"
+  },
+  "sha256": {
+    "f01_baseline.json": "6caa20b054417279dfa155bd58828e0b4a94cafbe4255a677716e8652fbe17ff",
+    "f02_missing_input.json": "41fc9bce0d640a8cd76d53e126ae6b73f672884eb20f4718dc0102b48a045162",
+    "f03_replacement.json": "ce175c9cb8475c9d0a320d61f56bbce4c9e2dcdd2bbf7e0130b07b2597ee3a66",
+    "outcome.v1.schema.json": "b8a5409020a7c506701fa73a265e029d42e4e4b09c6f0c7746296c3db8c9bbd7",
+    "records.json": "6a0e002902746caed1ae55c6f33dbded3cc2a51ff0f3437a6765dd15ef5c2afe",
+    "retrieval.v1.schema.json": "efa7293ffad86ddf6c1019f56c62322a07ee3b9e2a143cdd0cc3037deaf6398d"
+  }
+}

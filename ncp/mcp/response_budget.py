@@ -5,8 +5,8 @@ actually reads also carries telemetry, tier hints, drift and budget blocks.
 ``fit_response`` caps the whole serialized response: optional diagnostics go
 first, then the context is re-assembled under a smaller budget. Evidence a
 later ``ncp_post_turn``/``ncp_record_outcome`` needs (``retrieved_chunk_ids``,
-``pending_whisper_ids``, ``session_id``, the policy identity) is never
-dropped. Sizes use ``ncp.tokens.estimate_tokens`` over the JSON text, the same
+``pending_whisper_ids``, ``session_id``, the policy identity, ``retrieval``) is
+never dropped. Sizes use ``ncp.tokens.estimate_tokens`` over the JSON text, the same
 estimator the assembler budgets with.
 """
 
@@ -26,6 +26,7 @@ _TRIM_STEPS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("tier_factors", ("factors",), ()),
     ("telemetry", ("telemetry",), ()),
     ("drift", ("drift",), ()),
+    ("recommendation", ("recommendation",), ()),
     ("budget_tokens", ("budget_tokens",), ()),
     ("budget", ("budget",), ()),
     ("tier_hint", ("tier_hint", "complexity_signal"), ()),

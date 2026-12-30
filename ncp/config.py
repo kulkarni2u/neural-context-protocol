@@ -471,6 +471,37 @@ class KnowledgeConfig(BaseModel):
         return self
 
 
+class IntelligenceConfig(BaseModel):
+    """``[intelligence]``: records of what retrieval selected. Off by default; see ``docs/intelligence``.
+
+    ``workspace_id`` and ``project_id`` are the scope of every record; one that
+    names another is refused. ``ledger`` is a file of its own, relative to the
+    project: nothing in it changes trust or ranking. ``candidate_enabled``
+    allows a request to try the candidate budget; without it, one that asks
+    gets the fixed budget. The candidate leaves a task class alone until
+    ``min_samples`` successful attempts with a fixed budget have shown what they
+    used.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    workspace_id: str = Field(default="", max_length=512)
+    project_id: str = Field(default="", max_length=512)
+    ledger: str = Field(default=".ncp/intelligence.db", min_length=1)
+    max_records: int = Field(default=100_000, ge=100, le=10_000_000)
+    candidate_enabled: bool = False
+    min_samples: int = Field(default=30, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def _complete(self) -> IntelligenceConfig:
+        if self.enabled and not (self.workspace_id.strip() and self.project_id.strip()):
+            raise ValueError("[intelligence] needs workspace_id and project_id")
+        if self.candidate_enabled and not self.enabled:
+            raise ValueError("[intelligence] candidate_enabled needs enabled")
+        return self
+
+
 @dataclass(slots=True)
 class NCPConfig:
     """Normalized NCP configuration."""
@@ -485,6 +516,10 @@ class NCPConfig:
     @property
     def knowledge(self) -> KnowledgeConfig:
         return KnowledgeConfig.model_validate(self.values.get("knowledge", {}))
+
+    @property
+    def intelligence(self) -> IntelligenceConfig:
+        return IntelligenceConfig.model_validate(self.values.get("intelligence", {}))
 
     @property
     def store_type(self) -> str:
@@ -1136,6 +1171,8 @@ def load_config(
         config.ontology  # Validate an explicitly configured ontology section at startup.
     if "knowledge" in values:
         config.knowledge  # A half-configured [knowledge] must not start as if it were off.
+    if "intelligence" in values:
+        config.intelligence
     return config
 
 

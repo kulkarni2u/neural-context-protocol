@@ -83,6 +83,7 @@ PIPELINE_SCOPED_TOOLS = frozenset({
     "ncp_knowledge_coverage",
     "ncp_knowledge_debt",
     "ncp_knowledge_changes",
+    "ncp_intelligence_report",
     "ncp_lookup_memo",
     "ncp_record_memo",
     "ncp_verify_memo",
@@ -458,6 +459,11 @@ class ToolAuthorizer:
             self._check_overview(principal, args)
         elif tool == "ncp_record_outcome":
             self._check_record_outcome(principal, args)
+        elif tool == "ncp_intelligence_report":
+            if not principal.has(CAP_RECORD_OUTCOME):
+                raise AuthorizationError(
+                    f"{tool} requires the 'record_outcome' capability (principal {principal.name!r} does not have it)"
+                )
         elif tool == "ncp_improvement_log":
             self._check_improvement_log(principal, args)
         elif tool == "ncp_verify_memo":

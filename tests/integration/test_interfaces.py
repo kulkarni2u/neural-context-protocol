@@ -1026,7 +1026,7 @@ def test_drift_is_computed_from_readable_turns(deployment, monkeypatch) -> None:
 def test_no_tool_runs_without_the_sidecar(deployment) -> None:
     async def main() -> None:
         async with deployment() as d:
-            _configure(d)
+            _configure(d, extra='[intelligence]\nenabled = true\nworkspace_id = "w1"\nproject_id = "demo"\n')
             await _knowledge(d)
             mcp = Server(d)
             arguments = {
@@ -1037,6 +1037,7 @@ def test_no_tool_runs_without_the_sidecar(deployment) -> None:
                 "ncp_record_outcome": {"success": True, "chunk_ids": ["open"]}, "ncp_remember": {"content": "x"},
                 "ncp_recall": {"query": "x"}, "ncp_lookup_memo": {"task": "t"},
                 "ncp_record_memo": {"task": "t"}, "ncp_verify_memo": {"task": "t"},
+                "ncp_intelligence_report": {"record": {}},
             }
             assert arguments.keys() == server.PROTECTED_TOOL_NAMES
             os.rename(d.state.path, d.project / "away.db")

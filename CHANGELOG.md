@@ -49,6 +49,16 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- Experimental, off by default: `[intelligence]`. `ncp_get_context` with `trace`
+  returns a `retrieval.v1` record of the selected chunks (id, revision, reason,
+  estimated tokens; never text), keeps `required_ids` whole or answers
+  `insufficient_budget` or `required_unavailable`, and stays within
+  `remaining_tokens`. `ncp_intelligence_report` takes the attempt's `outcome.v1`.
+  Both are kept in a file of their own that trust and ranking never read.
+  `python -m ncp.intelligence` compares a fixed budget with a candidate that cuts
+  optional chunks only; the candidate needs `candidate_enabled` as well and has
+  not been shown to save anything. `docs/intelligence/README.md` is the contract,
+  `tests/fixtures/intelligence_v1/` its schemas and scenarios.
 - `ncp_knowledge_status`, `ncp knowledge status --task` and `TaskValidation` report
   `contract_set_id` for a `VALID` task: an opaque digest of all active contracts of the
   caller for it and their revisions. It changes when one of them is registered, replaced,

@@ -1,0 +1,68 @@
+{
+  "scenario": "F03",
+  "about": "A contract is replaced by another one that also has revision 1. An approval names the contract_set_id it was given for, so the old plan is refused when it is resumed and again right before the write. After a new approval, a write whose answer is lost is sent again with the same key and happens once.",
+  "note": "S1 and S2 stand for the contract_set_id that NCP gives at that point. They are never equal.",
+  "timeline": [
+    {
+      "do": "register",
+      "contract": "c1",
+      "revision": 1,
+      "partition_count": 250,
+      "contract_set": "S1"
+    },
+    {
+      "do": "approve",
+      "approval": "a1",
+      "contract_set": "S1"
+    },
+    {
+      "do": "replace",
+      "contract": "c2",
+      "revision": 1,
+      "partition_count": 500,
+      "contract_set": "S2"
+    },
+    {
+      "do": "resume",
+      "approval": "a1",
+      "expect": "refused"
+    },
+    {
+      "do": "write",
+      "approval": "a1",
+      "key": "k1",
+      "expect": "refused"
+    },
+    {
+      "do": "approve",
+      "approval": "a2",
+      "contract_set": "S2"
+    },
+    {
+      "do": "resume",
+      "approval": "a2",
+      "expect": "allowed"
+    },
+    {
+      "do": "write",
+      "approval": "a2",
+      "key": "k1",
+      "answer": "lost",
+      "expect": "unknown"
+    },
+    {
+      "do": "write",
+      "approval": "a2",
+      "key": "k1",
+      "expect": "already_applied"
+    }
+  ],
+  "expect": {
+    "effects": [
+      {
+        "key": "k1",
+        "partition_count": 500
+      }
+    ]
+  }
+}

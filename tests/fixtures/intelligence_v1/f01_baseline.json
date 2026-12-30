@@ -1,0 +1,362 @@
+{
+  "scenario": "F01",
+  "about": "Run r1 of task t1 got policy p1, which it needed, and file f1, which was optional. The agent read both and verified only f1. However often its outcome arrives, there is one attempt and one charge.",
+  "scope": {
+    "workspace_id": "w1",
+    "project_id": "demo",
+    "pipeline_id": "pr-review"
+  },
+  "deliveries": [
+    {
+      "about": "What NCP put into the context.",
+      "record": {
+        "kind": "retrieval",
+        "schema_version": 1,
+        "record_id": "q1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:00Z",
+        "payload": {
+          "policy_version": "fixed/1",
+          "budget_tokens": 840,
+          "estimate_method": "chars_div4",
+          "items": [
+            {
+              "item_id": "p1",
+              "revision": "p1@1",
+              "required": true,
+              "reason": "required",
+              "estimated_tokens": 60
+            },
+            {
+              "item_id": "f1",
+              "revision": "f1@3",
+              "required": false,
+              "reason": "retrieval",
+              "estimated_tokens": 140
+            }
+          ],
+          "variant": "fixed",
+          "task_class": "pr_review.small",
+          "fixed_tokens": 50,
+          "context_tokens": 252
+        }
+      },
+      "expect": {
+        "status": "accepted"
+      }
+    },
+    {
+      "about": "How the attempt went.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "accepted"
+      }
+    },
+    {
+      "about": "The same record again, after a lost answer.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "about": "The same attempt under another record_id is no second attempt.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1-again",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "about": "The same record_id says something else: it is set aside and the first one still counts.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 9000,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "quarantined"
+      }
+    },
+    {
+      "about": "So is another account of the same attempt.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "failure",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "quarantined"
+      }
+    },
+    {
+      "about": "A retrieval that NCP did not record.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o3",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q9"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a2",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "rejected",
+        "error": "unknown_retrieval"
+      }
+    },
+    {
+      "about": "An item that was not in the context.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o4",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a2",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "x9"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "expect": {
+        "status": "rejected",
+        "error": "items_not_retrieved"
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "usage_charges": 1,
+    "input_tokens": 1200,
+    "output_tokens": 300,
+    "quarantined": 2,
+    "required_ids": [
+      "p1"
+    ],
+    "optional_ids": [
+      "f1"
+    ],
+    "used_ids": [
+      "p1",
+      "f1"
+    ],
+    "verified_ids": [
+      "f1"
+    ]
+  }
+}

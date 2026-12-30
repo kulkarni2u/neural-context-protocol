@@ -1,0 +1,1182 @@
+{
+  "about": "Single records: what a reader takes, and what it refuses with which error, before it looks at anything it has stored.",
+  "scope": {
+    "workspace_id": "w1",
+    "project_id": "demo",
+    "pipeline_id": "pr-review"
+  },
+  "accepted": [
+    {
+      "name": "unknown_optional_field",
+      "about": "A newer sender added fields. They are ignored and not kept.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          },
+          "note": "added later"
+        },
+        "trace_url": "added later"
+      }
+    },
+    {
+      "name": "usage_unavailable",
+      "about": "The provider told nothing. That is not zero.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "unavailable"
+          }
+        }
+      }
+    },
+    {
+      "name": "usage_estimated",
+      "about": "Never added to measured numbers.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "estimated",
+            "estimate_method": "chars_div4",
+            "input_tokens": 1100,
+            "output_tokens": 280
+          }
+        }
+      }
+    },
+    {
+      "name": "use_unknown",
+      "about": "Nobody observed what was used. That is not the same as [].",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": null,
+          "verified_ids": null,
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      }
+    },
+    {
+      "name": "no_retrieval",
+      "about": "The attempt had no recorded context: it counts, as one with missing evidence.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": null,
+          "verified_ids": null,
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      }
+    },
+    {
+      "name": "evaluation",
+      "about": "Part of an experiment: compared with its pair, never used to choose a budget.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "candidate",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          },
+          "cache_state": "cold",
+          "provider": "p",
+          "model": "m",
+          "evaluation": {
+            "case_id": "case-1",
+            "order": 2,
+            "split": "holdout"
+          }
+        }
+      }
+    },
+    {
+      "name": "attempt_paused",
+      "about": "Only success counts as one. Times may have a fraction.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "paused",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 1250.5,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      }
+    },
+    {
+      "name": "nothing_retrieved",
+      "about": "An empty context.",
+      "record": {
+        "kind": "retrieval",
+        "schema_version": 1,
+        "record_id": "q1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:00Z",
+        "payload": {
+          "policy_version": "fixed/1",
+          "budget_tokens": 840,
+          "estimate_method": "chars_div4",
+          "items": [],
+          "variant": "fixed",
+          "task_class": "pr_review.small",
+          "fixed_tokens": 50,
+          "context_tokens": 252
+        }
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "unknown_version",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 2,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "unsupported_major_version"
+    },
+    {
+      "name": "version_is_text",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": "1",
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "unsupported_major_version"
+    },
+    {
+      "name": "version_is_true",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": true,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "unsupported_major_version"
+    },
+    {
+      "name": "estimate_without_method",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "estimated",
+            "input_tokens": 1,
+            "output_tokens": 1
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "result_unknown",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "mostly",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "version_missing",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "reserved_kind",
+      "about": "Reserved for phase 8.",
+      "record": {
+        "kind": "finding",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "unknown_kind"
+    },
+    {
+      "name": "run_missing",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "used_ids_missing",
+      "about": "Leaving it out does not say that it is unknown: null does.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "retrieval_without_revision",
+      "about": "",
+      "record": {
+        "kind": "retrieval",
+        "schema_version": 1,
+        "record_id": "q1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:00Z",
+        "payload": {
+          "policy_version": "fixed/1",
+          "budget_tokens": 840,
+          "estimate_method": "chars_div4",
+          "items": [
+            {
+              "item_id": "p1",
+              "required": true,
+              "reason": "required",
+              "estimated_tokens": 60
+            },
+            {
+              "item_id": "f1",
+              "revision": "f1@3",
+              "required": false,
+              "reason": "retrieval",
+              "estimated_tokens": 140
+            }
+          ],
+          "variant": "fixed",
+          "task_class": "pr_review.small",
+          "fixed_tokens": 50,
+          "context_tokens": 252
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "no_time_zone",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "number_as_text",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": "4200",
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "negative_count",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": -1,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "numbers_for_unavailable_usage",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "unavailable",
+            "input_tokens": 0
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "measured_without_numbers",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured"
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "other_workspace",
+      "about": "The scope of the connection decides, not the record.",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w2",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "scope_conflict"
+    },
+    {
+      "name": "other_project",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "other",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "scope_conflict"
+    },
+    {
+      "name": "other_pipeline",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "private",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "scope_conflict"
+    }
+  ],
+  "refused_by_rule": [
+    {
+      "name": "item_repeated",
+      "about": "The JSON schema cannot say these.",
+      "record": {
+        "kind": "retrieval",
+        "schema_version": 1,
+        "record_id": "q1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:00Z",
+        "payload": {
+          "policy_version": "fixed/1",
+          "budget_tokens": 840,
+          "estimate_method": "chars_div4",
+          "items": [
+            {
+              "item_id": "p1",
+              "revision": "p1@1",
+              "required": true,
+              "reason": "required",
+              "estimated_tokens": 60
+            },
+            {
+              "item_id": "p1",
+              "revision": "p1@1",
+              "required": true,
+              "reason": "required",
+              "estimated_tokens": 60
+            }
+          ],
+          "variant": "fixed",
+          "task_class": "pr_review.small",
+          "fixed_tokens": 50,
+          "context_tokens": 252
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "id_repeated",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "p1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "no_such_day",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-02-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 1200,
+            "output_tokens": 300
+          }
+        }
+      },
+      "error": "invalid_record"
+    },
+    {
+      "name": "more_cached_than_sent",
+      "about": "",
+      "record": {
+        "kind": "outcome",
+        "schema_version": 1,
+        "record_id": "o1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "pr-review",
+        "task_id": "t1",
+        "run_id": "r1",
+        "occurred_at": "2026-12-30T10:00:05Z",
+        "payload": {
+          "retrieval_ids": [
+            "q1"
+          ],
+          "task_class": "pr_review.small",
+          "variant": "fixed",
+          "attempt_id": "a1",
+          "result": "success",
+          "used_ids": [
+            "p1",
+            "f1"
+          ],
+          "verified_ids": [
+            "f1"
+          ],
+          "retries": 0,
+          "corrections": 0,
+          "elapsed_ms": 4200,
+          "usage": {
+            "mode": "measured",
+            "input_tokens": 10,
+            "output_tokens": 1,
+            "cache_read_tokens": 11
+          }
+        }
+      },
+      "error": "invalid_record"
+    }
+  ]
+}
