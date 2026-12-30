@@ -1,0 +1,124 @@
+{
+  "scenario": "F02",
+  "about": "Step B declares 250 partitions, and its record leaves them out. The declared value is what was planned and no proof of what was used, so it never fills the gap, whatever the value is now. C rests on B.",
+  "plan": [
+    {
+      "step": "B",
+      "depends_on": [],
+      "pure": true,
+      "declared_inputs": {
+        "size_rev": 7,
+        "partition_count": 250
+      }
+    },
+    {
+      "step": "C",
+      "depends_on": [
+        "B"
+      ],
+      "pure": true,
+      "declared_inputs": {
+        "size_rev": 7
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "gap_live_500",
+      "recorded_inputs": {
+        "B": {
+          "size_rev": 7
+        },
+        "C": {
+          "size_rev": 7
+        }
+      },
+      "live_inputs": {
+        "size_rev": 7,
+        "partition_count": 500
+      },
+      "expect": {
+        "B": "review",
+        "C": "review"
+      }
+    },
+    {
+      "name": "gap_live_250",
+      "recorded_inputs": {
+        "B": {
+          "size_rev": 7
+        },
+        "C": {
+          "size_rev": 7
+        }
+      },
+      "live_inputs": {
+        "size_rev": 7,
+        "partition_count": 250
+      },
+      "expect": {
+        "B": "review",
+        "C": "review"
+      }
+    },
+    {
+      "name": "gap_live_unknown",
+      "recorded_inputs": {
+        "B": {
+          "size_rev": 7
+        },
+        "C": {
+          "size_rev": 7
+        }
+      },
+      "live_inputs": {
+        "size_rev": 7,
+        "partition_count": null
+      },
+      "expect": {
+        "B": "review",
+        "C": "review"
+      }
+    },
+    {
+      "name": "complete_live_500",
+      "recorded_inputs": {
+        "B": {
+          "size_rev": 7,
+          "partition_count": 250
+        },
+        "C": {
+          "size_rev": 7
+        }
+      },
+      "live_inputs": {
+        "size_rev": 7,
+        "partition_count": 500
+      },
+      "expect": {
+        "B": "rerun",
+        "C": "rerun"
+      }
+    },
+    {
+      "name": "complete_live_250",
+      "recorded_inputs": {
+        "B": {
+          "size_rev": 7,
+          "partition_count": 250
+        },
+        "C": {
+          "size_rev": 7
+        }
+      },
+      "live_inputs": {
+        "size_rev": 7,
+        "partition_count": 250
+      },
+      "expect": {
+        "B": "reuse",
+        "C": "reuse"
+      }
+    }
+  ]
+}

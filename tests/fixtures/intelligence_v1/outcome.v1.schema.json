@@ -1,0 +1,460 @@
+{
+  "$defs": {
+    "EstimatedUsage": {
+      "description": "Not reported, or not all of it.",
+      "properties": {
+        "input_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "output_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "cache_read_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Read Tokens"
+        },
+        "cache_write_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Tokens"
+        },
+        "mode": {
+          "const": "estimated",
+          "title": "Mode",
+          "type": "string"
+        },
+        "estimate_method": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Estimate Method",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "mode",
+        "estimate_method"
+      ],
+      "title": "EstimatedUsage",
+      "type": "object"
+    },
+    "Evaluation": {
+      "description": "The attempt belongs to an experiment. It is compared, and never used to choose a budget.",
+      "properties": {
+        "case_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "order": {
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Order",
+          "type": "integer"
+        },
+        "split": {
+          "default": "holdout",
+          "enum": [
+            "train",
+            "holdout"
+          ],
+          "title": "Split",
+          "type": "string"
+        }
+      },
+      "required": [
+        "case_id",
+        "order"
+      ],
+      "title": "Evaluation",
+      "type": "object"
+    },
+    "MeasuredUsage": {
+      "description": "What the provider reported.",
+      "properties": {
+        "input_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "output_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "cache_read_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Read Tokens"
+        },
+        "cache_write_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Tokens"
+        },
+        "mode": {
+          "const": "measured",
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "mode"
+      ],
+      "title": "MeasuredUsage",
+      "type": "object"
+    },
+    "Outcome": {
+      "properties": {
+        "retrieval_ids": {
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 100,
+          "title": "Retrieval Ids",
+          "type": "array"
+        },
+        "task_class": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Task Class",
+          "type": "string"
+        },
+        "variant": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Variant",
+          "type": "string"
+        },
+        "attempt_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "result": {
+          "enum": [
+            "success",
+            "failure",
+            "paused",
+            "escalated",
+            "cancelled",
+            "timed_out"
+          ],
+          "title": "Result",
+          "type": "string"
+        },
+        "used_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 512,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Used Ids"
+        },
+        "verified_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 512,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Verified Ids"
+        },
+        "retries": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retries",
+          "type": "integer"
+        },
+        "corrections": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Corrections",
+          "type": "integer"
+        },
+        "elapsed_ms": {
+          "minimum": 0,
+          "title": "Elapsed Ms",
+          "type": "number"
+        },
+        "usage": {
+          "discriminator": {
+            "mapping": {
+              "estimated": "#/$defs/EstimatedUsage",
+              "measured": "#/$defs/MeasuredUsage",
+              "unavailable": "#/$defs/UnavailableUsage"
+            },
+            "propertyName": "mode"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/MeasuredUsage"
+            },
+            {
+              "$ref": "#/$defs/EstimatedUsage"
+            },
+            {
+              "$ref": "#/$defs/UnavailableUsage"
+            }
+          ],
+          "title": "Usage"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "cache_state": {
+          "default": "unknown",
+          "enum": [
+            "cold",
+            "warm",
+            "unknown"
+          ],
+          "title": "Cache State",
+          "type": "string"
+        },
+        "evaluation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Evaluation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "retrieval_ids",
+        "task_class",
+        "variant",
+        "attempt_id",
+        "result",
+        "used_ids",
+        "verified_ids",
+        "retries",
+        "corrections",
+        "elapsed_ms",
+        "usage"
+      ],
+      "title": "Outcome",
+      "type": "object"
+    },
+    "UnavailableUsage": {
+      "description": "Not known. A number would be a guess, so there is none, and not a zero either.",
+      "properties": {
+        "mode": {
+          "const": "unavailable",
+          "title": "Mode",
+          "type": "string"
+        },
+        "input_tokens": {
+          "default": null,
+          "title": "Input Tokens",
+          "type": "null"
+        },
+        "output_tokens": {
+          "default": null,
+          "title": "Output Tokens",
+          "type": "null"
+        },
+        "cache_read_tokens": {
+          "default": null,
+          "title": "Cache Read Tokens",
+          "type": "null"
+        },
+        "cache_write_tokens": {
+          "default": null,
+          "title": "Cache Write Tokens",
+          "type": "null"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "UnavailableUsage",
+      "type": "object"
+    }
+  },
+  "description": "``outcome.v1``: how one attempt went. Sarathi to NCP.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "record_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Record Id",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Workspace Id",
+      "type": "string"
+    },
+    "project_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "pipeline_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Pipeline Id",
+      "type": "string"
+    },
+    "task_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "run_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "kind": {
+      "const": "outcome",
+      "title": "Kind",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/Outcome"
+    }
+  },
+  "required": [
+    "schema_version",
+    "record_id",
+    "workspace_id",
+    "project_id",
+    "pipeline_id",
+    "task_id",
+    "run_id",
+    "occurred_at",
+    "kind",
+    "payload"
+  ],
+  "title": "OutcomeRecord",
+  "type": "object"
+}

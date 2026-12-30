@@ -1,0 +1,262 @@
+{
+  "$defs": {
+    "Retrieval": {
+      "properties": {
+        "policy_version": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Policy Version",
+          "type": "string"
+        },
+        "budget_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Budget Tokens",
+          "type": "integer"
+        },
+        "estimate_method": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Estimate Method",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/RetrievedItem"
+          },
+          "maxItems": 1000,
+          "title": "Items",
+          "type": "array"
+        },
+        "variant": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Variant"
+        },
+        "task_class": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Task Class"
+        },
+        "remaining_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Remaining Tokens"
+        },
+        "fixed_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fixed Tokens"
+        },
+        "context_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Tokens"
+        },
+        "evicted_count": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evicted Count"
+        }
+      },
+      "required": [
+        "policy_version",
+        "budget_tokens",
+        "estimate_method",
+        "items"
+      ],
+      "title": "Retrieval",
+      "type": "object"
+    },
+    "RetrievedItem": {
+      "description": "One item that was in the context.",
+      "properties": {
+        "item_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "revision": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        },
+        "reason": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Reason",
+          "type": "string"
+        },
+        "estimated_tokens": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Estimated Tokens",
+          "type": "integer"
+        },
+        "seen": {
+          "default": false,
+          "title": "Seen",
+          "type": "boolean"
+        },
+        "shortened": {
+          "default": false,
+          "title": "Shortened",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "item_id",
+        "revision",
+        "required",
+        "reason",
+        "estimated_tokens"
+      ],
+      "title": "RetrievedItem",
+      "type": "object"
+    }
+  },
+  "description": "``retrieval.v1``: what one ``ncp_get_context`` put into the context. NCP to Sarathi.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "record_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Record Id",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Workspace Id",
+      "type": "string"
+    },
+    "project_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "pipeline_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Pipeline Id",
+      "type": "string"
+    },
+    "task_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "run_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "kind": {
+      "const": "retrieval",
+      "title": "Kind",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/Retrieval"
+    }
+  },
+  "required": [
+    "schema_version",
+    "record_id",
+    "workspace_id",
+    "project_id",
+    "pipeline_id",
+    "task_id",
+    "run_id",
+    "occurred_at",
+    "kind",
+    "payload"
+  ],
+  "title": "RetrievalRecord",
+  "type": "object"
+}
