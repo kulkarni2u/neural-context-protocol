@@ -372,9 +372,10 @@ def test_old_events_go_but_a_client_that_is_up_to_date_never_notices(feed: Any) 
 def test_a_clock_that_was_set_back_makes_no_hole(feed: Any) -> None:
     client = _client(feed)
     client.step()
-    for step in (0.0, 20 * DAY, -20 * DAY, 0.0):
+    for value, step in enumerate((0.0, 20 * DAY, -20 * DAY, 0.0), start=1000):
         feed.clock.advance(step)
-        _change(feed, value=int(feed.clock.now()) % 1000 + len(_events(feed)))
+        _change(feed, value=value)
+    assert len(_events(feed)) == 4
     with feed.state.transaction() as connection:
         prune_changes(connection, feed.as_("rita").scope, feed.clock.now() + 8 * DAY)
     seqs = [r["seq"] for r in feed.rows("change_events", "1=1 ORDER BY seq")]
