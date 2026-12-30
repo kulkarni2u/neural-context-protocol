@@ -984,6 +984,17 @@ All of them only read. `complete: false` means something may be missing.
 `{"available": false, "error": "..."}` means protected knowledge cannot be
 checked; it does not mean that nothing is held.
 
+### Retrieval records (opt-in, experimental)
+
+With `[intelligence] enabled = true`, `ncp_get_context` takes `trace` and then
+returns `retrieval`: which chunks are in the context, in which revision, why and
+how large, never their text. With `trace.required_ids` it answers
+`insufficient_budget` or `required_unavailable` instead of leaving one out. The
+tool `ncp_intelligence_report` (`standard` and `full` profile, capability
+`record_outcome`) takes the outcome of an attempt. See
+[Retrieval records and outcomes](./intelligence/README.md) for the contract.
+Disabled (the default), or in a request without `trace`, nothing changes.
+
 ### Ontology-aware context (opt-in)
 
 With `[ontology] enabled = true`, `ncp_get_context` may append a

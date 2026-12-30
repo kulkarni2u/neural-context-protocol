@@ -27,12 +27,13 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Sequence, cast, get_args
 
 from ncp.adaptive_budget import AdaptiveBudgetResult, compute_adaptive_budget
 from ncp.assembler import (
-    Assembler, AssemblyResult, DeltaContext, chunk_content_hash, credited_chunks, stored_evidence_ids,
+    Assembler, AssemblyResult, DeltaContext, InsufficientBudget, RequiredUnavailable, chunk_content_hash, credited_chunks,
+    stored_evidence_ids,
 )
 from ncp.mcp.response_budget import compact_telemetry, context_sha256, fit_response
 from ncp.budget import BudgetSnapshot, evaluate_budget
 from ncp.chunker import filter_content
-from ncp.config import NCPConfig, load_config
+from ncp.config import IntelligenceConfig, NCPConfig, load_config
 from ncp.context_policy import AccessFilter, ContextPolicyError, resolve_context_policy
 from ncp.drift import EmbeddingAdapter, compute_drift
 from ncp.ontology.enrichment import build_enricher
@@ -118,6 +119,7 @@ from ncp.version import __version__
 
 if TYPE_CHECKING:
     from ncp.integration.visibility import ReadGuard
+    from ncp.intelligence.tracing import TraceRequest, Tracer
 
 # Graph engineering: closed edge-type set, derived from ncp.types.ChunkEdgeType
 # so the MCP schema/validation can't drift from the pydantic model's Literal.
@@ -1005,11 +1007,29 @@ CHANGES_MCP_TOOL: dict[str, object] = {
         "required": ["pipeline_id"],
     },
 }
+# Needs [intelligence].
+REPORT_MCP_TOOL: dict[str, object] = {
+    "name": "ncp_intelligence_report",
+    "description": (
+        "Report how one attempt went, as an outcome.v1 record that names the retrieval records its contexts came with. "
+        "Changes no trust: use ncp_record_outcome for that. status: accepted; duplicate (known already, fine); "
+        "quarantined (the same record or attempt was reported differently before, and that one counts); rejected or "
+        "unavailable, with error."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "pipeline_id": {"type": "string", "description": "Pipeline of the record."},
+            "record": {"type": "object", "description": "The outcome.v1 record. See docs/intelligence/README.md."},
+        },
+        "required": ["pipeline_id", "record"],
+    },
+}
 KNOWLEDGE_TOOL_NAMES = frozenset(str(tool["name"]) for tool in KNOWLEDGE_MCP_TOOLS)
 # All that is left of the other tools while [knowledge] is enabled: these read through the guard or only write.
 PROTECTED_TOOL_NAMES = frozenset({
     "ncp_get_context", "ncp_post_turn", "ncp_write_memory", "ncp_emit_whisper", "ncp_wait_whispers", "ncp_fetch",
-    "ncp_record_outcome", "ncp_remember", "ncp_recall",
+    "ncp_record_outcome", "ncp_remember", "ncp_recall", "ncp_intelligence_report",
 }) | MEMO_TOOL_NAMES
 # Arguments these take only in protected mode. Without it their schemas are unchanged.
 _PROTECTED_ARGS: dict[str, dict[str, object]] = {
@@ -1050,6 +1070,13 @@ def tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:
     if not config.skill_cache_enabled:
         enabled_names = set(enabled_names) - SKILL_TOOL_NAMES
     tools = [tool for tool in MCP_TOOLS if str(tool["name"]) in enabled_names]
+    if config.intelligence.enabled:
+        from ncp.intelligence.tracing import trace_argument
+
+        tools = [_with_arguments(tool, {"trace": trace_argument()}) if tool["name"] == "ncp_get_context" else tool
+                 for tool in tools]
+        if config.tool_profile not in ("minimal", "core"):
+            tools.append(REPORT_MCP_TOOL)
     # Ontology tools: standard/full profile and [ontology] enabled only. Disabled (the
     # default) leaves the list exactly as above.
     if config.knowledge.enabled:
@@ -1099,7 +1126,8 @@ def narrow_tools(
     elif wanted == "core":
         names = CORE_TOOL_NAMES
     elif wanted == "standard":
-        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES | KNOWLEDGE_TOOL_NAMES | {str(CHANGES_MCP_TOOL["name"])}
+        names = STANDARD_TOOL_NAMES | ONTOLOGY_TOOL_NAMES | KNOWLEDGE_TOOL_NAMES | {
+            str(CHANGES_MCP_TOOL["name"]), str(REPORT_MCP_TOOL["name"])}
     else:
         raise ValueError(
             f"unknown tool profile {profile!r}; expected one of {', '.join(TOOL_PROFILES)}"
@@ -1434,6 +1462,12 @@ def make_handlers(
 
         protected = ProtectedReads(KnowledgeService(config, store), current_principal,
                                    changes=config.knowledge.changes.enabled)
+
+    intelligence = config.intelligence if config is not None else IntelligenceConfig()
+
+    def _trace_principal(guard: ReadGuard | None) -> str:
+        caller = current_principal()
+        return guard.scope.principal if guard is not None else "local" if caller is None else caller.name
 
     sessions: dict[str, FetchSession] = {}
     sessions_lock = threading.Lock()
@@ -1786,6 +1820,11 @@ def make_handlers(
         session_id = _session_id_from_args(args)
         pipeline_id = args.get("pipeline_id")
         normalized_pipeline_id = None if pipeline_id is None else str(pipeline_id)
+        trace_request: TraceRequest | None = None
+        if args.get("trace") is not None:
+            from ncp.intelligence.tracing import parse_trace
+
+            trace_request = parse_trace(args["trace"], intelligence, normalized_pipeline_id)
         explicit_session = bool(args.get("session_id"))
         # Not in protected mode: what a delta leaves out would be missing from the turn's sources.
         delta_applied = (
@@ -1938,16 +1977,37 @@ def make_handlers(
             budget_snapshot=budget_snapshot,
             request_config=request_config,
         )
-        result = assembler.assemble(
-            conscious=conscious,
-            budget=budget,
-            query_text=search_text,
-            k=caller_k,
-            diversity_limit=caller_diversity_limit,
-            max_tokens=effective_max_tokens,
-            as_of=as_of,
-            delta=DeltaContext(prior_delivered, skip_recent_agent=conscious.agent_id) if delta_applied else None,
-        )
+        tracer: Tracer | None = None
+        if trace_request is not None and config is not None and normalized_pipeline_id is not None:
+            from ncp.intelligence.tracing import Tracer, ledger_for
+
+            tracer = Tracer(
+                trace_request, settings=intelligence, config=request_config or config, ledger=ledger_for(config),
+                principal=_trace_principal(guard), pipeline_id=normalized_pipeline_id, access_filter=access_filter,
+            )
+            effective_max_tokens = tracer.budget(caller_max_tokens, effective_max_tokens)
+            if tracer.variant != "deployment":
+                budget_tokens_block = None  # Not the budget that was used.
+
+        def refused(exc: RequiredUnavailable | InsufficientBudget) -> dict[str, object]:
+            from ncp.intelligence.tracing import refusal
+
+            return {**refusal(exc), "session_id": session_id}
+
+        try:
+            result = assembler.assemble(
+                conscious=conscious,
+                budget=budget,
+                query_text=search_text,
+                k=caller_k,
+                diversity_limit=caller_diversity_limit,
+                max_tokens=effective_max_tokens,
+                as_of=as_of,
+                delta=DeltaContext(prior_delivered, skip_recent_agent=conscious.agent_id) if delta_applied else None,
+                selection=None if tracer is None else tracer.selection(conscious, budget, search_text),
+            )
+        except (RequiredUnavailable, InsufficientBudget) as exc:
+            return refused(exc)
 
         context_id = "" if protected is None else new_context_id()
 
@@ -1983,6 +2043,10 @@ def make_handlers(
         if compact:
             _compact_response(response)
         # Added after compaction (which keeps a fixed key set) so they survive it.
+        if tracer is not None:
+            response.update(tracer.answer(result, assembler._count))
+            if tracer.recommendation is not None:
+                response["recommendation"] = tracer.recommendation
         if guard is not None:
             response["context_id"] = context_id
         extra_telemetry: dict[str, object] = {}
@@ -2021,9 +2085,14 @@ def make_handlers(
                 }
                 if enricher is not None:
                     refit_fields["ontology"] = refitted.ontology
+                if tracer is not None:
+                    refit_fields.update(tracer.answer(refitted, assembler._count))
                 return refit_fields
 
-            response = fit_response(response, response_max_tokens, reassemble=_refit)
+            try:
+                response = fit_response(response, response_max_tokens, reassemble=_refit)
+            except InsufficientBudget as exc:
+                return refused(exc)
             if refit_ceiling is not None and isinstance(response.get("telemetry"), dict):
                 # The refit changed the context: judge the final text against the
                 # ceiling it was refitted to, not the first assembly's flag.
@@ -2031,6 +2100,8 @@ def make_handlers(
                     response["telemetry"]["over_budget"] = True
                 else:
                     response["telemetry"].pop("over_budget", None)
+        if tracer is not None:
+            response.update(tracer.keep())
         if session_id != DEFAULT_FETCH_SESSION_ID:
             # Server-held ids for ncp_post_turn; never kept for the shared key.
             with sessions_lock:
@@ -4056,6 +4127,19 @@ def make_handlers(
             visible_pipelines=args.get("_visible_pipelines"),
         ).to_dict()
 
+    def _handle_intelligence_report(args: dict[str, object]) -> object:
+        from ncp.intelligence.ledger import Caller
+        from ncp.intelligence.tracing import ledger_for, report
+
+        if config is None or not intelligence.enabled:
+            raise ValueError("ncp_intelligence_report requires [intelligence].enabled = true")
+        pipeline_id = args.get("pipeline_id")
+        if not isinstance(pipeline_id, str) or not pipeline_id:
+            raise ValueError("ncp_intelligence_report requires pipeline_id")
+        guard = None if protected is None else protected.guard(pipeline_id)
+        caller = Caller(_trace_principal(guard), intelligence.workspace_id, intelligence.project_id)
+        return report(args.get("record"), pipeline_id=pipeline_id, caller=caller, ledger=ledger_for(config))
+
     def _handle_improve(args: dict[str, object]) -> object:
         from ncp.memory import improve
 
@@ -4091,6 +4175,8 @@ def make_handlers(
         "ncp_improve": _handle_improve,
         "ncp_explain_chunk": _handle_explain_chunk,
     }
+    if intelligence.enabled:
+        handlers["ncp_intelligence_report"] = _handle_intelligence_report
     # Writes by a pipeline-limited principal must not reveal hidden chunk ids.
     for name in ("ncp_write_memory", "ncp_post_turn", "ncp_record_decision"):
         handlers[name] = _with_restricted_targets(handlers[name])

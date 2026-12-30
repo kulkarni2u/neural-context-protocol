@@ -87,6 +87,8 @@ inputs always produce the same adjusted budget.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # Fixed, documented normalization constants -- not tunable config, so the
@@ -215,3 +217,46 @@ def compute_adaptive_budget(
         reason_factors=reason_factors,
         unproven_protected=unproven_protected,
     )
+
+
+def recommend_optional_budget(
+    *,
+    allowance_tokens: int,
+    tokens_needed: Sequence[int],
+    min_samples: int,
+    query_text: str,
+    drift_score: float,
+    pressure: str,
+    slot_age: int,
+) -> AdaptiveBudgetResult:
+    """How much of ``allowance_tokens`` to spend on optional material. Never more than that.
+
+    The allowance is what is left once everything required has its place, so
+    this cannot cut anything required. The result is the CAP-C6 budget of the
+    allowance, with two limits taken from ``tokens_needed`` (the room that each
+    context of an earlier successful attempt of the task class had to have for
+    the optional items that were used):
+
+    - fewer than ``min_samples`` of them: the class is unproven, and the whole
+      allowance is kept;
+    - otherwise the result is at least their 95th percentile (nearest rank).
+
+    The $ governor does not count here, because it does not for the fixed
+    budget that this one is compared with.
+    """
+
+    allowance = max(0, int(allowance_tokens))
+    sparse = len(tokens_needed) < max(1, min_samples)
+    needed = 0 if sparse else sorted(tokens_needed)[math.ceil(0.95 * len(tokens_needed)) - 1]
+    result = compute_adaptive_budget(
+        requested_tokens=allowance,
+        floor_tokens=allowance if sparse else min(allowance, needed),
+        ceiling_tokens=allowance,
+        query_text=query_text,
+        drift_score=drift_score,
+        pressure=pressure,
+        slot_age=slot_age,
+        unproven=sparse,
+    )
+    result.reason_factors.update({"samples": len(tokens_needed), "needed_p95": None if sparse else needed})
+    return result

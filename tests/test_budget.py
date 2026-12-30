@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from ncp.budget import evaluate_budget
+from ncp.config import load_config
+from ncp.intelligence.tracing import ledger_for
+from ncp.mcp.server import make_handlers
+from ncp.stores.sqlite import SQLiteStore
 
 
 def test_evaluate_budget_ok_below_warn_fraction() -> None:
@@ -65,3 +72,29 @@ def test_evaluate_budget_is_deterministic() -> None:
     first = evaluate_budget(spent_usd=4.2, budget_usd=10.0, warn_fraction=0.8)
     second = evaluate_budget(spent_usd=4.2, budget_usd=10.0, warn_fraction=0.8)
     assert first.to_dict() == second.to_dict()
+
+
+# -- the governor and a traced request ([intelligence]) -----------------------
+
+
+def _spent(tmp_path: Path, enforcement: str) -> tuple[Any, Any]:
+    config = load_config(cwd=tmp_path)
+    config.values["budget"] |= {"pipeline_budget_usd": 1.0, "budget_enforcement": enforcement}
+    config.values["intelligence"] = {"enabled": True, "workspace_id": "w1", "project_id": "demo"}
+    handlers = make_handlers(SQLiteStore(tmp_path / "ncp.db"), config=config)
+    turn = {"agent_id": "a", "role": "r", "task": "t", "slot": "s", "intent": "i", "pipeline_id": "p"}
+    handlers["ncp_post_turn"]({**turn, "result_summary": "done", "turn_id": "t1", "cost_usd": 2.0})
+    trace = {"task_id": "t1", "run_id": "r1", "variant": "fixed"}
+    return handlers["ncp_get_context"]({**turn, "trace": trace}), config
+
+
+def test_a_blocked_pipeline_gets_no_traced_context(tmp_path: Path) -> None:
+    answer, config = _spent(tmp_path, "block")
+    assert answer["budget_exceeded"] is True and answer["context"] == "" and "retrieval" not in answer
+    assert not ledger_for(config).path.exists()
+
+
+def test_spending_does_not_change_the_fixed_control(tmp_path: Path) -> None:
+    answer, config = _spent(tmp_path, "warn")
+    assert answer["budget"]["status"] == "exceeded"
+    assert answer["retrieval"]["payload"]["budget_tokens"] == config.context_token_budget

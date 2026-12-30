@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from ncp.adaptive_budget import compute_adaptive_budget
+from ncp.adaptive_budget import compute_adaptive_budget, recommend_optional_budget
 
 
 def _budget(**overrides: object):
@@ -128,3 +128,36 @@ def test_unproven_default_false_is_unchanged() -> None:
     result = _budget(query_text="")
     assert result.adjusted_tokens == round(840 * 0.5)
     assert result.unproven_protected is False
+
+
+# -- the candidate for optional items ([intelligence]) ------------------------
+
+
+def _recommend(allowance: int = 800, needed: tuple[int, ...] = (100,) * 30, **overrides: object):
+    turn: dict[str, object] = {"query_text": "", "drift_score": 0.0, "pressure": "low", "slot_age": 0, **overrides}
+    return recommend_optional_budget(
+        allowance_tokens=allowance, tokens_needed=needed, min_samples=30, **turn)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("samples", [0, 1, 29])
+def test_a_sparse_class_keeps_its_whole_allowance(samples: int) -> None:
+    result = _recommend(needed=(0,) * samples)
+    assert result.adjusted_tokens == 800
+    assert (result.reason_factors["samples"], result.reason_factors["needed_p95"]) == (samples, None)
+
+
+def test_a_known_class_is_scaled_like_any_adaptive_budget() -> None:
+    assert _recommend().adjusted_tokens == _budget(requested_tokens=800, query_text="", floor_tokens=0).adjusted_tokens == 400
+
+
+def test_the_recommendation_keeps_what_earlier_attempts_needed() -> None:
+    assert _recommend(needed=(100,) * 28 + (650, 900)).adjusted_tokens == 650  # nearest rank: 29th of 30
+    assert _recommend(needed=(900,) * 30).adjusted_tokens == 800
+
+
+def test_the_recommendation_never_exceeds_the_allowance() -> None:
+    hardest = {"query_text": "x" * 400, "drift_score": 1.0, "pressure": "critical", "slot_age": 50}
+    for allowance in (-5, 0, 1, 7, 800):
+        for turn in ({}, hardest):
+            for needed in ((), (0,) * 30, (5000,) * 30):
+                assert 0 <= _recommend(allowance, needed, **turn).adjusted_tokens <= max(0, allowance)

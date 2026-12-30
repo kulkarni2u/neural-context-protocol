@@ -5,8 +5,8 @@ Implements the normative 7-step assembly sequence from NCP spec §6.1.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import time
@@ -22,7 +22,7 @@ from ncp.middleware.base import MiddlewarePipeline
 from ncp.stores.base import BaseStore
 from ncp.stores.graph import may_supersede, parse_supersedes_ids
 from ncp.stores.consolidation import reduce_candidates
-from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_mmr_selection, build_lexical_candidates, normalize_query_terms
+from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_diversity_limit, apply_mmr_selection, build_lexical_candidates, normalize_query_terms
 from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
@@ -35,8 +35,71 @@ if TYPE_CHECKING:
 # How a delivered chunk reached the context. ``recent_ref`` and ``cold_start``
 # chunks are synthesized at assembly time and are not stored chunks, so they
 # are never linked to a turn as retrieved evidence.
-EvidenceSource = Literal["retrieval", "graph_expansion", "recent_ref", "cold_start"]
+# ``required`` ones were named by the caller (see ``Selection``).
+EvidenceSource = Literal["retrieval", "graph_expansion", "recent_ref", "cold_start", "required"]
 _SYNTHETIC_EVIDENCE_SOURCES: frozenset[str] = frozenset({"recent_ref", "cold_start"})
+# What the stores use for ``diversity_limit`` unless they are told.
+_DIVERSITY_LIMIT = 2
+
+
+class RequiredUnavailable(ValueError):
+    """Required chunks that cannot be shown. Whether one is missing, outdated or not allowed is not told."""
+
+    def __init__(self, chunk_ids: Sequence[str]) -> None:
+        self.chunk_ids = list(chunk_ids)
+        super().__init__("a required chunk is not available")
+
+
+class InsufficientBudget(ValueError):
+    """What must be in the context does not fit, so there is no context: nothing required is ever left out."""
+
+    def __init__(self, required_tokens: int, budget_tokens: int) -> None:
+        self.required_tokens = required_tokens
+        self.budget_tokens = budget_tokens
+        super().__init__(f"required context needs {required_tokens} tokens, the budget is {budget_tokens}")
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    """Asks an assembly to keep some chunks whatever happens, and to tell what it selected and why.
+
+    ``required_ids`` are shown whole and first. They take no place from the
+    optional chunks, only tokens. ``optional_budget`` is given the tokens that
+    are left for optional material and returns how many of them to use.
+    """
+
+    required_ids: tuple[str, ...] = ()
+    optional_budget: Callable[[int], int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedItem:
+    """One chunk of the final context. It has no text."""
+
+    chunk_id: str
+    revision: str
+    required: bool
+    reason: str
+    estimated_tokens: int
+    seen: bool = False
+    shortened: bool = False
+
+
+@dataclass(slots=True)
+class SelectionTrace:
+    """What an assembly with a ``Selection`` decided."""
+
+    budget_tokens: int = 0
+    # The agent block without its optional lists, and the budget header.
+    fixed_tokens: int = 0
+    required: list[SubconsciousChunk] = field(default_factory=list)
+    # Of the whole text, before anything was shortened to fit.
+    revisions: dict[str, str] = field(default_factory=dict)
+    items: list[SelectedItem] = field(default_factory=list)
+
+    @property
+    def required_ids(self) -> frozenset[str]:
+        return frozenset(chunk.chunk_id for chunk in self.required)
 
 
 @dataclass(slots=True)
@@ -80,6 +143,8 @@ class AssemblyResult:
     # distilled ones: the reader holds only the shortened text). A server uses
     # it as the session's delivered-state update for cross-turn delta.
     delivered_hashes: dict[str, str] = field(default_factory=dict)
+    # Only if the assembly was given a ``Selection``.
+    selection: SelectionTrace | None = None
 
     @property
     def sources(self) -> dict[str, str] | None:
@@ -153,6 +218,11 @@ def stored_evidence_ids(
             continue
         ids.setdefault(chunk_id, None)
     return list(ids)
+
+
+def _without_lists(conscious: ConsciousBlock) -> ConsciousBlock:
+    """The part of the agent block that is never cut."""
+    return conscious.model_copy(update={"recent": [], "tried": [], "failed": []})
 
 
 def _no_check() -> None:
@@ -265,6 +335,8 @@ class Assembler:
         as_of: float | None = None,
         delta: DeltaContext | None = None,
         now: float | None = None,
+        selection: Selection | None = None,
+        trace: SelectionTrace | None = None,
     ) -> tuple[
         ConsciousBlock,
         BudgetContext,
@@ -289,6 +361,19 @@ class Assembler:
         hydrated = conscious if ctx_window is None else conscious.model_copy(update={"ctx_window": ctx_window})
         hydrated = hydrated.capped()
         chunk_cap, whisper_cap = self._assembly_caps(budget=budget, k=k)
+        effective_max_tokens = max_tokens if max_tokens is not None else self._context_token_budget
+        required: list[SubconsciousChunk] = []
+        queue_whispers: list[Whisper] | None = None
+        if selection is not None and trace is not None:
+            # Before anything is retrieved: a refusal counts no retrieval. A
+            # drift that a whisper reports is shown in the agent block, so the
+            # block is measured with it.
+            queue_whispers = self._peek_whispers(hydrated, max_items=whisper_cap)
+            effective_max_tokens = self._reserve_required(
+                selection, trace, conscious=self._apply_drift_feedback(hydrated, queue_whispers), budget=budget,
+                max_tokens=effective_max_tokens, as_of=as_of,
+            )
+            required = trace.required
         search_text = query_text or f"{hydrated.task} {hydrated.slot}"
         recent_chunks = self._resolve_recent_refs(
             hydrated,
@@ -304,6 +389,7 @@ class Assembler:
             diversity_limit=diversity_limit,
             diversity_lambda=self._diversity_lambda,
             as_of=as_of,
+            without=frozenset(chunk.chunk_id for chunk in required),
         )
         # Finding 8 (docs/NCP_SILENT_DISCONNECT_AUDIT.md): when the primary
         # hybrid pass finds nothing and the trust/recency fallback fires, the
@@ -312,7 +398,8 @@ class Assembler:
         # relevance-ranked result.
         retrieval_used_fallback = self._retrieval_fallback_count() > fallback_count_before
         cold_started = not subconscious
-        subconscious = self._cold_start_bootstrap(hydrated, subconscious)
+        if not required:
+            subconscious = self._cold_start_bootstrap(hydrated, subconscious)
         origins: dict[str, str] = {}
         if self._edge_expansion:
             expanded = self._expand_edges([*recent_chunks, *subconscious], limit=chunk_cap, as_of=as_of)
@@ -327,7 +414,11 @@ class Assembler:
         # must always run against whatever the current candidate set is, or a
         # retracted fact and its correction can both survive to the final
         # context whenever edge_expansion is disabled.
-        recent_chunks, subconscious = self._suppress_superseded(recent_chunks, subconscious)
+        recent_chunks, subconscious = self._suppress_superseded(recent_chunks, subconscious, required)
+        if required:
+            required_ids = {chunk.chunk_id for chunk in required}
+            origins.update((chunk_id, "required") for chunk_id in required_ids)
+            subconscious = [chunk for chunk in subconscious if chunk.chunk_id not in required_ids]
         # Fan-in reduction (WI-P3): when many candidates land in the same
         # (layer, zone, pipeline_id) cluster -- the many-parallel-workers
         # case -- merge near-duplicate claims to their highest-trust version
@@ -390,7 +481,8 @@ class Assembler:
             if chunk.chunk_id not in combined_ids and float(chunk.relevance) >= 0.5
         ]
         alert_cap = self._alert_cap(budget=budget)
-        queue_whispers = self._peek_whispers(hydrated, max_items=whisper_cap)
+        if queue_whispers is None:
+            queue_whispers = self._peek_whispers(hydrated, max_items=whisper_cap)
         hydrated = self._apply_drift_feedback(hydrated, queue_whispers)
         external_alerts = coherence_alerts[:alert_cap]
         all_whispers: list[Whisper] = [*external_alerts, *queue_whispers]
@@ -400,7 +492,10 @@ class Assembler:
             if float(whisper.confidence) >= 0.6
         ]
         combined_whispers = all_whispers
-        effective_max_tokens = max_tokens if max_tokens is not None else self._context_token_budget
+        if trace is not None:
+            from ncp.consistency.sources import revision_token
+
+            trace.revisions = {chunk.chunk_id: revision_token(chunk) for chunk in [*required, *combined_chunks]}
         graph: GraphContext | None = None
         memory_max_tokens = effective_max_tokens
         if self._ontology is not None:
@@ -441,6 +536,7 @@ class Assembler:
                 max_tokens=max(1, memory_max_tokens),
                 query_text=search_text,
                 now=now,
+                required=required,
             )
             kept_chunk_ids = {chunk.chunk_id for chunk in combined_chunks}
             evicted_ids = {chunk_id for chunk_id, _ in evicted_high_relevance}
@@ -466,6 +562,7 @@ class Assembler:
         substituted_count = 0 if graph is None else len(graph.substituted)
         evicted_chunk_count = len(deduped_chunks) - len(combined_chunks) - substituted_count
         evicted_whisper_count = len(all_whispers) - len(combined_whispers)
+        combined_chunks = [*required, *combined_chunks]
         final_combined_ids = {chunk.chunk_id for chunk in combined_chunks}
         surfaced_contradictions = [
             (a, b) for a, b in fanin_contradictions if a in final_combined_ids and b in final_combined_ids
@@ -489,6 +586,92 @@ class Assembler:
             },
             graph,
         )
+
+    def _reserve_required(
+        self,
+        selection: Selection,
+        trace: SelectionTrace,
+        *,
+        conscious: ConsciousBlock,
+        budget: BudgetContext,
+        max_tokens: int | None,
+        as_of: float | None,
+    ) -> int:
+        """Load the required chunks, set their tokens aside and return the budget of the whole context."""
+        if max_tokens is None:
+            raise ValueError("a selection needs a token budget")
+        wanted = list(dict.fromkeys(selection.required_ids))
+        found = {} if not wanted else {
+            chunk.chunk_id: chunk for chunk in self.store.get_chunks_by_ids(wanted, as_of=as_of)
+            # The same chunks that a query in this pipeline could return.
+            if (chunk.pipeline_id == conscious.pipeline_id or chunk.scope == "global")
+            and (self._access_filter is None or self._access_filter.allows_chunk(chunk))
+        }
+        missing = [chunk_id for chunk_id in wanted if chunk_id not in found]
+        if missing:
+            raise RequiredUnavailable(missing)
+        self.encoder.seen_ids = frozenset()
+        trace.required = [found[chunk_id] for chunk_id in wanted]
+        trace.fixed_tokens = self._count(self._encode_required(_without_lists(conscious), budget, []))
+        trace.budget_tokens = max_tokens
+        needed = self._count(self._encode_required(_without_lists(conscious), budget, trace.required))
+        if needed > max_tokens:
+            raise InsufficientBudget(needed, max_tokens)
+        if selection.optional_budget is not None:
+            # The agent's lists come first here, so that they are not what a smaller budget cuts.
+            taken = min(max_tokens, self._count(self._encode_required(conscious, budget, trace.required)))
+            allowance = max_tokens - taken
+            trace.budget_tokens = taken + min(allowance, max(0, selection.optional_budget(allowance)))
+        return trace.budget_tokens
+
+    def _require_fit(self, context: str, max_tokens: int | None) -> None:
+        """The last word, also about what a middleware added: a traced context is within its limit or refused."""
+        tokens = self._count(context)
+        if max_tokens is not None and tokens > max_tokens:
+            raise InsufficientBudget(tokens, max_tokens)
+
+    def _encode_required(
+        self, conscious: ConsciousBlock, budget: BudgetContext, required: Sequence[SubconsciousChunk]
+    ) -> str:
+        return self.encoder.assemble_from_parts(
+            conscious_text=self.encoder._encode_conscious(conscious),
+            chunk_entries=[self.encoder._encode_chunk_entry(chunk) for chunk in required],
+            whispers_text=None,
+            budget_text=self.encoder._encode_budget(budget),
+        )
+
+    def _selected_items(
+        self,
+        trace: SelectionTrace,
+        chunks: Sequence[SubconsciousChunk],
+        *,
+        reasons: Mapping[str, str],
+        used_fallback: bool,
+        graph: GraphContext | None,
+    ) -> list[SelectedItem]:
+        def reason(chunk: SubconsciousChunk) -> str:
+            found = reasons.get(chunk.chunk_id, "retrieval")
+            # Nothing matched the query, so trust and age chose this one.
+            return "trust_recency_fallback" if found == "retrieval" and used_fallback else found
+
+        items = [
+            SelectedItem(
+                chunk_id=chunk.chunk_id,
+                revision=trace.revisions[chunk.chunk_id],
+                required=chunk.chunk_id in trace.required_ids,
+                reason=reason(chunk),
+                estimated_tokens=self._count(self.encoder._encode_chunk_entry(chunk)),
+                seen=chunk.chunk_id in self.encoder.seen_ids,
+                shortened=chunk.distilled,
+            )
+            for chunk in chunks
+        ]
+        # Shown as a graph statement, whose tokens are not theirs.
+        items.extend(
+            SelectedItem(chunk.chunk_id, trace.revisions[chunk.chunk_id], False, "graph_fact", 0)
+            for chunk in (() if graph is None else graph.substituted)
+        )
+        return items
 
     def _enrich_with_graph(
         self,
@@ -532,6 +715,7 @@ class Assembler:
         max_tokens: int | None,
         unfitted: frozenset[str] = frozenset(),
         now: float | None = None,
+        required: frozenset[str] = frozenset(),
     ) -> tuple[str, GraphContext | None, list[SubconsciousChunk]]:
         """Encode, then shed graph statements (lowest rank first) until the
         whole context fits ``max_tokens``. Memory, whispers, the conscious
@@ -544,11 +728,12 @@ class Assembler:
         (``substituted`` = chunks it still replaces) and the chunks shown.
         ``unfitted`` names substituted chunks that never went through the
         memory budget fit; if the whole block is shed and they still do not
-        fit, they are left out rather than overflow the budget.
+        fit, they are left out rather than overflow the budget. ``required``
+        chunks always keep their text.
         """
         substitute = self._ontology is not None and self._ontology.config.substitute_evidence
         while True:
-            cited = graph.cited_chunk_ids if graph is not None and substitute else frozenset()
+            cited = graph.cited_chunk_ids - required if graph is not None and substitute else frozenset()
             shown = [chunk for chunk in chunks if chunk.chunk_id not in cited]
             context = self.encoder.assemble(
                 conscious=conscious,
@@ -592,17 +777,23 @@ class Assembler:
         max_tokens: int | None = None,
         as_of: float | None = None,
         delta: DeltaContext | None = None,
+        selection: Selection | None = None,
     ) -> AssemblyResult:
         """Assemble the context. With a guard it is checked again before it is returned.
 
         A context that rests on something withdrawn meanwhile is thrown away
         and assembled once more; if that happens twice, ``ReadInterrupted``
         is raised.
+
+        With a ``selection`` the result tells what was selected
+        (``AssemblyResult.selection``). ``RequiredUnavailable`` or
+        ``InsufficientBudget`` is raised instead of a context that lacks
+        something required.
         """
         def once() -> AssemblyResult:
             return self._assemble(
                 conscious=conscious, budget=budget, query_text=query_text, ctx_window=ctx_window, k=k,
-                diversity_limit=diversity_limit, max_tokens=max_tokens, as_of=as_of, delta=delta,
+                diversity_limit=diversity_limit, max_tokens=max_tokens, as_of=as_of, delta=delta, selection=selection,
             )
 
         if self._protected is None:
@@ -631,8 +822,10 @@ class Assembler:
         max_tokens: int | None,
         as_of: float | None,
         delta: DeltaContext | None,
+        selection: Selection | None,
     ) -> AssemblyResult:
         encode_now = time.time()
+        trace = None if selection is None else SelectionTrace()
         (
             hydrated,
             budget,
@@ -659,8 +852,13 @@ class Assembler:
             as_of=as_of,
             delta=delta,
             now=encode_now,
+            selection=selection,
+            trace=trace,
         )
         effective_max = max_tokens if max_tokens is not None else self._context_token_budget
+        required_ids: frozenset[str] = frozenset()
+        if trace is not None:
+            effective_max, required_ids = trace.budget_tokens, trace.required_ids
         pool = combined_chunks if graph is None else graph.memory_pool(combined_chunks)
         unfitted = frozenset() if graph is None else frozenset(graph.substituted_ids)
 
@@ -670,6 +868,11 @@ class Assembler:
             whispers: list[Whisper],
             current_graph: GraphContext | None,
         ) -> tuple[str, GraphContext | None, list[SubconsciousChunk]]:
+            notes = fanin_contradictions
+            if trace is not None:
+                # Notes about chunks that are gone would take the room of required ones.
+                shown_ids = {chunk.chunk_id for chunk in chunks}
+                notes = [(a, b) for a, b in notes if a in shown_ids and b in shown_ids]
             if current_graph is None:
                 text = self.encoder.assemble(
                     conscious=conscious_block,
@@ -677,7 +880,7 @@ class Assembler:
                     whispers=whispers,
                     budget=budget,
                     now=encode_now,
-                    contradiction_notes=fanin_contradictions or None,
+                    contradiction_notes=notes or None,
                 )
                 return text, None, chunks
             return self._encode_with_graph(
@@ -685,11 +888,12 @@ class Assembler:
                 chunks=chunks,
                 whispers=whispers,
                 budget=budget,
-                contradiction_notes=fanin_contradictions or None,
+                contradiction_notes=notes or None,
                 graph=current_graph,
                 max_tokens=effective_max,
                 unfitted=unfitted,
                 now=encode_now,
+                required=required_ids,
             )
 
         context, graph, combined_chunks = encode(hydrated, pool, combined_whispers, graph)
@@ -721,13 +925,21 @@ class Assembler:
                 if graph is not None and self._count(context) > effective_max:
                     graph = None
                     context, _, _ = encode(hydrated, combined_chunks, combined_whispers, None)
-                while self._count(context) > effective_max and (combined_chunks or combined_whispers):
-                    if combined_chunks:
+                while self._count(context) > effective_max and (
+                    len(combined_chunks) > len(required_ids) or combined_whispers
+                ):
+                    if len(combined_chunks) > len(required_ids):
                         combined_chunks = combined_chunks[:-1]
                     else:
                         combined_whispers = combined_whispers[:-1]
                     context, _, _ = encode(hydrated, combined_chunks, combined_whispers, None)
+        if trace is not None:
+            trace.items = self._selected_items(
+                trace, combined_chunks, reasons=evidence_sources, used_fallback=retrieval_used_fallback, graph=graph
+            )
         context = self.middleware.post_assemble(context)
+        if trace is not None:
+            self._require_fit(context, max_tokens if max_tokens is not None else self._context_token_budget)
         return AssemblyResult(
             context=context,
             conscious=hydrated,
@@ -752,6 +964,7 @@ class Assembler:
             conscious_tokens=conscious_tokens,
             conscious_truncated=conscious_truncated,
             delivered_hashes=delivered_hashes_for(combined_chunks),
+            selection=trace,
         )
 
     def assemble_incremental(
@@ -866,30 +1079,44 @@ class Assembler:
 
         Re-running ``assemble`` would retrieve again and bump retrieval counts
         (calibration feedback) a second time; this only drops or distils the
-        chunks and whispers already chosen, then re-encodes.
+        chunks and whispers already chosen, then re-encodes. What was required
+        stays, or ``InsufficientBudget`` is raised.
         """
         encode_now = time.time()
         graph = result.graph
+        conscious, trace = result.conscious, result.selection
+        required: list[SubconsciousChunk] = []
+        if trace is not None:
+            required = trace.required
+            if self._count(self._encode_required(conscious, budget, required)) > max_tokens:
+                conscious = _without_lists(conscious)
+                needed = self._count(self._encode_required(conscious, budget, required))
+                if needed > max_tokens:
+                    raise InsufficientBudget(needed, max_tokens)
+            trace = replace(trace, budget_tokens=max_tokens)
+        required_ids = frozenset(chunk.chunk_id for chunk in required)
         # Graph data is shed first: memory (substituted chunks included, as
         # text) and whispers are fitted to the whole ceiling (no graph
         # reservation here) and ``_encode_with_graph`` then drops graph
         # statements until the result fits, re-substituting cited chunks.
         pool = result.chunks if graph is None else graph.memory_pool(result.chunks)
         chunks, whispers = self._fit_token_budget(
-            conscious=result.conscious,
+            conscious=conscious,
             budget=budget,
-            chunks=pool,
+            chunks=[chunk for chunk in pool if chunk.chunk_id not in required_ids],
             whispers=result.whispers,
             max_tokens=max(1, max_tokens),
             query_text=query_text,
             now=encode_now,
+            required=required,
         )
+        chunks = [*required, *chunks]
         kept_ids = {chunk.chunk_id for chunk in chunks}
         contradictions = [(a, b) for a, b in result.fanin_contradictions if a in kept_ids and b in kept_ids]
         context: str
         if graph is None:
             context = self.encoder.assemble(
-                conscious=result.conscious,
+                conscious=conscious,
                 chunks=chunks,
                 whispers=whispers,
                 budget=budget,
@@ -898,7 +1125,7 @@ class Assembler:
             )
         else:
             context, graph, chunks = self._encode_with_graph(
-                conscious=result.conscious,
+                conscious=conscious,
                 chunks=chunks,
                 whispers=whispers,
                 budget=budget,
@@ -906,11 +1133,19 @@ class Assembler:
                 graph=graph,
                 max_tokens=max(1, max_tokens),
                 now=encode_now,
+                required=required_ids,
             )
         kept_whisper_ids = {w.whisper_id for w in whispers}
+        if trace is not None:
+            trace.items = self._selected_items(
+                trace, chunks, reasons=result.evidence_sources, used_fallback=result.retrieval_used_fallback, graph=graph
+            )
+        context = self.middleware.post_assemble(context)
+        if trace is not None:
+            self._require_fit(context, max_tokens)
         return AssemblyResult(
-            context=self.middleware.post_assemble(context),
-            conscious=result.conscious,
+            context=context,
+            conscious=conscious,
             chunks=chunks,
             whispers=whispers,
             pending_whisper_ids=[w for w in result.pending_whisper_ids if w in kept_whisper_ids],
@@ -929,6 +1164,7 @@ class Assembler:
             conscious_truncated=result.conscious_truncated,
             delivered_hashes=delivered_hashes_for(chunks),
             basis=result.basis,
+            selection=trace,
         )
 
     def apply_post_middleware(self, text: str) -> str:
@@ -1134,7 +1370,9 @@ class Assembler:
         diversity_limit: int | None = None,
         diversity_lambda: float | None = None,
         as_of: float | None = None,
+        without: frozenset[str] = frozenset(),
     ) -> list[SubconsciousChunk]:
+        """The ranked candidates. Those in ``without`` are left out, and the next ones take their place."""
         if k is None:
             k = 2 if (budget is not None and budget.pressure == "critical") else 4
         store_k = k
@@ -1150,9 +1388,11 @@ class Assembler:
             extra["as_of"] = as_of
         if self._access_filter is not None:
             extra["access_filter"] = self._access_filter
+        if without:
+            extra["diversity_limit"] = (_DIVERSITY_LIMIT if diversity_limit is None else diversity_limit) + len(without)
         results = self.store.query(
             search_text,
-            k=store_k,
+            k=store_k + len(without),
             pipeline_id=conscious.pipeline_id,
             zone="working",
             fallback_to_trust_recency=self._fallback_to_trust_recency_enabled,
@@ -1160,6 +1400,12 @@ class Assembler:
         )
         if self._access_filter is not None:
             results = [c for c in results if self._access_filter.allows_chunk(c)]
+        if without:
+            results = apply_diversity_limit(
+                [chunk for chunk in results if chunk.chunk_id not in without], k=store_k,
+                diversity_limit=_DIVERSITY_LIMIT if diversity_limit is None else diversity_limit,
+                author_getter=lambda chunk: str(chunk.written_by),
+            )
         return results
 
     def _should_reduce_fanin(self, candidates: list[SubconsciousChunk]) -> bool:
@@ -1348,9 +1594,10 @@ class Assembler:
         self,
         recent_chunks: list[SubconsciousChunk],
         retrieved_chunks: list[SubconsciousChunk],
+        required: Sequence[SubconsciousChunk] = (),
     ) -> tuple[list[SubconsciousChunk], list[SubconsciousChunk]]:
         """Drop candidates whose successor is already present in the set."""
-        superseded = self._superseded_ids([*recent_chunks, *retrieved_chunks])
+        superseded = self._superseded_ids([*required, *recent_chunks, *retrieved_chunks])
         if not superseded:
             return recent_chunks, retrieved_chunks
         recent = [chunk for chunk in recent_chunks if chunk.chunk_id not in superseded]
@@ -1428,14 +1675,18 @@ class Assembler:
         max_tokens: int,
         query_text: str,
         now: float | None = None,
+        required: Sequence[SubconsciousChunk] = (),
     ) -> tuple[list[SubconsciousChunk], list[Whisper]]:
+        """The ``chunks`` and ``whispers`` that fit beside the agent block and the ``required`` chunks."""
         effective_now = time.time() if now is None else now
+        required_entries = [self.encoder._encode_chunk_entry(chunk) for chunk in required]
         fitted_whispers = self._fit_whispers_to_budget(
             conscious=conscious,
             budget=budget,
             whispers=whispers,
             max_tokens=max_tokens,
             now=effective_now,
+            required_entries=required_entries,
         )
         # Conscious/budget/whisper text is invariant across the chunk-fitting
         # loop below, and each already-fitted chunk's entry doesn't change
@@ -1450,7 +1701,7 @@ class Assembler:
         admitted: list[tuple[int, SubconsciousChunk, str]] = []
         dropped: list[int] = []
         for rank, chunk in enumerate(chunks):
-            fitted_entries = [entry for _, _, entry in admitted]
+            fitted_entries = [*required_entries, *(entry for _, _, entry in admitted)]
             entry = self.encoder._encode_chunk_entry(chunk)
             candidate = self.encoder.assemble_from_parts(
                 conscious_text=conscious_text,
@@ -1483,6 +1734,7 @@ class Assembler:
                 budget_text=budget_text,
                 whispers_text=whispers_text,
                 max_tokens=max_tokens,
+                required_entries=required_entries,
             )
         return [chunk for _, chunk, _ in admitted], fitted_whispers
 
@@ -1496,6 +1748,7 @@ class Assembler:
         budget_text: str,
         whispers_text: str | None,
         max_tokens: int,
+        required_entries: Sequence[str] = (),
     ) -> list[tuple[int, SubconsciousChunk, str]]:
         """Second fitting pass: let a dropped relevant chunk displace a worse one.
 
@@ -1524,7 +1777,7 @@ class Assembler:
                 )
                 candidate = self.encoder.assemble_from_parts(
                     conscious_text=conscious_text,
-                    chunk_entries=[item[2] for item in trial],
+                    chunk_entries=[*required_entries, *(item[2] for item in trial)],
                     whispers_text=whispers_text,
                     budget_text=budget_text,
                 )
@@ -1583,6 +1836,7 @@ class Assembler:
         whispers: list[Whisper],
         max_tokens: int,
         now: float | None = None,
+        required_entries: Sequence[str] = (),
     ) -> list[Whisper]:
         if not whispers:
             return []
@@ -1598,7 +1852,7 @@ class Assembler:
             whisper_text = "\n".join(["[NCP:WHISPERS]", *candidate_entries])
             full_context = self.encoder.assemble_from_parts(
                 conscious_text=conscious_text,
-                chunk_entries=[],
+                chunk_entries=list(required_entries),
                 whispers_text=whisper_text,
                 budget_text=budget_text,
             )
