@@ -184,6 +184,132 @@ def test_every_kind_of_event_can_be_explained(deployment, kind, change) -> None:
     anyio.run(main)
 
 
+async def _behind(d: Any, event_id: str, **options: Any) -> tuple[set[tuple[str, str]], bool]:
+    """The links from chunks to contracts that explain an event, and whether that is all."""
+    found = await _guarded(d, explain, event_id, **options)
+    return {(link["from"].partition(":")[2], link["to"].partition(":")[2]) for link in found["links"]
+            if link["to"].startswith("contract:")}, found["complete"]
+
+
+def _latest(d: Any) -> str:
+    return str(d.state_rows("SELECT event_id FROM change_events ORDER BY rowid DESC LIMIT 1")[0][0])
+
+
+async def _event(d: Any, how: str, contract: str) -> str:
+    """An event of alice's contract on ``kafka``, made in one of the ways there are."""
+    if how == "contract":
+        await _act(d, "alice", "renew", contract, 1, d.clock.now() + 2 * DAY)
+    elif how == "hold":
+        await _act(d, "rita", "transition", "kafka", 0, "wrong", to="quarantined")
+        await d.release("kafka", 1)
+    elif how == "hold-all":
+        reviewer = await AsyncConsistency.open(
+            d.state.path, store=d.store, directory=d.directory, clock=d.clock, scope=d.scope("rita"),
+            witness=configured_witness(d.config, AsyncStoreBridge(d.store) if d.is_async else d.store))
+        await anyio.to_thread.run_sync(partial(reviewer._guarded.contracts.hold_active, "incident", d.scope("rita")))
+    elif how == "due":
+        d.clock.advance(DAY - 60)
+        await _work(d)
+    else:
+        await d.write("kafka", {"partition_count": 250, "changed": True})
+        await (_work(d) if how == "source" else _act(d, "alice", "validate", contract, 1))
+    return _latest(d)
+
+
+@pytest.mark.parametrize("how", ["contract", "hold", "hold-all", "due", "source", "validate"])
+def test_a_contract_that_replaces_another_does_not_change_what_was_behind_an_event(deployment, kind, how) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            old = d.contract.contract_id
+            event = await _event(d, how, old)
+            before = await _guarded(d, explain, event)
+            assert await _behind(d, event) == ({("kafka", old)}, True)
+
+            [[revision]] = d.state_rows("SELECT revision FROM contracts WHERE contract_id=?", old)
+            await _act(d, "alice", "retire", old, revision, "replaced")
+            retired = _latest(d)
+            new = (await _act(d, "alice", "register", "size", [
+                Assumption("partitions", "disk", Comparison.equals("partition_count", 250)),
+                Assumption("same", "kafka", Comparison.equals("partition_count", 250)),
+            ], d.clock.now() + DAY)).contract_id
+            assert await _guarded(d, explain, event) == before
+            assert await _behind(d, retired) == ({("kafka", old)}, True)
+            assert await _behind(d, _latest(d)) == ({("disk", new), ("kafka", new)}, True)
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("how", ["contract", "source"])
+def test_new_evidence_for_a_contract_does_not_change_what_was_behind_an_event(deployment, kind, how) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            contract = d.contract.contract_id
+            if how == "source":
+                await _replace_kafka(d)
+                await _work(d)
+            else:
+                await _act(d, "alice", "renew", contract, 1, d.clock.now() + 2 * DAY)
+            event = _latest(d)
+            before = await _guarded(d, explain, event)
+            assert await _behind(d, event) == ({("kafka", contract)}, True)
+            if how == "contract":
+                await _replace_kafka(d)
+                await _work(d)
+
+            token = (await _act(d, "alice", "source", "kafka")).revision
+            assert token.startswith("kafka-2@")
+            await d.write("proof", "measured again", source_refs=[token])
+            [[revision]] = d.state_rows("SELECT revision FROM contracts WHERE contract_id=?", contract)
+            assert (await _act(d, "alice", "revalidate", contract, revision, ["proof"])).valid
+            assert await _guarded(d, explain, event) == before
+            assert await _behind(d, _latest(d)) == ({("kafka", contract), ("kafka-2", contract)}, True)
+
+    anyio.run(main)
+
+
+async def _replace_kafka(d: Any) -> None:
+    await d.write("kafka-2", {"partition_count": 250, "changed": True})
+    await d.raw("supersede", "kafka", "kafka-2")
+
+
+@pytest.mark.parametrize("how", ["contract", "hold", "source"])
+def test_an_event_without_its_history_is_not_explained_by_what_is_there_now(deployment, kind, how) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            event = await _event(d, how, d.contract.contract_id)
+            with d.state.transaction() as connection:  # as the first candidate of this version recorded them
+                connection.execute("UPDATE change_events SET change=substr(change, 1, instr(change || char(10), char(10))-1)")
+            assert await _behind(d, event) == (set(), False)
+
+    anyio.run(main)
+
+
+def test_what_was_behind_an_event_is_shown_only_as_far_as_it_may_be_read_now(deployment, kind) -> None:
+    async def main() -> None:
+        async with deployment(kind) as d:
+            await _start(d)
+            contract = (await _act(d, "alice", "register", "size", [
+                Assumption("a", "kafka", Comparison.equals("partition_count", 250)),
+                Assumption("b", "disk", Comparison.equals("partition_count", 250))], d.clock.now() + DAY)).contract_id
+            event = _latest(d)
+            assert await _behind(d, event) == ({("kafka", contract), ("disk", contract)}, True)
+            await _act(d, "alice", "retire", contract, 1, "over")
+            await d.quarantine("disk")
+            found = await _guarded(d, explain, event)
+            assert "disk" not in str(found) and await _behind(d, event) == ({("kafka", contract)}, True)
+            assert await _behind(d, event, narrow=AccessFilter(allowed_src=frozenset())) == (set(), True)
+            with pytest.raises(NotFound):
+                await _guarded(d, explain, event, who="bob")
+            d.grant("alice", pipelines=("another",))
+            with pytest.raises(AccessDenied):
+                await _guarded(d, explain, event)
+
+    anyio.run(main)
+
+
 # -- measured drift -----------------------------------------------------------------
 
 

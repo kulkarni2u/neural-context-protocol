@@ -119,8 +119,16 @@ ncp knowledge explain --pipeline pipe --event ev_...
 
 `explain(guard, event_id)` returns stored links only, from what changed to the task's
 contracts and to chunks and decisions that rest on it, and only between things you may
-read. What you may not read is left out silently. `"complete": false` means the walk
-behind the event, or this search, was cut short. It is not part of the MCP tool.
+read now. What you may not read is left out silently. It is not part of the MCP tool.
+
+- **Contracts** are the ones the event is about, with the links they had at that moment.
+  Both are kept with the event, so a contract that replaces another, or new evidence for
+  the same one, does not change the explanation of an earlier event.
+- **Links between chunks, and to decisions,** are as the store has them now. They only
+  start at chunks that were behind the event.
+- `"complete": false` means the walk behind the event, or this search, was cut short, or
+  the event was recorded without its contracts, by a build from before they were kept.
+  Such an event is not explained by what the task rests on now.
 
 ### Warnings
 

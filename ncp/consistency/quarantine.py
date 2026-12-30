@@ -298,7 +298,7 @@ class Quarantine:
         return set(self.sources.lineage(SourceState(item_id, chain=tuple(sorted(covered)))))
 
     def _holds_changed(
-        self, connection: sqlite3.Connection, scope: Scope, versions: Iterable[str], change: str
+        self, connection: sqlite3.Connection, scope: Scope, versions: set[str], change: str
     ) -> None:
         relying = connection.execute(
             "SELECT DISTINCT dependent_id FROM dependencies WHERE principal_scope=? AND pipeline_id=?"
@@ -307,7 +307,8 @@ class Quarantine:
             " AND c.pipeline_id=dependencies.pipeline_id AND c.contract_id=dependent_id AND c.status='active')",
             (*scope.key, dumps(sorted(versions))),
         ).fetchall()
-        record_changes(self.state, connection, scope, [row[0] for row in relying], "hold_changed", f"item:{change}")
+        record_changes(self.state, connection, scope, [row[0] for row in relying], "hold_changed", f"item:{change}",
+                       sources=versions)
 
     def history(self, item_id: str, scope: Scope) -> list[dict[str, Any]]:
         """Every signal and state change recorded for an item, oldest first."""

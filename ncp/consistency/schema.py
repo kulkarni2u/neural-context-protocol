@@ -143,6 +143,7 @@ CHANGES: tuple[str, ...] = (
         enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
         max_events INTEGER NOT NULL, max_age_seconds REAL NOT NULL, updated_at REAL NOT NULL)""",
     # One stream per principal and pipeline: seq has no gaps, and only its oldest rows are ever deleted.
+    # ``change`` is the change itself and, on a second line, what was behind it for this task at that moment.
     f"""CREATE TABLE IF NOT EXISTS change_events (
         {_NS}, principal TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
         task TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER, change TEXT NOT NULL, observed_at REAL NOT NULL,

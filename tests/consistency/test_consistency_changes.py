@@ -148,7 +148,7 @@ def test_an_event_id_does_not_confirm_a_guess(feed: Any) -> None:
     [event] = feed.rows("change_events")
     stream = (event["principal_scope"], event["pipeline_id"], event["principal"])
     generation = _page(feed, None)["next_cursor"].split(".")[2]
-    guess = digest(generation, *stream, event["task"], event["kind"], event["change"])[:32]
+    guess = digest(generation, *stream, event["task"], event["kind"], event["change"].partition("\n")[0])[:32]
     assert event["event_id"] != f"ev_{guess}"
 
 
@@ -236,12 +236,12 @@ def test_the_same_change_has_the_same_id_whoever_records_it_again(feed: Any) -> 
     with pytest.raises(RuntimeError):
         with feed.state.transaction() as connection:
             record_changes(feed.state, connection, scope, [feed.contract.contract_id], "source_changed", "c2")
-            lost = connection.execute("SELECT event_id FROM change_events WHERE change='c2'").fetchone()[0]
+            lost = connection.execute("SELECT event_id FROM change_events WHERE change LIKE 'c2%'").fetchone()[0]
             raise RuntimeError
     with feed.state.transaction() as connection:
         record_changes(feed.state, connection, scope, [feed.contract.contract_id], "source_changed", "c2")
     found = feed.rows("change_events", "1=1 ORDER BY seq")
-    assert [e["change"] for e in found] == ["c1", "c2"] and found[1]["event_id"] == lost
+    assert [e["change"].partition("\n")[0] for e in found] == ["c1", "c2"] and found[1]["event_id"] == lost
 
 
 # -- the cursor -------------------------------------------------------------

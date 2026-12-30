@@ -16,6 +16,7 @@ a fresh one and ``resync_required``, never with a partial page.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import secrets
@@ -142,24 +143,35 @@ def feed_generation(connection: sqlite3.Connection, feed: sqlite3.Row) -> str:
 
 def record_changes(
     state: Sidecar, connection: sqlite3.Connection, scope: Scope, contract_ids: Iterable[str], kind: Kind,
-    change: str,
+    change: str, *, sources: Iterable[str] = (),
 ) -> None:
     """Tell the owners of these contracts, in the transaction that made ``change``.
 
     One event per task. Its id is made from scope, change, task and kind, so the
     same change recorded again is the same event, and nothing is added. The secret
     ``feed_id`` is in it too, so that nobody can confirm a guess at what changed.
+
+    Kept with the event, for :func:`behind`: which of the task's contracts it is
+    about, and what they rest on now. Contracts come and go, and gain links, so
+    this cannot be told later. ``sources`` is what changed, if no other table keeps it.
     """
     ids = sorted(set(contract_ids))
     feed = active_feed(connection) if ids else None
     if feed is None:
         return
     generation = feed_generation(connection, feed)
-    owners = connection.execute(
-        "SELECT DISTINCT principal, task FROM contracts WHERE principal_scope=? AND pipeline_id=?"
-        " AND contract_id IN (SELECT value FROM json_each(?)) ORDER BY principal, task", (*scope.key, dumps(ids)),
-    ).fetchall()
-    for principal, task in owners:
+    owners: dict[tuple[str, str], dict[str, list[str]]] = {}
+    for principal, task, contract_id, source_id in connection.execute(
+        "SELECT c.principal, c.task, c.contract_id, d.source_id FROM contracts c LEFT JOIN dependencies d ON"
+        " d.principal_scope=c.principal_scope AND d.pipeline_id=c.pipeline_id AND d.dependent_kind='contract'"
+        " AND d.dependent_id=c.contract_id WHERE c.principal_scope=? AND c.pipeline_id=?"
+        " AND c.contract_id IN (SELECT value FROM json_each(?)) ORDER BY 1, 2, 3, 4", (*scope.key, dumps(ids)),
+    ):
+        links = owners.setdefault((principal, task), {}).setdefault(contract_id, [])
+        if source_id is not None:
+            links.append(source_id)
+    changed = sorted(set(sources))
+    for (principal, task), contracts in owners.items():
         stream = (*scope.key, principal)
         revision = connection.execute(
             f"SELECT revision FROM contracts WHERE {_STREAM} AND task=?"
@@ -170,11 +182,23 @@ def record_changes(
             f" change, observed_at) SELECT ?,?,?, (SELECT coalesce(max(seq), 0)+1 FROM change_events WHERE {_STREAM}),"
             " ?,?,?,?,?,? WHERE true ON CONFLICT (event_id) DO NOTHING RETURNING seq",
             (*stream, *stream, "ev_" + digest(feed["feed_id"], generation, *stream, task, kind, change)[:32], task, kind, revision,
-             change, state.clock.now()),
+             f"{change}\n{dumps({'contracts': contracts, 'sources': changed})}", state.clock.now()),
         ).fetchone()
         if added is not None:
             connection.execute(f"DELETE FROM change_events WHERE {_STREAM} AND seq<=?",
                                (*stream, added["seq"] - feed["max_events"]))
+
+
+def behind(event: sqlite3.Row) -> tuple[str, dict[str, list[str]], list[str]] | None:
+    """What :func:`record_changes` kept with an event: the change, its contracts with their links, and its sources.
+
+    None for an event that was recorded without it. What its task rests on now is no substitute.
+    """
+    change, separator, kept = event["change"].rpartition("\n")  # there is no line break in the JSON
+    if not separator:
+        return None
+    found = json.loads(kept)
+    return change, found["contracts"], found["sources"]
 
 
 def prune_changes(connection: sqlite3.Connection, scope: Scope, now: float) -> int:

@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from ncp.config import NCPConfig
 from ncp.consistency.access import PrincipalDirectory, Scope, authorize
-from ncp.consistency.changes import DEFAULT_PAGE, Retention, active_feed, changes_page, require_limit
+from ncp.consistency.changes import DEFAULT_PAGE, Retention, active_feed, behind, changes_page, require_limit
 from ncp.consistency.clock import Clock
 from ncp.consistency.contracts import _incomplete
 from ncp.consistency.errors import AccessDenied, CursorRejected, FeedOff, NotFound, TransitionRefused
@@ -65,9 +65,12 @@ def answer(page: Callable[[], dict[str, Any]]) -> dict[str, Any]:
 def explain(guard: ReadGuard, event_id: str) -> dict[str, Any]:
     """The stored links from what changed to the caller's contracts, and to other work that rests on it.
 
-    Every link is a row of the store or the sidecar, and both ends may be read
-    by the caller; what may not is left out without a word. ``complete`` is
-    False if the walk behind the event was cut short, or this search was.
+    The contracts are those that the event is about, with the links they had at
+    that moment: a contract or evidence of later is no part of it. How the chunks
+    behind it relate to each other and to decisions is as the store has it now.
+    Every link is a stored one, and both ends may be read by the caller now; what
+    may not is left out without a word. ``complete`` is False if the walk behind
+    the event was cut short, or this search was, or the event has no such record.
     """
     visibility, scope = guard.visibility, guard.scope
     authorize(visibility.directory, scope)
@@ -79,25 +82,20 @@ def explain(guard: ReadGuard, event_id: str) -> dict[str, Any]:
             (*scope.key, scope.principal, event_id)).fetchone()
         if event is None:
             raise NotFound("event not found")
-        contracts = {row[0] for row in connection.execute(
-            "SELECT contract_id FROM contracts WHERE principal_scope=? AND pipeline_id=? AND principal=? AND task=?",
-            (*scope.key, scope.principal, event["task"]))}
-        reached, complete = _reached(connection, scope, event, contracts)
+        reached, contracts, complete = _reached(connection, scope, event)
         complete = complete and len(reached) <= MAX_LINKED
         ids = reached[:MAX_LINKED]
         recorded = connection.execute(
-            "SELECT source_id, dependent_kind, dependent_id, relation FROM dependencies WHERE principal_scope=?"
-            " AND pipeline_id=? AND source_id IN (SELECT value FROM json_each(?))", (*scope.key, dumps(ids)),
-        ).fetchall()
+            "SELECT source_id, dependent_id, relation FROM dependencies WHERE principal_scope=? AND pipeline_id=?"
+            " AND dependent_kind<>'contract' AND source_id IN (SELECT value FROM json_each(?))",
+            (*scope.key, dumps(ids))).fetchall()
 
     store = guard.own_store
     readable = guard.resolve(ids)
-    links = {
-        (f"chunk:{row['source_id']}", f"{'contract' if row['dependent_kind'] == 'contract' else 'chunk'}:"
-                                      f"{row['dependent_id']}", row["relation"])
-        for row in recorded if row["source_id"] in readable and (
-            row["dependent_id"] in contracts if row["dependent_kind"] == "contract" else row["dependent_id"] in readable)
-    }
+    links = {(f"chunk:{i}", f"contract:{contract_id}", "assumes")
+             for contract_id, rests_on in contracts.items() for i in rests_on if i in readable}
+    links |= {(f"chunk:{row['source_id']}", f"chunk:{row['dependent_id']}", row["relation"]) for row in recorded
+              if row["source_id"] in readable and row["dependent_id"] in readable}
     edges = store.get_chunk_edges(ids, edge_types=["derived_from"], direction="out", limit=MAX_LINKED + 1) if ids else []
     complete = complete and len(edges) <= MAX_LINKED
     links |= {(f"chunk:{edge.dst_chunk_id}", f"chunk:{edge.src_chunk_id}", edge.edge_type) for edge in edges
@@ -115,27 +113,24 @@ def explain(guard: ReadGuard, event_id: str) -> dict[str, Any]:
     }
 
 
-def _reached(
-    connection: sqlite3.Connection, scope: Scope, event: sqlite3.Row, contracts: set[str],
-) -> tuple[list[str], bool]:
-    """The chunk ids behind an event, what changed first, and whether that is all of them."""
-    origin, _, rest = event["change"].partition(":")
-    subject = rest.rpartition(":")[0]
+def _reached(connection: sqlite3.Connection, scope: Scope, event: sqlite3.Row) -> tuple[
+    list[str], dict[str, list[str]], bool,
+]:
+    """The chunk ids behind an event, what changed first; its contracts with their links; whether that is all."""
+    kept = behind(event)
+    if kept is None:
+        return [], {}, False
+    change, contracts, sources = kept
+    origin, _, rest = change.partition(":")
     if origin == "impact":
         row = connection.execute(
             "SELECT status, cursor_json FROM impacts WHERE principal_scope=? AND pipeline_id=? AND change_id=?",
-            (*scope.key, subject)).fetchone()
-        walk = json.loads(row["cursor_json"])
-        return list(dict.fromkeys([*walk["lineage"], *sorted(walk["visited"])])), row["status"] == "complete"
-    if origin == "item":
-        row = connection.execute(
-            "SELECT covered_json FROM quarantines WHERE principal_scope=? AND pipeline_id=? AND item_id=?",
-            (*scope.key, subject)).fetchone()
-        return json.loads(row["covered_json"]), True
-    # The contract itself: what it assumes.
-    return [row[0] for row in connection.execute(
-        "SELECT DISTINCT source_id FROM assumptions WHERE principal_scope=? AND pipeline_id=? AND contract_id IN"
-        " (SELECT value FROM json_each(?)) ORDER BY source_id", (*scope.key, dumps(sorted(contracts))))], True
+            (*scope.key, rest.rpartition(":")[0])).fetchone()
+        walk = json.loads(row["cursor_json"])  # it only grows, as the walk of the same change goes on
+        return (list(dict.fromkeys([*walk["lineage"], *sorted(walk["visited"])])), contracts,
+                row["status"] == "complete")
+    # A hold on what changed, or the contract itself: then it is what the contract rested on.
+    return sources or sorted({i for links in contracts.values() for i in links}), contracts, True
 
 
 # -- warnings -----------------------------------------------------------------
