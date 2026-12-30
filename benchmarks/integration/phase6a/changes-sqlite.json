@@ -1,73 +1,73 @@
 {
  "benchmark": "changes",
  "backend": "sqlite",
- "commit": "cd4e6fc9a724c5d40367a9e0c1b7ee2be8e7b28d",
+ "commit": "e0bf81e59db9766124ccbc1bfc5c551e47a65f82",
  "dirty": false,
  "python": "3.13.18",
  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
  "poll": {
   "nothing_new": {
-   "p50_ms": 0.97,
-   "p95_ms": 1.02,
+   "p50_ms": 1.07,
+   "p95_ms": 1.44,
    "n": 100
   },
   "page_of_50": {
-   "p50_ms": 1.15,
-   "p95_ms": 1.24,
+   "p50_ms": 1.27,
+   "p95_ms": 1.72,
    "n": 100
   },
   "first_page": {
-   "p50_ms": 0.94,
-   "p95_ms": 0.99,
+   "p50_ms": 1.03,
+   "p95_ms": 1.4,
    "n": 100
   },
   "status_of_one_task": {
-   "p50_ms": 4.92,
-   "p95_ms": 5.05,
+   "p50_ms": 5.26,
+   "p95_ms": 7.16,
    "n": 100
   },
   "all_of_it": {
    "events": 9950,
    "pages": 100,
-   "seconds": 0.14
+   "seconds": 0.16
   }
  },
  "producer": {
   "1_tasks": {
    "off": {
-    "p50_ms": 8.47,
-    "p95_ms": 10.37,
+    "p50_ms": 9.25,
+    "p95_ms": 14.54,
     "n": 25
    },
    "on": {
-    "p50_ms": 8.76,
-    "p95_ms": 9.42,
+    "p50_ms": 9.69,
+    "p95_ms": 11.4,
     "n": 25
    }
   },
   "50_tasks": {
    "off": {
-    "p50_ms": 12.06,
-    "p95_ms": 14.12,
+    "p50_ms": 12.74,
+    "p95_ms": 16.2,
     "n": 25
    },
    "on": {
-    "p50_ms": 13.79,
-    "p95_ms": 15.44,
+    "p50_ms": 14.87,
+    "p95_ms": 21.48,
     "n": 25
    }
   }
  },
  "sweep": {
   "contracts": 1000,
-  "whole_pass_with_1000_warnings_s": 0.57,
-  "whole_pass_with_none_s": 0.28,
+  "whole_pass_with_1000_warnings_s": 0.75,
+  "whole_pass_with_none_s": 0.32,
   "warned": 1000,
   "warned_again": 0
  },
  "delivery": {
-  "p50_ms": 519.22,
-  "p95_ms": 832.37,
+  "p50_ms": 470.99,
+  "p95_ms": 841.69,
   "n": 20,
   "worker_every_s": 1.0,
   "client_every_s": 0.05,
@@ -76,13 +76,13 @@
  "recovery": {
   "tasks": 500,
   "feed_off": {
-   "p50_ms": 240.89,
-   "p95_ms": 243.69,
+   "p50_ms": 252.25,
+   "p95_ms": 255.5,
    "n": 5
   },
   "feed_on": {
-   "p50_ms": 241.46,
-   "p95_ms": 301.12,
+   "p50_ms": 249.24,
+   "p95_ms": 341.33,
    "n": 5
   },
   "old_cursors_resynced": 5

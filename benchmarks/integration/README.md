@@ -399,7 +399,7 @@ Before is `554fb4d`:
 ## Following changes
 
 What [the change feed](../../docs/integration/changes.md) costs (`changes.py`), and the
-Kafka scenario from end to end (`changes_scenario.py`), at revision `cd4e6fc`, one after
+Kafka scenario from end to end (`changes_scenario.py`), at revision `e0bf81e`, one after
 another, on 4 vCPUs of an Intel Xeon at 2.30 GHz with Python 3.13.18, so not on the machine
 of the tables above. Two minutes for both, on each backend:
 
@@ -410,19 +410,19 @@ python -m benchmarks.integration.changes --output benchmarks/integration/phase6a
 
 | p50 / p95 in ms | n | SQLite | pgvector |
 |---|---|---|---|
-| Poll, nothing new, 9,950 events in the stream | 100 | 1.0 / 1.0 | 1.2 / 1.4 |
-| Poll, a page of 50 | 100 | 1.2 / 1.2 | 1.4 / 1.7 |
-| `status` of one task, for comparison | 100 | 4.9 / 5.1 | 6.3 / 7.3 |
-| Recording a change that affects 1 task, feed off → on | 25 | 8.5 / 10.4 → 8.8 / 9.4 | 8.9 / 10.4 → 9.1 / 12.2 |
-| Recording a change that affects 50 tasks, feed off → on | 25 | 12.1 / 14.1 → 13.8 / 15.4 | 12.7 / 15.8 → 14.7 / 18.0 |
-| Closing a restore with 500 tasks, feed off → on | 5 | 241 / 244 → 241 / 301 | 248 / 251 → 252 / 309 |
-| Write of a source until a client has the event | 20 | 519 / 832 | 477 / 842 |
+| Poll, nothing new, 9,950 events in the stream | 100 | 1.1 / 1.4 | 1.5 / 1.9 |
+| Poll, a page of 50 | 100 | 1.3 / 1.7 | 1.8 / 2.3 |
+| `status` of one task, for comparison | 100 | 5.3 / 7.2 | 8.2 / 9.9 |
+| Recording a change that affects 1 task, feed off → on | 25 | 9.2 / 14.5 → 9.7 / 11.4 | 12.4 / 16.6 → 12.1 / 17.7 |
+| Recording a change that affects 50 tasks, feed off → on | 25 | 12.7 / 16.2 → 14.9 / 21.5 | 15.8 / 19.0 → 18.0 / 21.7 |
+| Closing a restore with 500 tasks, feed off → on | 5 | 252 / 256 → 249 / 341 | 268 / 272 → 262 / 356 |
+| Write of a source until a client has the event | 20 | 471 / 842 | 536 / 852 |
 
 - A poll reads the sidecar and the witness and nothing else, so its cost does not depend on
   the project.
 - The delay is the interval of the worker, here 1 s, and hardly anything else.
-- One pass over 1,000 contracts that all need a warning takes 0.6 s, and 0.3 s when there is
-  nothing new to say. The second pass repeated 0 of the 1,000 warnings.
+- One pass over 1,000 contracts that all need a warning takes 0.8 s on SQLite and 0.9 s on
+  pgvector, and 0.3 and 0.4 s when there is nothing new to say. The second pass repeated 0 of the 1,000 warnings.
 
 **Warnings** on made-up histories with a fixed seed. They show how warnings are counted, not
 how good they are in real work:
@@ -447,8 +447,8 @@ the checks, the counts and the recorded session, with ids and cursors replaced b
 were spent on the outdated task, and 1 without it; the write was refused either way. The
 provider is a counter, so this says nothing about money.
 
-**Protected streams** against `3aba6a0`, the revision before the feed: 1,000 dependencies,
-enrolled, five pairs, run twice.
+**Protected streams** at `cd4e6fc` against `3aba6a0`, the revision before the feed: 1,000
+dependencies, enrolled, five pairs, run twice. Later revisions do not change these reads.
 
 ```bash
 git worktree add /tmp/ncp-main 3aba6a0
