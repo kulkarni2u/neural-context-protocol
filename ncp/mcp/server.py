@@ -923,7 +923,8 @@ KNOWLEDGE_MCP_TOOLS: list[dict[str, object]] = [
         "name": "ncp_knowledge_status",
         "description": (
             "Unresolved dependency changes in a pipeline and, with task_id, whether what that task assumed still "
-            "holds. requires_revalidation=true: check the task's sources again before you go on." + _KNOWLEDGE_ANSWER
+            "holds. requires_revalidation=true: check the task's sources again before you go on. contract_set_id: another "
+            "one than when you planned means other assumptions, also at the same revision." + _KNOWLEDGE_ANSWER
         ),
         "inputSchema": {
             "type": "object",

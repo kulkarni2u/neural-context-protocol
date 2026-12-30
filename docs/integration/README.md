@@ -243,6 +243,38 @@ All three give the same JSON:
 
 The MCP tools are listed in the `standard` and `full` profiles.
 
+### The same agreement
+
+With a task, `status` answers for all of the caller's active contracts for it.
+`task.revision` is the number of the newest one only, and a replacement starts at
+1 again: **an equal revision does not mean that nothing was replaced.**
+`task.contract_set_id` (in Python `TaskValidation.contract_set_id`) does:
+
+| | |
+|---|---|
+| Present | only if `status` is `VALID`; otherwise `null` |
+| Changes when | a contract of the task is registered, replaced, retired, held, revalidated or renewed; the sidecar is restored, or a recovery is reviewed |
+| Stays the same | between readings, after a restart, and whatever other principals, pipelines and tasks do |
+| Bound to | the principal, its scope, the pipeline and the task |
+| Tells | nothing: it is a digest, names no contract and permits nothing (`authorizes_write` stays `false`) |
+
+Save it with a plan and with the approval of that plan, and compare it for
+equality before every protected step and again right before the write. If it is
+another one, plan and ask for approval again. If there is none, do not go on: the
+task is not `VALID`, or the server is older and cannot tell. Do not make one up
+from the revision, and do not add it to an approval that was given without it.
+
+A changed value of an optional assumption is a warning and does not change it. A
+file that was copied over an unenrolled sidecar by hand is not noticed at all;
+[enrol it](#recovering-a-sidecar).
+
+**Older versions.** The field was added without a new sidecar schema or tool
+argument, so there is nothing to migrate. A client that does not know it ignores
+it and keeps comparing numbers: it stays open to a replacement at the same
+revision until it is upgraded. An older server does not send it; a client that
+needs it has to refuse protected work there. To roll back, stop protected writers
+first: after the rollback they have nothing to compare.
+
 ### The existing MCP tools
 
 `ncp_get_context`, `ncp_fetch`, `ncp_recall`, `ncp_wait_whispers`,
