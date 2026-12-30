@@ -20,16 +20,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-pairs", type=int, default=30, help="pairs a verdict needs (default: 30)")
     parser.add_argument("--min-saving", type=float, help="limit agreed with the owner, e.g. 0.1")
     parser.add_argument("--max-success-drop", type=float, help="limit agreed with the owner, e.g. 0.02")
+    parser.add_argument("--max-p95-ms", type=float, help="limit agreed with the owner: the candidate's p95 in milliseconds")
     options = parser.parse_args(argv)
-    if (options.min_saving is None) != (options.max_success_drop is None):
-        parser.error("--min-saving and --max-success-drop belong together")
+    given = [options.min_saving, options.max_success_drop, options.max_p95_ms]
+    if None in given and any(limit is not None for limit in given):
+        parser.error("--min-saving, --max-success-drop and --max-p95-ms belong together")
+    try:
+        limits = None if None in given else Limits(*given)
+    except ValueError as exc:
+        parser.error(str(exc))
     config = load_config(cwd=options.project)
     settings = config.intelligence
     if not settings.workspace_id or not settings.project_id:
         parser.error("[intelligence] names no workspace_id and project_id")
     ledger = ledger_for(config)
     records = ledger.records(caller=Caller(options.principal, settings.workspace_id, settings.project_id))
-    limits = None if options.min_saving is None else Limits(options.min_saving, options.max_success_drop)
     print(json.dumps({
         "records": len(records), "quarantined": ledger.quarantined(),
         "unused": unused(records, min_samples=settings.min_samples),

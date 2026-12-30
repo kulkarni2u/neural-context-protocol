@@ -12,6 +12,7 @@ import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 from ncp.intelligence.records import OutcomeRecord, Record, RetrievalRecord
@@ -21,10 +22,24 @@ ARMS = ("fixed", "candidate")
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    """What the owner agreed to before the experiment. Without it a comparison is only exploratory."""
+    """What the owner agreed to before the experiment. Without it a comparison is only exploratory.
+
+    There is no default for any of them. ``min_saving`` and ``max_success_drop``
+    are shares (0.1 is 10 %). ``max_p95_ms`` is a ceiling in milliseconds for the
+    candidate's 95th percentile of ``elapsed_ms``. A value equal to its limit
+    is within it.
+    """
 
     min_saving: float
     max_success_drop: float
+    max_p95_ms: float
+
+    def __post_init__(self) -> None:
+        for name in ("min_saving", "max_success_drop", "max_p95_ms"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be a finite number")
+        if self.max_p95_ms <= 0:
+            raise ValueError("max_p95_ms must be above 0")
 
 
 def _split(records: Iterable[Record]) -> tuple[dict[tuple[str, ...], RetrievalRecord], list[OutcomeRecord]]:
@@ -77,28 +92,32 @@ def compare(
 ) -> list[dict[str, Any]]:
     """Fixed against candidate on the same held-out cases, for each task class, provider, model and cache state.
 
-    All attempts of an arm at a case count, failed ones too, and the arm solved
+    A case is a ``case_id`` within one task: two arms are a pair only if
+    workspace, project, pipeline and task are the same too. Their runs may, and
+    normally do, have different ids. All attempts of an arm at a case count, failed ones too, and the arm solved
     it if one of them succeeded. The cache state is that in which a run began.
-    Runs that began in different states are compared as "mixed", and only if
-    there is no partner in the same one. A case that one arm ran more often than
+    Runs that began in different states are compared as "mixed", only if there is
+    no partner in the same one, and never meet a limit. A case that one arm ran more often than
     the other is no pair: its runs, like those without any partner, are counted
     in ``unpaired_runs``, and as long as there is one, no limit is met.
     """
     retrievals, outcomes = _split(records)
-    runs: dict[tuple[str, ...], list[OutcomeRecord]] = defaultdict(list)
+    runs: dict[tuple[tuple[str, str, str], tuple[str, ...], str, str], list[OutcomeRecord]] = defaultdict(list)
     for outcome in outcomes:
         told = outcome.payload
         if told.evaluation is not None and told.evaluation.split == "holdout" and told.variant in ARMS:
-            runs[(told.task_class, told.provider or "unknown", told.model or "unknown", told.evaluation.case_id,
-                  told.variant, outcome.pipeline_id, outcome.task_id, outcome.run_id)].append(outcome)
+            group = (told.task_class, told.provider or "unknown", told.model or "unknown")
+            case: tuple[str, ...] = (outcome.workspace_id, outcome.project_id, outcome.pipeline_id, outcome.task_id,
+                                     told.evaluation.case_id)
+            runs[group, case, told.variant, outcome.run_id].append(outcome)
     # Of a case: cache state -> arm -> the runs.
-    cases: dict[tuple[str, ...], dict[str, dict[str, list[list[OutcomeRecord]]]]] = defaultdict(
+    cases: dict[tuple[tuple[str, str, str], tuple[str, ...]], dict[str, dict[str, list[list[OutcomeRecord]]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(list)))
-    for key, attempts in sorted(runs.items()):
-        cases[key[:4]][_in_order(attempts)[0].payload.cache_state][key[4]].append(attempts)
-    groups: dict[tuple[str, ...], list[dict[str, list[OutcomeRecord]]]] = defaultdict(list)
-    unpaired: dict[tuple[str, ...], int] = defaultdict(int)
-    for (*name, _), states in cases.items():
+    for (group, case, arm, _), attempts in sorted(runs.items(), key=lambda run: run[0]):
+        cases[group, case][_in_order(attempts)[0].payload.cache_state][arm].append(attempts)
+    groups: dict[tuple[str, str, str, str], list[dict[str, list[OutcomeRecord]]]] = defaultdict(list)
+    unpaired: dict[tuple[str, str, str], int] = defaultdict(int)
+    for (group, _), states in cases.items():
         alone: dict[str, list[list[OutcomeRecord]]] = defaultdict(list)
         found = []
         for state, arms in states.items():
@@ -110,18 +129,19 @@ def compare(
         if len(alone) == len(ARMS):
             found.append(("mixed", alone))
         else:
-            unpaired[tuple(name)] += sum(len(its_runs) for its_runs in alone.values())
+            unpaired[group] += sum(len(its_runs) for its_runs in alone.values())
         for state, arms in found:
             if len(arms["fixed"]) != len(arms["candidate"]):
-                unpaired[tuple(name)] += len(arms["fixed"]) + len(arms["candidate"])
+                unpaired[group] += len(arms["fixed"]) + len(arms["candidate"])
                 continue
-            groups[(*name, state)].append({arm: [a for run in arms[arm] for a in run] for arm in ARMS})
+            groups[(*group, state)].append({arm: [a for run in arms[arm] for a in run] for arm in ARMS})
     for lonely in unpaired:
-        if unpaired[lonely] and not any(group[:3] == lonely for group in groups):
+        if unpaired[lonely] and not any(found_group[:3] == lonely for found_group in groups):
             groups[(*lonely, "unknown")] = []
     return [
         {"task_class": task_class, "provider": provider, "model": model, "cache_state": cache_state,
-         **_group(pairs, retrievals, unpaired[task_class, provider, model], min_pairs, limits)}
+         **_group(pairs, retrievals, unpaired[task_class, provider, model], min_pairs, limits,
+                  comparable=cache_state != "mixed")}
         for (task_class, provider, model, cache_state), pairs in sorted(groups.items())]
 
 
@@ -131,7 +151,7 @@ def _in_order(attempts: Sequence[OutcomeRecord]) -> list[OutcomeRecord]:
 
 def _group(
     pairs: Sequence[dict[str, list[OutcomeRecord]]], retrievals: dict[tuple[str, ...], RetrievalRecord],
-    unpaired_runs: int, min_pairs: int, limits: Limits | None,
+    unpaired_runs: int, min_pairs: int, limits: Limits | None, *, comparable: bool,
 ) -> dict[str, Any]:
     arms = {arm: _arm([pair[arm] for pair in pairs], retrievals) for arm in ARMS}
     measured = _tokens(pairs, "measured")
@@ -142,7 +162,7 @@ def _group(
         "measured": measured, "estimated": _tokens(pairs, "estimated"),
     }
     result["pairs_without_usage"] = len(pairs) - measured["pairs"] - result["estimated"]["pairs"]
-    result["verdict"] = _verdict(result, min_pairs, limits)
+    result["verdict"] = _verdict(result, min_pairs, limits) if comparable or limits is None else "insufficient_evidence"
     return result
 
 
@@ -156,13 +176,16 @@ def _first(pair: dict[str, list[OutcomeRecord]]) -> str | None:
 def _arm(cases: Sequence[Sequence[OutcomeRecord]], retrievals: dict[tuple[str, ...], RetrievalRecord]) -> dict[str, Any]:
     attempts = [attempt for case in cases for attempt in case]
     found = [retrievals.get(_name(a, retrieval_id)) for a in attempts for retrieval_id in a.payload.retrieval_ids]
-    elapsed = sorted(sum(a.payload.elapsed_ms for a in case) for case in cases)
+    # No attempt takes 0 ms: that is a sender without a clock. A percentile of the others would be a guess.
+    untimed = sum(a.payload.elapsed_ms == 0 for a in attempts)
+    elapsed = [] if untimed else sorted(sum(a.payload.elapsed_ms for a in case) for case in cases)
     solved = sum(_solved(case) for case in cases)
     return {
         "attempts": len(attempts), "solved": solved,
         "success_rate": round(solved / len(cases), 4) if cases else None,
         "retries": sum(a.payload.retries for a in attempts), "corrections": sum(a.payload.corrections for a in attempts),
         "elapsed_ms_p50": _nearest_rank(elapsed, 0.5), "elapsed_ms_p95": _nearest_rank(elapsed, 0.95),
+        "missing_latency": untimed,
         # Attempts of which nobody can say what they rested on.
         "missing_evidence": sum(
             not a.payload.retrieval_ids or a.payload.used_ids is None
@@ -208,12 +231,24 @@ def _verdict(group: dict[str, Any], min_pairs: int, limits: Limits | None) -> st
     """``meets_limits`` says nothing about activation, which is the owner's to decide."""
     if limits is None:
         return "exploratory"
-    measured = group["measured"]
+    measured, fixed, candidate = group["measured"], group["fixed"], group["candidate"]
     if group["pairs"] < min_pairs or measured["pairs"] < group["pairs"] or not measured["fixed_tokens_per_success"]:
         return "insufficient_evidence"
-    if group["unpaired_runs"] or any(len(group[arm]["policy_versions"]) != 1 or group[arm]["missing_evidence"] for arm in ARMS):
+    if group["unpaired_runs"] or any(
+            len(arm["policy_versions"]) != 1 or arm["missing_evidence"] or arm["missing_latency"]
+            for arm in (fixed, candidate)):
         return "insufficient_evidence"
-    dropped = round(group["fixed"]["success_rate"] - group["candidate"]["success_rate"], 4)
-    # A candidate that solved nothing has no price, and no saving either.
-    met = measured["saving"] is not None and measured["saving"] >= limits.min_saving and dropped <= limits.max_success_drop
+    if not candidate["solved"]:
+        return "misses_limits"  # It has no price, and so no saving.
+    # Exact: what is shown is rounded, and a rounded number could pass a limit that the real one misses.
+    price = {arm: Fraction(measured[f"{arm}_tokens"], group[arm]["solved"]) for arm in ARMS}
+    met = (
+        1 - price["candidate"] / price["fixed"] >= _exact(limits.min_saving)
+        and Fraction(fixed["solved"] - candidate["solved"], group["pairs"]) <= _exact(limits.max_success_drop)
+        and candidate["elapsed_ms_p95"] <= limits.max_p95_ms)
     return "meets_limits" if met else "misses_limits"
+
+
+def _exact(limit: float) -> Fraction:
+    """The number as it was written: 0.1 is a tenth, not the nearest binary fraction."""
+    return Fraction(str(limit))

@@ -148,7 +148,7 @@ One record for each attempt.
 | `result` | `success`, `failure`, `paused`, `escalated`, `cancelled`, `timed_out`. Only the first counts as solved |
 | `used_ids`, `verified_ids` | see below. `null`: nobody knows. `[]`: known to be none. Both must be there |
 | `retries`, `corrections` | integers |
-| `elapsed_ms` | a number, fractions allowed |
+| `elapsed_ms` | how long the attempt took, in milliseconds; fractions allowed. Required. 0 means that nobody measured it |
 | `usage` | `mode` `measured` with `input_tokens` (all of them) and `output_tokens`, and optionally `cache_read_tokens` and `cache_write_tokens`, which are parts of the input; `estimated` with the same and `estimate_method`; or `unavailable` without numbers. A sum that is partly estimated is `estimated` |
 | `provider`, `model`, `cache_state` | optional; `cold`, `warm` or `unknown` |
 | `evaluation` | only in an experiment: `case_id`, `order` (1 ran first), `split` |
@@ -192,7 +192,7 @@ changed by -6 % to +7 %. Leave it off outside of an experiment.
 ## Reading the results
 
 ```bash
-python -m ncp.intelligence [--principal NAME] [--min-saving 0.1 --max-success-drop 0.02]
+python -m ncp.intelligence [--principal NAME] [--min-saving SHARE --max-success-drop SHARE --max-p95-ms MS]
 ```
 
 - `unused`: for each task class, the share of optional tokens that successful and
@@ -204,10 +204,30 @@ python -m ncp.intelligence [--principal NAME] [--min-saving 0.1 --max-success-dr
   `saving` is `1 - candidate / fixed`. Measured and estimated numbers are apart, and
   what cannot be computed is `null`.
 
-`verdict` is `exploratory` unless you give both limits, which the owner should fix
-before the experiment. `insufficient_evidence` means fewer than `--min-pairs` (30)
-pairs, usage that was not measured, missing evidence, a run without its partner,
-or a policy that changed on the way. `meets_limits` activates nothing.
+Two runs are a pair only if workspace, project, pipeline, `task_id` and `case_id` are
+the same, and task class, provider and model as well. So give both arms the same
+`task_id`; `run_id` may differ. The same `case_id` in another task is another case.
+
+`verdict` is `exploratory` unless you give all three limits. The owner fixes them
+before the experiment, and there is no default:
+
+| Limit | Met if |
+|---|---|
+| `--min-saving` | `saving`, in measured tokens per success, is at least this share (0.1 is 10 %) |
+| `--max-success-drop` | the success rate of `candidate` is lower than that of `fixed` by at most this share |
+| `--max-p95-ms` | `elapsed_ms_p95` of `candidate` is at most this many milliseconds |
+
+A value equal to its limit meets it, and the exact numbers are compared, not the
+rounded ones that are shown. The time of a case is that of all its attempts in one
+arm; the 95th percentile is the nearest rank. It is a ceiling, not a comparison with
+`fixed`, whose percentile is shown beside it. The times are what the client sent:
+NCP measures none.
+
+`insufficient_evidence` means fewer than `--min-pairs` (30) pairs, usage or a time
+that was not measured (`missing_latency` counts such attempts, and the percentiles
+are `null` then), missing evidence, a run without its partner, a policy that changed
+on the way, or arms that began in different cache states (`mixed`). `meets_limits`
+activates nothing.
 
 For a comparison run each case once in each variant, change which one goes first
 from case to case, and give every run its own `session_id`. A retry is another
