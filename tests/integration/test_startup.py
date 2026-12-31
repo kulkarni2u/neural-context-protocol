@@ -22,8 +22,8 @@ from ncp.stores.base import NCPStoreUnavailableError
 from ncp.stores.migrations import MigrationRunner
 from ncp.stores.pgvector import PGVECTOR_SCHEMA_TEMPLATE, PgvectorStore, calibration_lock_key
 from ncp.stores.pgvector_async import AsyncPgvectorStore
-from conftest import DSN as SERVER
-from conftest import LIVE, LIVE_REASON
+from integration_live import DSN as SERVER
+from integration_live import LIVE, LIVE_REASON
 
 DSN = SERVER or ""
 live = pytest.mark.skipif(not LIVE, reason=LIVE_REASON)
