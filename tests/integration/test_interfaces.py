@@ -32,11 +32,9 @@ from ncp.principals import AuthorizationError, hash_token
 from ncp.stores.factory import create_store
 from ncp.types import TaskRecord
 
+from integration_live import DSN, REDIS_URL
 from test_reads import _store
 from test_visibility import PIPE, _bind, _merge
-
-# Not imported from conftest: tests/consistency has one of that name too.
-DSN, REDIS_URL = os.getenv("NCP_PGVECTOR_DSN"), os.getenv("NCP_REDIS_URL")
 
 ASK = {"agent_id": "alice", "role": "engineer", "task": "partitions", "slot": "s1", "intent": "size_topic",
        "pipeline_id": PIPE}

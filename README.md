@@ -715,9 +715,10 @@ ncp_skill            — opt-in (`[skill_cache].enabled`): read a user-registere
 ncp_task             — opt-in task ledger: create / claim / heartbeat / release / complete / cancel / get / list
 ncp_overview         — ranked, token-bounded summary across active pipelines (read-only)
 ncp_ontology_*       — opt-in domain graph: capabilities / query / explain / assert / revoke / evidence
+ncp_lifecycle        — opt-in (`[lifecycle].enabled`): verified repository facts across harnesses, with receipts
 ```
 
-The `[tools] profile` setting picks the advertised surface: `minimal` (`ncp_get_context` and `ncp_write_memory` only; also available per connection with `?profile=minimal`), `core` (5 per-turn lifecycle tools), `standard` (the default: core plus `ncp_record_outcome`, the decision tools and `ncp_wait_whispers`) or `full` (everything). `ncp_overview`, `ncp_remember`, `ncp_recall`, `ncp_improve`, `ncp_task` and the memo tools require `profile = "full"` (`ncp_task` also needs `[tasks].enabled = true`); the six `ncp_ontology_*` tools need `[ontology].enabled = true` and a non-`core` profile. The `ncp_knowledge_*` tools need `[knowledge].enabled = true` and the `standard` or `full` profile; that setting also limits the other tools to [protected reads](./docs/integration/README.md). `ncp_knowledge_changes` needs [`[knowledge.changes]`](./docs/integration/changes.md) as well. `ncp_intelligence_report` needs [`[intelligence].enabled = true`](./docs/intelligence/README.md) and the `standard` or `full` profile. See [the ontology guide](./docs/NCP_ONTOLOGY.md).
+The `[tools] profile` setting picks the advertised surface: `minimal` (`ncp_get_context` and `ncp_write_memory` only; also available per connection with `?profile=minimal`), `core` (5 per-turn lifecycle tools), `standard` (the default: core plus `ncp_record_outcome`, the decision tools and `ncp_wait_whispers`) or `full` (everything). `ncp_overview`, `ncp_remember`, `ncp_recall`, `ncp_improve`, `ncp_task` and the memo tools require `profile = "full"` (`ncp_task` also needs `[tasks].enabled = true`); the six `ncp_ontology_*` tools need `[ontology].enabled = true` and a non-`core` profile. The `ncp_knowledge_*` tools need `[knowledge].enabled = true` and the `standard` or `full` profile; that setting also limits the other tools to [protected reads](./docs/integration/README.md). `ncp_knowledge_changes` needs [`[knowledge.changes]`](./docs/integration/changes.md) as well. `ncp_intelligence_report` needs [`[intelligence].enabled = true`](./docs/intelligence/README.md) and the `standard` or `full` profile, and `ncp_lifecycle` needs [`[lifecycle].enabled = true`](./docs/lifecycle/README.md) and the same profiles. See [the ontology guide](./docs/NCP_ONTOLOGY.md).
 
 The core agent-to-agent protocol is still: read context, publish memory, signal peers, and record outcomes. The memory facade (`ncp_remember` / `ncp_recall` / `ncp_improve`) is an ergonomic layer over the same trust-aware chunks and graph edges.
 
@@ -974,6 +975,7 @@ python3 examples/01_quickstart.py
 python3 examples/02_multi_agent.py
 python3 examples/03_langgraph/pipeline.py   # requires: pip install langgraph
 python3 examples/12_decision_loop.py        # typed decision contract, no framework
+python3 examples/15_lifecycle/demo.py       # a verified fact goes from a Python to a Node.js harness (offline)
 python3 examples/14_async_tools.py          # ledger tasks as Claude async tool calls (offline; --live for the API)
 ```
 

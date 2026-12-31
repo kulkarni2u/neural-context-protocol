@@ -7,9 +7,7 @@ are live and skipped unless the variables in ``LIVE_REASON`` are set.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import partial
@@ -28,15 +26,10 @@ from ncp.principals import CAP_VERIFY, Principal
 from ncp.stores.sqlite import SQLiteStore
 from ncp.types import ChunkEdge, SubconsciousChunk
 
+from integration_live import DSN, LIVE, LIVE_REASON, REDIS_URL
+
 TEAM = "team"
 PIPE = "pipe"
-DSN = os.getenv("NCP_PGVECTOR_DSN")
-REDIS_URL = os.getenv("NCP_REDIS_URL")
-LIVE_REASON = "set NCP_RUN_PGVECTOR_INTEGRATION=1, NCP_PGVECTOR_DSN and NCP_REDIS_URL to run live pgvector tests"
-LIVE = (
-    os.getenv("NCP_RUN_PGVECTOR_INTEGRATION") == "1" and bool(DSN) and bool(REDIS_URL)
-    and importlib.util.find_spec("psycopg") is not None and importlib.util.find_spec("redis") is not None
-)
 
 
 @pytest.fixture(params=["sqlite", "pgvector-sync", "pgvector-async"])

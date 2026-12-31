@@ -18,9 +18,7 @@ from ncp.consistency import FileWitness
 from ncp.stores.base import BaseStore
 from ncp.stores.sqlite import SQLiteStore
 
-
-# Not imported from conftest: tests/consistency has one of that name too.
-DSN = os.getenv("NCP_PGVECTOR_DSN")
+from integration_live import DSN
 
 
 def reopen(d: Any) -> Any:

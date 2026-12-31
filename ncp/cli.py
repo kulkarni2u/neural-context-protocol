@@ -3872,6 +3872,27 @@ def doctor_command(cwd: Path, host: str, port: int, json_output: bool) -> None:
         raise SystemExit(1)
 
 
+class _LifecycleGroup(click.Group):
+    """The commands of ``ncp.lifecycle.cli``, imported when they are asked for: they need all of protected reads."""
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        return self._commands().list_commands(ctx)
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        return self._commands().get_command(ctx, cmd_name)
+
+    @staticmethod
+    def _commands() -> click.Group:
+        from ncp.lifecycle.cli import lifecycle_group
+
+        return lifecycle_group
+
+
+@main.group("lifecycle", cls=_LifecycleGroup)
+def lifecycle_group() -> None:
+    """Repository memory across harnesses (experimental, opt-in with [lifecycle])."""
+
+
 @main.group("knowledge")
 def knowledge_group() -> None:
     """Report on protected knowledge (experimental, opt-in with [knowledge])."""

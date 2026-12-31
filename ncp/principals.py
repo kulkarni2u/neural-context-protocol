@@ -115,6 +115,8 @@ LOOKUP_SCOPED_TOOLS = frozenset({
     "ncp_overview", "ncp_get_decision", "ncp_explain_chunk",
     # Static server metadata: no pipeline data, nothing to scope.
     "ncp_ontology_capabilities",
+    # Checks the authenticated principal against the pipeline of its task, on every event.
+    "ncp_lifecycle",
 })
 
 _TASK_ID_ACTIONS = frozenset({"heartbeat", "release", "complete", "cancel", "get"})

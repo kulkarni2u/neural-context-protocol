@@ -49,6 +49,29 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- Experimental, off by default: `[lifecycle]` and `ncp.lifecycle`, a versioned contract
+  between NCP and a harness. Five events (`on_task_start`, `before_model_call`,
+  `after_model_call`, `on_task_complete`, `on_repository_change`) with a published JSON
+  Schema, examples and stable error codes. One project, its store and a ledger are bound
+  to one repository; requests can be repeated; delivered, used and verified items are
+  reported separately, against a receipt. The ledger is a file of its own that holds no
+  text of a prompt or a finding, and the store has no migration.
+  `docs/lifecycle/README.md` is the contract.
+- Repository memory behind that contract. A task gets the facts of its repository that a
+  reviewer has verified, that match its paths, symbols or words, and whose files are the
+  same in its revision; and its own earlier notes. A finding of a task stays private, and
+  a reviewer publishes a statement of its own (`ncp lifecycle review`). A changed file
+  withholds what rests on it. Hosts: `ncp.lifecycle.RepositoryMemory` for Python,
+  `ncp.run` and `ncp.stream` through it, `ncp lifecycle serve --stdio` for any language,
+  and the MCP tool `ncp_lifecycle` with manual delivery. `ncp lifecycle setup` binds a
+  repository, `status` says what is wrong. Quickstart: `docs/lifecycle/quickstart.md`;
+  Python and Node.js hosts: `examples/15_lifecycle/`.
+- `python -m ncp.lifecycle.conformance` tests any harness by what it sends to its (fake)
+  provider: recall, unrelated and withdrawn items, copies, delivery reports, endings,
+  retries, and the same tasks with the lifecycle off. The Python and Node.js examples
+  have the same transcripts, on SQLite and on pgvector. Support matrix,
+  troubleshooting and rollback: `docs/lifecycle/operations.md`.
+- `NCPResponse.receipt`: the receipt of such a call, otherwise None.
 - `ncp_get_context` takes `query_text`: what to retrieve for, in plain words, as
   `ncp.get_context` in Python already does. Without it the search is for `task` and
   `slot` as before. These cannot contain spaces and match as exact phrases only, so a

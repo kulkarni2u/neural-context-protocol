@@ -1008,6 +1008,15 @@ tool `ncp_intelligence_report` (`standard` and `full` profile, capability
 [Retrieval records and outcomes](./intelligence/README.md) for the contract.
 Disabled (the default), or in a request without `trace`, nothing changes.
 
+### Repository memory across harnesses (opt-in, experimental)
+
+With `[lifecycle] enabled = true`, the `standard` and `full` profiles have
+`ncp_lifecycle`: one event of the repository memory contract, with `version`, `event`,
+`request_id` and `payload`. The answer has `status` and `result` or `error`. Who the
+caller is comes from the connection. Delivery over MCP is always reported as `manual`.
+See [Repository memory](./lifecycle/README.md). Disabled (the default), the tool does
+not exist.
+
 ### Ontology-aware context (opt-in)
 
 With `[ontology] enabled = true`, `ncp_get_context` may append a
