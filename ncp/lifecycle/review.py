@@ -24,7 +24,7 @@ from ncp.lifecycle import records
 from ncp.intelligence.records import Time, is_a_time
 from ncp.lifecycle.contract import Evidence, Paths, RepositoryId, Revision, Symbols, Token, _Shape
 from ncp.lifecycle.errors import LifecycleError
-from ncp.lifecycle.findings import add_detail, subject_of, verdicts_about
+from ncp.lifecycle.findings import add_detail, detail_of, has_detail, subject_of, verdicts_about
 from ncp.lifecycle.knowledge import GuardedKnowledge, dependencies, describe, refusals
 from ncp.lifecycle.matching import _last, terms
 from ncp.lifecycle.reading import APPLIES
@@ -168,6 +168,16 @@ class Review:
             if old is None:
                 raise ReviewRefused("there is no such fact to supersede")
         words, text = terms(entry.statement), records.text_digest(entry.statement)
+        subject = entry.subject
+        effective_at: str | float | None = entry.effective_at
+        # With verified_findings off as well: what was said about the old version is there when it is on again.
+        detailed = self._knowledge.findings is not None or (old is not None and has_detail(connection, old.item_id))
+        if old is not None:
+            known = detail_of(connection, old.item_id)
+            subject = subject or known.subject
+            if old.text_sha256 == text:  # the same fact, looked at again: it is not newer than it was
+                effective_at = effective_at or known.effective_at
+                distinct |= known.distinct
         alike = [f.item_id for f in facts if f.state == "live" and f.item_id not in distinct and f is not old
                  and _alike(entry, words, text, f)]
         if alike:
@@ -196,8 +206,8 @@ class Review:
             records.set_state(connection, [old.item_id], "replaced", replaced_by=item.item_id)
             records.decide(connection, old.item_id, "published", by=self._principal, result_id=item.item_id)
         records.add_item(connection, item)
-        if self._knowledge.findings is not None:
-            add_detail(connection, item.item_id, run_id=None, effective_at=entry.effective_at, subject=entry.subject,
+        if detailed:
+            add_detail(connection, item.item_id, run_id=None, effective_at=effective_at, subject=subject,
                        distinct=distinct)
         if about is not None:
             records.decide(connection, about.item_id, "published", by=self._principal, result_id=item.item_id,
@@ -207,7 +217,10 @@ class Review:
     def revalidate(self, item_id: str, *, revision: str, statement: str | None = None,
                    evidence: Sequence[Mapping[str, str]] | None = None, paths: Sequence[str] | None = None,
                    attest: bool = False) -> dict[str, Any]:
-        """Publish a fact again, verified at ``revision``. The old version is superseded."""
+        """Publish a fact again, verified at ``revision``. The old version is superseded.
+
+        What it is about stays. With the same words, so do the time since when it is so and what it is distinct from.
+        """
         fact = self._fact(item_id)
         files = {e["ref"].partition("::" if e["kind"] == "test" else "#")[0] for e in fact.evidence}
         own = [path for path in fact.paths if path not in files] or list(fact.paths)

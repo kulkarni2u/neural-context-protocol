@@ -45,6 +45,9 @@ if TYPE_CHECKING:
 # How far a finding is followed to what it was made from. One that goes further is uncertain.
 MAX_STEPS = 8
 MAX_ANCESTORS = 64
+# What ``finding.v1`` has room for. Nobody can check a finding with more sources; of the claims against it these are named.
+MAX_SOURCES = 200
+MAX_CONFLICTS = 100
 # Ids in one receipt.
 MAX_OFFERS = 5
 # From here on two statements about the same code are one sentence with something else in it.
@@ -141,23 +144,44 @@ def read_ground(connection: sqlite3.Connection) -> Ground:
                   {k: tuple(v) for k, v in verdicts.items()}, records.changes(connection))
 
 
-def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | None, effective_at: str | None,
+def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | None, effective_at: str | float | None,
                subject: str | None, distinct: Iterable[str] = ()) -> None:
-    connection.execute("INSERT OR IGNORE INTO finding_details VALUES (?,?,?,?,?)", (
-        item_id, run_id, time.time() if effective_at is None else datetime.fromisoformat(effective_at).timestamp(),
-        subject, dumps(sorted(distinct))))
+    if effective_at is None:
+        effective_at = time.time()
+    elif isinstance(effective_at, str):
+        effective_at = datetime.fromisoformat(effective_at).timestamp()
+    connection.execute("INSERT OR IGNORE INTO finding_details VALUES (?,?,?,?,?)",
+                       (item_id, run_id, effective_at, subject, dumps(sorted(distinct))))
     if run_id is not None:
         connection.execute("INSERT OR IGNORE INTO finding_runs VALUES (?,?)", (item_id, run_id))
 
 
 def forget_run(connection: sqlite3.Connection, item_id: str) -> None:
     """Somebody recorded it who is not known as a run, so nobody can say any more who is independent of it."""
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='finding_details'").fetchone() is not None:
+    if _has_tables(connection):
         connection.execute("UPDATE finding_details SET run_id=NULL WHERE item_id=?", (item_id,))
 
 
+def _has_tables(connection: sqlite3.Connection) -> bool:
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE name='finding_details'").fetchone() is not None
+
+
 def has_detail(connection: sqlite3.Connection, item_id: str) -> bool:
-    return connection.execute("SELECT 1 FROM finding_details WHERE item_id=?", (item_id,)).fetchone() is not None
+    return _has_tables(connection) and connection.execute(
+        "SELECT 1 FROM finding_details WHERE item_id=?", (item_id,)).fetchone() is not None
+
+
+def detail_of(connection: sqlite3.Connection, item_id: str) -> Detail:
+    """What is known about a fact, for its next version. ``distinct`` also has those that name this one."""
+    created_at = connection.execute("SELECT created_at FROM items WHERE item_id=?", (item_id,)).fetchone()[0]
+    if not _has_tables(connection):
+        return Detail(None, created_at)
+    row = connection.execute("SELECT * FROM finding_details WHERE item_id=?", (item_id,)).fetchone()
+    others = {other["item_id"] for other in connection.execute("SELECT item_id, distinct_json FROM finding_details")
+              if item_id in json.loads(other["distinct_json"])}
+    if row is None:
+        return Detail(None, created_at, distinct=frozenset(others))
+    return Detail(row["run_id"], row["effective_at"], row["subject"], frozenset({*json.loads(row["distinct_json"]), *others}))
 
 
 def subject_of(connection: sqlite3.Connection, item_id: str) -> str | None:
@@ -185,6 +209,9 @@ class Look:
     _seen: dict[str, VisibleRecord | None] = field(default_factory=dict)
     _lineages: dict[str, Lineage] = field(default_factory=dict)
     _holding: dict[str, str | None] | None = None
+    # The contradictions that the store has links for.
+    _named: dict[str, set[str]] = field(default_factory=dict)
+    _against: dict[tuple[str, str], list[tuple[Item, Status]]] = field(default_factory=dict)
 
     # -- what may be read --------------------------------------------------
 
@@ -217,8 +244,10 @@ class Look:
         if item.kind == "fact":
             return item.state != "revoked"
         decided = self.ground.decided.get(item.item_id, frozenset())
+        # Saying it once more does not undo that somebody turned it down.
         return self.ground.details[item.item_id].run_id is not None and item.state != "revoked" and (
-            bool(decided & {"queued", "published"}) or (item.state == "replaced" and "withdrawn" in decided))
+            "published" in decided or ("rejected" not in decided and (
+                "queued" in decided or (item.state == "replaced" and "withdrawn" in decided))))
 
     def available(self, item_id: str) -> Item | None:
         """The item, unless it is absent for this reader. Why is not said, here or to anybody."""
@@ -293,7 +322,7 @@ class Look:
             return "expired"
         if own == "stale" or others & {"stale", "replaced"} or lineage.stale or (record is not None and record.stale):
             return "stale"
-        unproven = own is not None or bool(others - {None}) or lineage.broken
+        unproven = own is not None or bool(others - {None}) or lineage.broken or len(self.sources(item)) > MAX_SOURCES
         return "uncertain" if unproven or self.ground.details[item.item_id].effective_at > self.now else "current"
 
     def state(self, item: Item) -> State:
@@ -309,48 +338,86 @@ class Look:
 
     def _disputed(self, item: Item) -> State:
         """Whether something speaks against an item that holds otherwise."""
-        rivals = self._rivals(item)
-        # A fact that another fact contradicts decides nothing.
-        stronger = sorted(rival.item_id for rival in rivals if self._settles(rival, item) and not any(
-            other.kind == "fact" for other in self._rivals(rival)))
-        if stronger:
+        if stronger := self._stronger(item):
             return State("superseded", stronger[0])
-        competing = tuple(sorted(rival.item_id for rival in rivals if not self._settles(item, rival)))
-        rejected = "rejected" in self.ground.decided.get(item.item_id, ()) or any(
+        rivals = self._rivals(item, "finding")
+        self._load_named(rivals)
+        competing = {rival.item_id for rival in rivals + self._rivals(item, "fact")
+                     if not self._settles(item, rival) and not self._stronger(rival)}
+        confirmed = self._confirmed(item)
+        # A decision that nobody can rely on now has not been taken back either: what it had settled does not return.
+        waiting = {fact.item_id for fact, status in self._contradicting(item, "fact")
+                   if status in ("stale", "expired") and self._settles(fact, item) and not any(
+                       self.ground.details[other.item_id].effective_at >= self.ground.details[fact.item_id].effective_at
+                       for other in confirmed)}
+        rejected = not confirmed and ("rejected" in self.ground.decided.get(item.item_id, ()) or any(
             verdict.decision == "rejected" and self.stands(verdict, item)
-            for verdict in self.ground.verdicts.get(item.item_id, ()))
-        return State("unresolved" if competing or rejected else "current", conflicts=competing)
+            for verdict in self.ground.verdicts.get(item.item_id, ())))
+        return State("unresolved" if competing or rejected else "uncertain" if waiting else "current",
+                     conflicts=tuple(sorted(competing | waiting)))
 
-    def _rivals(self, item: Item) -> list[Item]:
+    def _stronger(self, item: Item) -> list[str]:
+        """The facts that have settled it. A fact that another fact contradicts decides nothing."""
+        if item.kind == "fact":
+            return []
+        return sorted(fact.item_id for fact in self._rivals(item, "fact")
+                      if self._settles(fact, item) and not self._rivals(fact, "fact"))
+
+    def _confirmed(self, item: Item) -> list[Item]:
+        """The facts in force with which a reviewer has said the same. No run overrules that for the others."""
+        return [fact for fact in self.ground.items.values()
+                if fact.kind == "fact" and fact.state == "live" and (
+                    fact.text_sha256 == item.text_sha256 or fact.item_id in self.ground.published.get(item.item_id, ()))
+                and self.available(fact.item_id) is not None and self.standing(fact) == "current"]
+
+    def _rivals(self, item: Item, kind: str) -> list[Item]:
         """The claims this reader may see that say something else about the same, and are not known to be over.
 
         One that cannot be checked in this revision counts: nobody has shown that it is wrong.
         """
+        return [other for other, status in self._contradicting(item, kind) if status in ("current", "uncertain")]
+
+    def _contradicting(self, item: Item, kind: str) -> list[tuple[Item, Status]]:
+        """The same with those that do not hold any more, except what a reviewer or its author has ended."""
+        if (known := self._against.get((item.item_id, kind))) is not None:
+            return known
         mine, text = self.ground.details[item.item_id], self.text(item)
         assert text is not None
         about = {}
         for other in self.ground.items.values():
             detail = self.ground.details[other.item_id]
             same_subject = mine.subject is not None and detail.subject == mine.subject
-            if other.item_id != item.item_id and other.state == "live" and self.offered(other) and (
+            in_force = other.state == "live" or (kind == "fact" and other.state == "stale")
+            if other.kind == kind and other.item_id != item.item_id and in_force and self.offered(other) and (
                     same_subject or any_touches(item.paths, other.paths) or set(item.symbols) & set(other.symbols)
             ) and not (other.item_id in mine.distinct or item.item_id in detail.distinct):
                 about[other.item_id] = (other, same_subject)
-        named = self._named_contradictions(item)
-        self.load([other for other, _ in about.values()])
-        found = []
-        for other, same_subject in about.values():
-            theirs = self.text(other)
-            if theirs is not None and (other.item_id in named or contradicts(text, theirs, same_subject=same_subject)) and (
-                    self.available(other.item_id) is not None and self.standing(other) in ("current", "uncertain")
-                    and self.ground.details[other.item_id].effective_at <= self.now):
-                found.append(other)
+        found: list[tuple[Item, Status]] = []
+        if about:
+            self._load_named([item])
+            named = self._named[item.item_id]
+            self.load([other for other, _ in about.values()])
+            for other, same_subject in about.values():
+                theirs = self.text(other)
+                if theirs is not None and (
+                        other.item_id in named or contradicts(text, theirs, same_subject=same_subject)) and (
+                        self.available(other.item_id) is not None
+                        and self.ground.details[other.item_id].effective_at <= self.now):
+                    found.append((other, self.standing(other)))
+        self._against[item.item_id, kind] = found
         return found
 
-    def _named_contradictions(self, item: Item) -> set[str]:
+    def _load_named(self, items: Iterable[Item]) -> None:
+        """Ask the store about all of these at once."""
+        item_ids = [item.item_id for item in items if item.item_id not in self._named]
+        if not item_ids:
+            return
+        self._named.update({item_id: set() for item_id in item_ids})
         guard = self.knowledge._guard(self.task.principal, self.task.pipeline_id)
-        edges = guard.own_store.get_chunk_edges([item.item_id], edge_types=["contradicts"], direction="both", limit=None)
-        return {end for edge in edges for end in (edge.src_chunk_id, edge.dst_chunk_id)}
+        for edge in guard.own_store.get_chunk_edges(item_ids, edge_types=["contradicts"], direction="both", limit=None):
+            for one, other in ((edge.src_chunk_id, edge.dst_chunk_id), (edge.dst_chunk_id, edge.src_chunk_id)):
+                if one in self._named:
+                    self._named[one].add(other)
 
     def _settles(self, strong: Item, weak: Item) -> bool:
         """Whether ``strong`` decides about ``weak``. Being newer, or said more often, does not."""
@@ -444,9 +511,12 @@ def contradicts(one: str, other: str, *, same_subject: bool) -> bool:
     model is asked, so this finds the plain cases. What it misses, a reviewer or
     the receiver can still reject.
     """
-    differ = not same_claim_shape(one, other) or 1 <= claim_value_substitutions(one, other) <= 2
-    return differ and (
-        same_subject or SequenceMatcher(None, one.casefold(), other.casefold()).ratio() >= _SAME_SENTENCE)
+    if not same_subject:
+        alike = SequenceMatcher(None, one.casefold(), other.casefold())
+        # The first two are never less than the third, and much faster.
+        if any(ratio() < _SAME_SENTENCE for ratio in (alike.real_quick_ratio, alike.quick_ratio, alike.ratio)):
+            return False
+    return not same_claim_shape(one, other) or 1 <= claim_value_substitutions(one, other) <= 2
 
 
 def _paths(evidence: Mapping[str, str]) -> list[str]:
@@ -498,14 +568,14 @@ class Findings:
                     "claim": look.text(item) if state.status in ("current", "unresolved") else None,
                     "subject": detail.subject,
                     "sources": [{"source_id": name, **{k: entry[k] for k in ("kind", "ref", "revision")}}
-                                for name, entry in look.sources(item).items()],
+                                for name, entry in list(look.sources(item).items())[:MAX_SOURCES]],
                     # Of a fact it is only said that it was reviewed: whose finding it was is private.
                     "origin_run_id": detail.run_id or f"review_{digest('review-of', item.item_id)[:16]}",
                     "verification_method": "review" if item.kind == "fact" else next(
                         (_METHODS[kind] for kind in _METHODS if any(e["kind"] == kind for e in item.evidence)), "none"),
                     "effective_at": _iso(detail.effective_at),
                     "valid_until": None if item.valid_until is None else _iso(item.valid_until),
-                    "superseded_by": state.superseded_by, "conflicts_with": list(state.conflicts),
+                    "superseded_by": state.superseded_by, "conflicts_with": list(state.conflicts[:MAX_CONFLICTS]),
                     "origins": look.origins(item),
                 },
             },

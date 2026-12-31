@@ -469,6 +469,180 @@ def test_two_facts_that_contradict_each_other_settle_nothing(repository: Reposit
     assert seen["status"] == "unresolved" and one in seen["conflicts_with"]
 
 
+def fact_500(repository: Repository, **changes: Any) -> str:
+    """A reviewer says 500, and that it was so since the 10th of June."""
+    given = {"evidence": [{"kind": "file", "ref": CAPACITY}], "paths": [CAPACITY], "symbols": [], "subject": SUBJECT,
+             "effective_at": "2026-06-10T00:00:00Z", **changes}
+    return repository.publish(CLAIM_500, **given)
+
+
+@pytest.mark.parametrize("way", ["revalidate", "publish", "switched off"])
+def test_a_fact_that_is_verified_again_still_contradicts_what_it_did(
+        repository: Repository, story: Story, way: str) -> None:
+    fact = fact_500(repository)
+    # Only the subject says that both are about the same.
+    later = story.found("PAY-101", "r1", claim("Expect 250 readers.", effective_at="2026-07-01T00:00:00Z"))
+    assert look(story, later)["conflicts_with"] == [fact]
+    if way == "switched off":
+        reconfigure(repository, "verified_findings = true", "verified_findings = false")
+    repository.change(REV_1, REV_2, ["docs/unrelated.md"])
+    if way == "publish":
+        repository.change(REV_1, REV_2, [CAPACITY])
+        [waiting] = [c["candidate_id"] for c in repository.review().waiting() if c["item_id"] == fact]
+        after = repository.publish(CLAIM_500, revision=REV_2, evidence=[{"kind": "file", "ref": CAPACITY}],
+                                   paths=[CAPACITY], symbols=[], candidate_id=waiting)
+    else:
+        after = repository.review().revalidate(fact, revision=REV_2, attest=True)["item_id"]
+    if way == "switched off":
+        reconfigure(repository, "verified_findings = false", "verified_findings = true")
+        story.begin("PAY-300", "r10")
+    seen = look(story, later, revision=REV_2)
+    assert after != fact and (seen["status"], seen["conflicts_with"]) == ("unresolved", [after])
+    told = look(story, after, revision=REV_2)
+    assert (told["subject"], told["effective_at"]) == (SUBJECT, "2026-06-10T00:00:00.000000Z")
+
+
+def test_facts_that_are_distinct_stay_so_in_every_version(repository: Repository, story: Story) -> None:
+    one = fact_500(repository)
+    given = {"evidence": [{"kind": "file", "ref": TOPICS}], "paths": [TOPICS, CAPACITY], "symbols": [], "subject": SUBJECT}
+    two = repository.publish(CLAIM_250, distinct_from=[one], **given)
+    assert [look(story, item)["status"] for item in (one, two)] == ["current", "current"]
+    repository.change(REV_1, REV_2, ["docs/unrelated.md"])
+    review = repository.review()
+    one = review.revalidate(one, revision=REV_2, attest=True)["item_id"]  # it is the other one that names it
+    two = review.revalidate(two, revision=REV_2, attest=True)["item_id"]
+    assert [look(story, item, revision=REV_2)["status"] for item in (one, two)] == ["current", "current"]
+
+
+@pytest.mark.parametrize("event", ["changed", "source withdrawn", "expired"])
+def test_what_was_settled_does_not_come_back_by_itself(repository: Repository, story: Story, event: str) -> None:
+    settled = story.found("PAY-101", "r1", claim())
+    accept(story, settled)
+    parent = story.found("PAY-102", "r2", finding())
+    accept(story, parent, "v2")
+    child = derived(story, parent)
+    [candidate] = [c["candidate_id"] for c in repository.review().waiting() if c["item_id"] == child]
+    fact = fact_500(repository, candidate_id=candidate)
+    story.begin(*READER)
+    assert look(story, settled)["superseded_by"] == fact
+    if event == "changed":
+        repository.change(REV_1, REV_2, [CAPACITY])
+    elif event == "source withdrawn":
+        assert repository.review().revoke(parent) == [fact]
+    else:
+        with sqlite3.connect(repository.ledger.path) as connection:
+            connection.execute("UPDATE items SET valid_until=1 WHERE item_id=?", (fact,))
+    for revision in (REV_1, REV_2) if event == "changed" else (REV_1,):
+        seen = look(story, settled, revision=revision)
+        assert (seen["status"], seen["claim"], seen["usable"]) == ("uncertain", None, False)
+        assert seen["conflicts_with"] == [fact]
+    # What took effect after it was never settled by it.
+    after = story.found("PAY-104", "r4", claim("The events topic has 252 partitions.", effective_at="2026-07-01T00:00:00Z"))
+    repository.review().revoke(settled)
+    assert look(story, after)["status"] == "current"
+
+
+def test_a_reviewer_ends_what_a_waiting_fact_holds_back(make: Callable[..., Repository]) -> None:
+    for way in ("revoke", "publish"):
+        repository = make(way)
+        story = Story(repository)
+        story.begin(*READER)
+        item = story.found("PAY-101", "r1", claim())
+        fact = fact_500(repository)
+        repository.change(REV_1, REV_2, [CAPACITY])
+        assert look(story, item)["status"] == "uncertain"
+        if way == "revoke":
+            repository.review().revoke(fact)
+        else:
+            publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+        seen = look(story, item)
+        assert (seen["status"], seen["conflicts_with"]) == ("current", [])
+
+
+def test_a_fact_of_other_files_settles_nothing_and_releases_nothing(tmp_path: Path) -> None:
+    checkout = Checkout(tmp_path / "payments")
+    one = checkout.commit(topics="250", capacity="500")
+    two = checkout.commit(capacity="500, for now")
+    repository = Repository(checkout.root, extra=SHARING)
+    evidence = [{"kind": "file", "ref": "topics", "revision": one}]
+    told = repository.ok("on_task_start", start("PAY-101", run_id="r1", revision=one))
+    item = repository.ok("on_task_complete", {"task_handle": told["task_handle"], "outcome": "success", "findings": [
+        claim(path="topics", evidence=evidence)]})["findings"][0]["item_id"]
+    fact = fact_500(repository, revision=one, evidence=[{"kind": "file", "ref": "capacity"}], paths=["capacity"])
+    story = Story(repository)
+    told = repository.ok("on_task_start", start(READER[0], run_id=READER[1], revision=one), principal="harness-b")
+    story.handles[READER] = told["task_handle"]
+    assert look(story, item, revision=one)["superseded_by"] == fact
+    seen = look(story, item, revision=two)  # nobody has reported anything: git knows
+    assert (seen["status"], seen["superseded_by"], seen["conflicts_with"]) == ("uncertain", None, [fact])
+
+
+def test_the_side_that_a_reviewer_took_is_not_disputed_by_the_other(repository: Repository, story: Story) -> None:
+    lost = story.found("PAY-101", "r1", claim())
+    won = story.found("PAY-103", "r3", claim(CLAIM_500, path=CAPACITY, effective_at="2026-06-05T00:00:00Z"))
+    assert look(story, won)["conflicts_with"] == [lost]
+    fact = fact_500(repository)
+    assert (look(story, lost)["status"], look(story, lost)["superseded_by"]) == ("superseded", fact)
+    seen = look(story, won)
+    assert (seen["status"], seen["conflicts_with"]) == ("current", [])
+    accept(story, won)
+    assert look(story, won)["usable"] is True
+
+
+def test_a_reviewer_overrules_a_rejection(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item, decision="rejected")
+    story.begin("PAY-300", "r10")
+    fact = publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+    for about in (item, fact):
+        seen = look(story, about, task=("PAY-300", "r10"))
+        assert (seen["status"], seen["conflicts_with"]) == ("current", [])
+    seen = look(story, item)  # the run that rejected it does not get to use it, and may not have changed its mind
+    assert (seen["status"], seen["usable"], seen["verified"]) == ("current", False, "rejected")
+
+
+def test_what_was_turned_down_is_not_there_because_it_is_said_again(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    review = repository.review()
+    [candidate] = [c["candidate_id"] for c in review.waiting()]
+    review.reject(candidate)
+    assert story.found("PAY-101", "r2", claim()) == item
+    assert code(ask(story, item)) == "finding_unavailable"
+    publish_from(repository, item, CLAIM_250, paths=[TOPICS])  # the reviewer may think again
+    assert look(story, item)["status"] == "current"
+    assert story.found("PAY-101", "r3", claim()) == item
+    for waiting in review.waiting():  # a repetition of what is published is turned down, not the finding
+        review.reject(waiting["candidate_id"])
+    assert look(story, item)["status"] == "current"
+
+
+def test_an_answer_stays_within_what_the_record_has_room_for(
+        repository: Repository, story: Story, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    for n in range(3):
+        story.found(f"PAY-{110 + n}", f"r{n}", claim(f"The events topic has {500 + n} partitions."))
+    monkeypatch.setattr("ncp.lifecycle.findings.MAX_CONFLICTS", 2)
+    seen = look(story, item)
+    assert seen["status"] == "unresolved" and len(seen["conflicts_with"]) == 2
+    monkeypatch.setattr("ncp.lifecycle.findings.MAX_SOURCES", 0)
+    seen = look(story, item)
+    assert (seen["status"], seen["sources"]) == ("uncertain", [])
+
+
+def test_a_verification_that_a_reviewer_overtakes_is_not_kept(
+        repository: Repository, story: Story, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    record = story.record(result(ask(story, item))["finding"], "v1")
+
+    def meanwhile(*args: Any) -> bool:
+        repository.review().revoke(item)
+        return True
+
+    monkeypatch.setattr("ncp.lifecycle.findings._fits", meanwhile)
+    assert code(story.verify("say", "", record)) == "finding_unavailable"
+    assert rows(repository, "SELECT * FROM verifications") == []
+
+
 @pytest.mark.parametrize("one, other, same_subject, expected", [
     (CLAIM_250, CLAIM_500, True, True),
     (CLAIM_250, CLAIM_500, False, True),
@@ -748,7 +922,10 @@ def test_a_receipt_names_findings_and_never_shows_them(repository: Repository, s
 # -- the hosts ------------------------------------------------------------
 
 
-def test_the_sdk_goes_the_whole_way(repository: Repository) -> None:
+def test_the_sdk_goes_the_whole_way(repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Time goes on between a verification and its repetition.
+    seconds = iter(range(60))
+    monkeypatch.setattr("ncp.lifecycle.sdk._now", lambda: f"2026-12-30T10:00:{next(seconds):02}Z")
     a = RepositoryMemory.open(repository.root, principal="harness-a", host="a")
     b = RepositoryMemory.open(repository.root, principal="harness-b", host="b")
     with a.task(repo="payments", revision=REV_1, task_id="PAY-101", run_id="r1") as task:
@@ -761,7 +938,9 @@ def test_the_sdk_goes_the_whole_way(repository: Repository) -> None:
         assert (seen["finding"]["payload"]["claim"], seen["usable"]) == (CLAIM_250, False)
         told = [task.verify(seen["finding"], "accepted", reason="source_read", evidence_refs=["c1"], record_id="v1")
                 for _ in range(2)]
-        assert told[0]["status"] == "accepted" and task.resolve(found["item_id"])["usable"] is True
+        told += [task.verify(seen["finding"], "accepted", reason="source_read", evidence_refs=["c1"])]
+        assert [answer["status"] for answer in told] == ["accepted", "duplicate", "duplicate"]
+        assert task.resolve(found["item_id"])["usable"] is True
         with pytest.raises(LifecycleError, match="finding_unavailable"):
             task.resolve("find_none")
 

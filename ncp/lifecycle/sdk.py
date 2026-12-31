@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -84,6 +85,8 @@ class TaskSession:
                        "host": {"name": memory.host, "capabilities": {"modify_input": True, "report_delivery": True}},
                        **({} if run_id is None else {"run_id": run_id})}
         self._findings: list[dict[str, Any]] = []
+        # record_id -> when it was first sent. The same record has to have the same time.
+        self._said_at: dict[str, str] = {}
         # None before the task was entered, and if memory was out then.
         self.started: dict[str, Any] | None = None
         # The answer to on_task_complete, with the id of each finding.
@@ -146,19 +149,18 @@ class TaskSession:
 
         ``evidence_refs`` name what was run or read. ``checked_at`` is the commit at which its sources were looked
         at (default: ``revision``, or that of the task). Pass the ``revision`` that was given to :meth:`resolve`.
-        To send it again after a lost answer, pass the same ``record_id``.
+        To send it again after a lost answer, pass the same ``record_id``; in another process, none.
         """
-        from datetime import datetime, timezone
-
         scope, started = self._scope(), self.started or {}
         checked = [{"source_id": source["source_id"], "revision": checked_at or revision or self._start["revision"]}
                    for source in finding["payload"]["sources"]]
+        record_id = record_id or f"ver-{uuid4().hex}"
         return self._memory.send("verify_finding", {
             "task_handle": self._handle(), **({} if revision is None else {"revision": revision}), "record": {
-            "kind": "verification", "schema_version": 1, "record_id": record_id or f"ver-{uuid4().hex}",
+            "kind": "verification", "schema_version": 1, "record_id": record_id,
             "workspace_id": scope["workspace_id"], "project_id": scope["project_id"],
             "pipeline_id": started["pipeline_id"], "task_id": self._start["task_id"], "run_id": started["run_id"],
-            "occurred_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "occurred_at": self._said_at.setdefault(record_id, _now()),
             "payload": {"finding_id": finding["record_id"], "decision": decision, "checked_revisions": checked,
                         "verifier_run_id": started["run_id"], "evidence_refs": list(evidence_refs), "reason": reason}}})
 
@@ -305,3 +307,7 @@ def _usage(response: object) -> dict[str, Any]:
     return {"source": "measured" if response.cost_source == "measured" else "estimated", "model": response.model,
             "input_tokens": response.input_tokens, "output_tokens": response.output_tokens,
             "cache_read_tokens": response.cache_read_tokens}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -21,7 +21,7 @@ from ncp.experience import EXPERIMENTS, effective_settings
 from ncp.lifecycle import LifecycleService
 from ncp.lifecycle import migrate
 from ncp.stores.factory import create_store
-from ncp.types import SubconsciousChunk
+from ncp.types import SubconsciousChunk, TurnRecord
 
 DOCS = Path(__file__).parents[2] / "docs" / "lifecycle"
 
@@ -151,7 +151,7 @@ def test_without_the_table_nothing_changes(tmp_path: Path) -> None:
     assert files(root) == before
 
 
-@pytest.mark.parametrize("what", ["chunk", "sidecar", "intelligence", "table"])
+@pytest.mark.parametrize("what", ["chunk", "turn", "sidecar", "intelligence", "table"])
 def test_a_project_that_was_used_is_bound_and_stays_legacy(tmp_path: Path, what: str,
                                                            store_table: Callable[[], str]) -> None:
     root = project(tmp_path / "p", store_table() + ("[knowledge]\nenabled = false\n" if what == "table" else ""))
@@ -160,6 +160,9 @@ def test_a_project_that_was_used_is_bound_and_stays_legacy(tmp_path: Path, what:
         create_store(config).write(SubconsciousChunk(
             chunk_id="old", layer="semantic", content="It was here before.", src="tool_result", base_trust=0.5,
             written_by="somebody", pipeline_id="p"))
+    if what == "turn":
+        create_store(config).log_turn_record(TurnRecord(
+            agent_id="somebody", pipeline_id="p", task="t", slot="s", result="r", result_full="r"))
     if what == "intelligence":
         (root / ".ncp" / "intelligence.db").write_bytes(b"")
     if what == "sidecar":  # without its store mark: whoever made it knows why
@@ -308,6 +311,15 @@ def test_a_rollback_does_not_guess(tmp_path: Path) -> None:
     path = root / ".ncp" / "config.toml"
     run(root, "migrate", "--apply")
     path.write_text(path.read_text().replace('profile = "standard"', 'profile = "legacy"  # mine'))
+    text = path.read_text()
+    assert run(root, "migrate", "--rollback", code=2)["error"] == "refused" and path.read_text() == text
+
+
+def test_a_rollback_moves_no_setting_into_another_table(tmp_path: Path) -> None:
+    root = Repository(tmp_path / "payments").root
+    path = root / ".ncp" / "config.toml"
+    run(root, "migrate", "--apply")
+    path.write_text(path.read_text() + "experiments = []\n")  # without its header it would belong to [principals.*]
     text = path.read_text()
     assert run(root, "migrate", "--rollback", code=2)["error"] == "refused" and path.read_text() == text
 

@@ -38,7 +38,8 @@ with memory.task(repo="payments", revision=sha, task_id="PAY-204", run_id="r9") 
 ```
 
 A finding can be asked for if its task succeeded and it was proposed, which needs
-evidence and paths, and no reviewer has turned it down. It stays in the pipeline of its
+evidence and paths, and no reviewer has turned it down. Recording the same words again
+does not undo that; a reviewer publishing it does. It stays in the pipeline of its
 task. The reader has to be allowed to read **that** pipeline: nothing here widens an
 access rule.
 
@@ -120,7 +121,7 @@ of the reader: those of the author are not told. `occurred_at` is when NCP looke
 | `origin_run_id` | the run that found it. Of a published fact it is an opaque id: whose finding it was is private |
 | `verification_method` | how the origin knows: `test`, `source_read`, `commit`, `none`, or `review` for a fact |
 | `effective_at`, `valid_until` | since when it is so, and until when |
-| `superseded_by`, `conflicts_with` | ids, only of what this reader may see as well |
+| `superseded_by`, `conflicts_with` | ids, only of what this reader may see as well; at most 100 of them |
 | `origins` | `count` and `independence`: `single`, `shared` (several reports, one origin), `independent`, `unknown` |
 
 | `status` | |
@@ -130,7 +131,7 @@ of the reader: those of the author are not told. `occurred_at` is when NCP looke
 | `superseded` | Replaced by its author under the same `key`, or settled by a reviewer, who may also have replaced the fact that was published from it. |
 | `stale` | A file it rests on is different in this revision, or something it was made from is over. |
 | `expired` | It, or something it was made from, is past `valid_until`. |
-| `uncertain` | Nobody can tell: git does not know the revisions, the way to its evidence is too long or goes in a circle, or it is not in effect yet. |
+| `uncertain` | Nobody can tell: git does not know the revisions, the way to its evidence is too long or goes in a circle, it has more than 200 sources, or it is not in effect yet. Or a fact had settled it that does not hold now: `conflicts_with` names that fact. |
 
 ### `verification.v1`
 
@@ -141,11 +142,12 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 
 - `accepted` needs every source of the finding, at commits where its files are the same as
   at the origin and at the reader, and at least one `evidence_ref`.
-- To send it again, keep the `record_id` and the content: `duplicate`. The same run saying
+- To send it again, keep the `record_id` and the content, `occurred_at` included: `duplicate`. The same run saying
   the same about the same revisions under a new id is a `duplicate` as well.
 - It counts for its own run only. It is never an origin, does not raise a trust score, and
   publishes nothing. A `rejected` makes the finding `unresolved` for everybody until its
-  files change or a reviewer decides.
+  files change or a reviewer decides. A finding that a reviewer has published, and a fact,
+  are not disputed by a `rejected`: it counts for the run that said it.
 
 ## How it is decided
 
@@ -161,7 +163,16 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 - **Precedence** needs a decision with authority, for this repository, that took effect no
   earlier than the claim it settles: a published fact that no other fact contradicts.
   Being newer, or said more often, proves nothing. `ncp lifecycle review publish` has
-  `--subject` and `--effective-at` for this.
+  `--subject` and `--effective-at` for this. A claim that lost this way is no longer in the
+  way of one that agrees with the fact.
+- **What was settled does not return by itself.** If the fact waits to be verified again,
+  has expired, or rests on a file that is different in this revision, the claim it had
+  settled is `uncertain`. It ends when a reviewer verifies, replaces or revokes the fact,
+  or publishes the finding. A claim that took effect after the fact is not held back.
+- **Verified again.** A new version of a fact keeps the subject. With the same words it also
+  keeps `effective_at` and what it is distinct from, so `review revalidate` settles nothing
+  that the fact had not settled before. To say that it is so since a later time, publish it
+  with `--supersedes` and `--effective-at`.
 - **What it was made from.** `derived_from` may name items of a receipt, and findings that
   this run has accepted. If one of them is withdrawn, the finding is gone; if one is stale,
   replaced, expired or disputed, so is it. Followed for 8 steps and 64 items.
