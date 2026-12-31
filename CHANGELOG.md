@@ -49,6 +49,10 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- `ncp_get_context` takes `query_text`: what to retrieve for, in plain words, as
+  `ncp.get_context` in Python already does. Without it the search is for `task` and
+  `slot` as before. These cannot contain spaces and match as exact phrases only, so a
+  described task found hardly anything and got chunks by trust and age instead.
 - Experimental, off by default: `[intelligence]`. `ncp_get_context` with `trace`
   returns a `retrieval.v1` record of the selected chunks (id, revision, reason,
   estimated tokens; never text), keeps `required_ids` whole or answers

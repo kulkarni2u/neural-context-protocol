@@ -276,6 +276,7 @@ curl -s $BASE/mcp -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "params": {"name": "ncp_get_context", "arguments": {
     "agent_id": "executor", "role": "build",
     "task": "fix_payment_bug", "slot": "payment", "intent": "advance",
+    "query_text": "refund is booked twice when the payment is retried",
     "pipeline_id": "pipe_demo",
     "max_tokens": 840, "ctx_used": 0.4
   }}}'
@@ -300,6 +301,12 @@ The decoded result contains:
 
 Optional arguments:
 
+- `query_text` (string, at most 1000 characters) — what to retrieve for, in plain
+  words. It replaces `task` and `slot` in the search and is used for nothing else:
+  not stored, not shown in the context, and no reason for a larger budget. Without it NCP searches for `task` and
+  `slot`. Neither may contain spaces and each is matched as one exact phrase, so
+  `fix_payment_bug` finds only text with these three words in a row. When nothing
+  matches, the context is filled by trust and age.
 - `echo_ids` (boolean, default `true`) — `false` omits `pending_whisper_ids` and
   `retrieved_chunk_ids` from the response. `ncp_post_turn` then uses the ids the
   server holds for this session.

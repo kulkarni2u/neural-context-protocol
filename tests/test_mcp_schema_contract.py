@@ -36,6 +36,7 @@ EXPECTED_TOOL_CONTRACTS: dict[str, dict[str, list[str]]] = {
             "must_not",
             "owns",
             "pipeline_id",
+            "query_text",
             "recent",
             "response_max_tokens",
             "role",
