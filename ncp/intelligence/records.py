@@ -1,8 +1,10 @@
-"""``retrieval.v1`` and ``outcome.v1``: the shapes, and what makes a record valid.
+"""``retrieval.v1``, ``outcome.v1``, ``finding.v1`` and ``verification.v1``: the shapes, and what makes a record valid.
 
 A record names things and counts them. It has no field for text that somebody
-wrote: no excerpt, prompt, answer or note. Fields that are not known here are
-ignored and never kept, so a newer sender cannot put one in either.
+wrote: no excerpt, prompt, answer or note. The one exception is the claim of a
+finding, which NCP fills in for a reader it has authorized, at that moment.
+Fields that are not known here are ignored and never kept, so a newer sender
+cannot put one in either.
 """
 
 from __future__ import annotations
@@ -158,6 +160,101 @@ class Outcome(_Shape):
         return ids
 
 
+# -- finding --------------------------------------------------------------
+
+
+Sha = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+Time = Annotated[str, Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")]
+FindingStatus = Literal["current", "stale", "superseded", "expired", "uncertain", "unresolved"]
+# With one of these the claim is there. An unresolved one is shown so that both sides can be compared, not used.
+_WITH_CLAIM = ("current", "unresolved")
+
+
+def is_a_time(value: str | None) -> str | None:
+    if value is not None:
+        datetime.fromisoformat(value)
+    return value
+
+
+class FindingSource(_Shape):
+    """One thing the finding rests on, itself or through a finding or fact it was made from."""
+
+    # Names the source in this workspace and project, whatever its revision.
+    source_id: Id
+    kind: Literal["test", "file", "commit"]
+    ref: Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$")]
+    # The commit it was read at.
+    revision: Sha
+
+
+class Origins(_Shape):
+    """How many separate origins say this, among those the reader may see. Verifications are never one."""
+
+    count: Annotated[int, Field(ge=1, le=2**53 - 1)]
+    # ``shared``: several reports, one origin. ``unknown``: not every report could be followed to its evidence.
+    independence: Literal["single", "shared", "independent", "unknown"]
+
+
+class FindingState(_Shape):
+    """The state for this reader at ``occurred_at``. The envelope names the reader's task; ``record_id`` the finding."""
+
+    status: FindingStatus
+    # null unless the status is ``current`` or ``unresolved``.
+    claim: Annotated[str, Field(min_length=1, max_length=2000)] | None
+    subject: Id | None = None
+    sources: Annotated[tuple[FindingSource, ...], Field(max_length=200)]
+    origin_run_id: Id
+    # How the origin came to it. ``review``: a reviewer published it.
+    verification_method: Literal["test", "source_read", "commit", "review", "none"]
+    effective_at: Time | None = None
+    valid_until: Time | None = None
+    # Only what the reader may read as well.
+    superseded_by: Id | None = None
+    conflicts_with: Annotated[tuple[Id, ...], Field(max_length=100)] = ()
+    origins: Origins
+
+    _times = field_validator("effective_at", "valid_until")(is_a_time)
+
+    @model_validator(mode="after")
+    def _claim_fits_the_status(self) -> Self:
+        if (self.claim is not None) != (self.status in _WITH_CLAIM):
+            raise ValueError("claim does not fit the status")
+        if len({source.source_id for source in self.sources}) != len(self.sources):
+            raise ValueError("a source_id is repeated")
+        return self
+
+
+# -- verification ---------------------------------------------------------
+
+
+class CheckedRevision(_Shape):
+    source_id: Id
+    # The commit at which the verifier looked at the source.
+    revision: Sha
+
+
+class Verification(_Shape):
+    """What one run found when it checked a finding itself. It has no text: ``reason`` is a code."""
+
+    finding_id: Id
+    decision: Literal["accepted", "rejected", "unresolved"]
+    checked_revisions: Annotated[tuple[CheckedRevision, ...], Field(max_length=200)]
+    verifier_run_id: Id
+    # Opaque names of what the verifier ran or read. NCP keeps them and does not follow them.
+    evidence_refs: Annotated[tuple[Id, ...], Field(max_length=50)]
+    reason: Name
+
+    @model_validator(mode="after")
+    def _accepted_means_checked(self) -> Self:
+        if len({checked.source_id for checked in self.checked_revisions}) != len(self.checked_revisions):
+            raise ValueError("a source_id is repeated")
+        if len(set(self.evidence_refs)) != len(self.evidence_refs):
+            raise ValueError("an evidence_ref is repeated")
+        if self.decision == "accepted" and not (self.checked_revisions and self.evidence_refs):
+            raise ValueError("accepted needs checked_revisions and evidence_refs")
+        return self
+
+
 # -- the envelope ---------------------------------------------------------
 
 
@@ -196,14 +293,37 @@ class OutcomeRecord(_Envelope):
     payload: Outcome
 
 
+class FindingRecord(_Envelope):
+    """``finding.v1``: a finding as one reader may see it now. NCP to Sarathi, on request, and kept nowhere."""
+
+    kind: Literal["finding"]
+    payload: FindingState
+
+
+class VerificationRecord(_Envelope):
+    """``verification.v1``: what a run found when it checked a finding. Sarathi to NCP."""
+
+    kind: Literal["verification"]
+    payload: Verification
+
+    @model_validator(mode="after")
+    def _by_the_run_that_sends_it(self) -> Self:
+        if self.payload.verifier_run_id != self.run_id:
+            raise ValueError("verifier_run_id is not run_id")
+        return self
+
+
+# What the ledger of ``[intelligence]`` keeps.
 Record = Union[RetrievalRecord, OutcomeRecord]
-KINDS: dict[str, type[RetrievalRecord] | type[OutcomeRecord]] = {
-    "retrieval": RetrievalRecord, "outcome": OutcomeRecord}
-# Named by the shared plan for phases 8 and 9. Refused until they have a schema.
-RESERVED_KINDS = ("finding", "verification", "proposal", "decision")
+AnyRecord = Union[RetrievalRecord, OutcomeRecord, FindingRecord, VerificationRecord]
+KINDS: dict[str, type[RetrievalRecord] | type[OutcomeRecord] | type[FindingRecord] | type[VerificationRecord]] = {
+    "retrieval": RetrievalRecord, "outcome": OutcomeRecord, "finding": FindingRecord,
+    "verification": VerificationRecord}
+# Named by the shared plan for phase 9. Refused until they have a schema.
+RESERVED_KINDS = ("proposal", "decision")
 
 
-def parse_record(data: object) -> Record:
+def parse_record(data: object) -> AnyRecord:
     """The record in ``data``, or :class:`RecordError`. Kind and version are looked at before anything else."""
     if not isinstance(data, Mapping):
         raise RecordError("invalid_record", "a record is a JSON object")

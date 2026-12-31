@@ -1,4 +1,9 @@
-"""Version 1 of the harness contract: five events, their payloads and results.
+"""Version 1 of the harness contract: the events, their payloads and results.
+
+Five events tell NCP what a harness does. ``resolve_finding`` and
+``verify_finding`` are for the findings of other tasks, and answer
+``capability_unavailable`` unless ``[lifecycle] verified_findings`` is on. What
+they carry are the records of :mod:`ncp.intelligence.records`.
 
 A request is ``{version, event, request_id, payload}``. A response is
 ``{version, request_id, status, result | error, replayed}``. The Python SDK, the
@@ -12,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from importlib import resources
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Self
@@ -20,6 +26,7 @@ from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator,
 )
 
+from ncp.intelligence.records import FindingRecord, Id, Time, is_a_time
 from ncp.lifecycle.errors import ERROR_CODES, LifecycleError
 
 MAJOR, MINOR = 1, 0
@@ -84,6 +91,9 @@ class TaskStart(_Shape):
     host: Host
     workspace: str | None = Field(
         default=None, max_length=4096, description="Where the host works. It has to be the bound project.")
+    run_id: Token | None = Field(
+        default=None, description="Names this run of the task, for findings and verifications. Left out: NCP makes one "
+                                  "up. The same run that is resumed has the same one.")
 
 
 class BeforeModelCall(_Shape):
@@ -174,6 +184,21 @@ class Finding(_Shape):
         default_factory=list, description="Items out of this task's receipts that the text was made from. "
                                           "It is withheld as soon as one of them no longer holds.")
     propose: bool = Field(default=True, description="Queue it for a reviewer if it is eligible.")
+    # The rest needs verified_findings.
+    subject: Token | None = Field(
+        default=None, description="What it is about, in words both sides use. Two findings that hold, have the same "
+                                  "subject and state different values contradict each other.")
+    effective_at: Time | None = Field(default=None, description="Since when it is so, in UTC. Left out: since now.")
+    valid_until: Time | None = Field(default=None, description="It expires then.")
+
+    @model_validator(mode="after")
+    def _ends_after_it_begins(self) -> Self:
+        is_a_time(self.effective_at)
+        is_a_time(self.valid_until)
+        if self.effective_at is not None and self.valid_until is not None and (
+                datetime.fromisoformat(self.valid_until) <= datetime.fromisoformat(self.effective_at)):
+            raise ValueError("valid_until is not after effective_at")
+        return self
 
 
 class TaskComplete(_Shape):
@@ -197,16 +222,46 @@ class RepositoryChange(_Shape):
     kind: Literal["merge", "revision"] = "merge"
 
 
+class ResolveFinding(_Shape):
+    """Only an opaque id and where it belongs. Asking keeps nothing and changes nothing; each answer is made anew."""
+
+    task_handle: Token
+    finding_id: Token
+    workspace_id: Id
+    project_id: Id
+    revision: Revision | None = Field(default=None, description="If the task has moved on since it was started.")
+
+
+class VerifyFinding(_Shape):
+    task_handle: Token
+    record: dict[str, Any] = Field(
+        description="verification.v1. Its envelope names the scope, the pipeline, the task and the run of this handle.")
+    revision: Revision | None = Field(default=None, description="The one it was resolved for, if that was given then.")
+
+
 EVENTS: dict[str, type[_Shape]] = {
     "on_task_start": TaskStart,
     "before_model_call": BeforeModelCall,
     "after_model_call": AfterModelCall,
     "on_task_complete": TaskComplete,
     "on_repository_change": RepositoryChange,
+    "resolve_finding": ResolveFinding,
+    "verify_finding": VerifyFinding,
 }
+# Those that need verified_findings.
+FINDING_EVENTS = ("resolve_finding", "verify_finding")
 
 
 # -- results --------------------------------------------------------------
+
+
+class FindingCapability(_Shape):
+    """The versions of the records this server speaks, and the scope they have here."""
+
+    finding: Literal[1]
+    verification: Literal[1]
+    workspace_id: Id
+    project_id: Id
 
 
 class EffectiveCapabilities(_Shape):
@@ -214,6 +269,8 @@ class EffectiveCapabilities(_Shape):
     report_delivery: bool
     knowledge: bool
     repository_change: bool
+    findings: FindingCapability | None = Field(
+        default=None, description="Left out unless this server resolves and verifies findings.")
 
 
 class TaskStarted(_Shape):
@@ -225,6 +282,7 @@ class TaskStarted(_Shape):
     capabilities: EffectiveCapabilities
     max_context_tokens: int
     timeout_ms: int
+    run_id: Token | None = Field(default=None, description="Left out unless capabilities.findings is there.")
 
 
 class ReceiptItem(_Shape):
@@ -257,6 +315,10 @@ class Receipt(_Shape):
     items: list[ReceiptItem]
     evidence: list[EvidenceRef]
     withheld: dict[str, int] = Field(description="Relevant items that were left out, counted by reason.")
+    finding_ids: Ids | None = Field(
+        default=None, description="Findings of other tasks that may matter here. Not in the context, and not to be used "
+                                  "before this run has resolved and verified them. Left out unless "
+                                  "capabilities.findings is there.")
 
 
 class AttemptClosed(_Shape):
@@ -290,12 +352,28 @@ class ChangeRecorded(_Shape):
     withheld_ids: list[str] = Field(description="Summaries that were made from something invalidated.")
 
 
+class FindingResolved(_Shape):
+    finding: FindingRecord
+    usable: bool = Field(
+        description="It is current, and this run has accepted it as it is now. Otherwise it is no ground for anything.")
+    verified: Literal["accepted", "rejected", "unresolved"] | None = Field(
+        description="What this run said about it as it is now. null: nothing yet.")
+
+
+class FindingVerified(_Shape):
+    finding_id: Token
+    record_id: Token
+    status: Literal["accepted", "duplicate"] = Field(description="Whether the record is new here. Not its decision.")
+
+
 RESULTS: dict[str, type[_Shape]] = {
     "on_task_start": TaskStarted,
     "before_model_call": Receipt,
     "after_model_call": AttemptClosed,
     "on_task_complete": TaskClosed,
     "on_repository_change": ChangeRecorded,
+    "resolve_finding": FindingResolved,
+    "verify_finding": FindingVerified,
 }
 
 
@@ -314,6 +392,21 @@ def parse_event(event: str, payload: object) -> _Shape:
     if shape is None:
         raise LifecycleError("unknown_event")
     return parse(shape, payload)
+
+
+def as_sent(told: _Shape) -> dict[str, Any]:
+    """What a repeat of a request is compared by. Optional fields that came later only count if they are used.
+
+    So a request that was sent before an upgrade is still the same request after it.
+    """
+    out = told.model_dump(mode="json")
+    if isinstance(told, TaskStart) and told.run_id is None:
+        del out["run_id"]
+    for finding in out["findings"] if isinstance(told, TaskComplete) else ():
+        for name in ("subject", "effective_at", "valid_until"):
+            if finding[name] is None:
+                del finding[name]
+    return out
 
 
 def parse(shape: type[_Shape], payload: object) -> Any:

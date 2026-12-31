@@ -1,0 +1,343 @@
+{
+  "scenario": "F05",
+  "about": "A finding is withdrawn after a client has seen, verified and cached it. The client has to ask again right before it uses a claim, and drops what it has when the answer is finding_unavailable.",
+  "steps": [
+    {
+      "name": "resolve",
+      "about": "",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "q1",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "q1",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "verify"
+    },
+    {
+      "name": "verify",
+      "about": "",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "q2",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "q2",
+        "status": "ok",
+        "result": {
+          "finding_id": "find_1",
+          "record_id": "v1",
+          "status": "accepted"
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "usable",
+      "about": "The client may have this answer in a cache from here on.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "q3",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "q3",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": true,
+          "verified": "accepted"
+        },
+        "replayed": false
+      },
+      "then": "use"
+    },
+    {
+      "name": "other_workspace",
+      "about": "The same id in another workspace is unknown, for the same principal.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "other_workspace",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w2",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "other_workspace",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    },
+    {
+      "about": "A reviewer withdraws the finding."
+    },
+    {
+      "name": "same_request",
+      "about": "The request that was answered before. No answer is kept, so it is refused now.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "q3",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "q3",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    },
+    {
+      "name": "same_verification",
+      "about": "The replay of a verification says nothing about what is gone either.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "q2",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "q2",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "after_restart",
+      "about": "NCP was started again.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "after_restart",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "after_restart",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    },
+    {
+      "name": "never_existed",
+      "about": "Withdrawn, denied and unknown look the same.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "never_existed",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_none",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "never_existed",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    }
+  ]
+}

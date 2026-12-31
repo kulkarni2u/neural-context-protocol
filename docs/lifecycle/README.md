@@ -9,11 +9,12 @@ This is off unless a project turns it on with `[lifecycle]`. Switched off, NCP r
 and writes exactly what it did before. Start with the
 [five-minute quickstart](./quickstart.md). [Operations](./operations.md) has what is
 supported, troubleshooting and rollback; [conformance](./conformance.md) is the suite
-for a harness of your own.
+for a harness of your own. A new repository starts with the [profile](./profiles.md)
+`standard`, which has it on; an existing project stays as it is.
 
 ## The contract
 
-Five events. A harness reports them; NCP answers. The shapes are in
+Five events, and two for the findings of other tasks. A harness reports them; NCP answers. The shapes are in
 [`ncp/lifecycle/schema/v1.json`](../../ncp/lifecycle/schema/v1.json) (JSON Schema
 2020-12), and a full conversation is in
 [`examples.v1.json`](../../ncp/lifecycle/schema/examples.v1.json). Both ship with the
@@ -26,6 +27,10 @@ package.
 | `after_model_call` | whether it was sent, how it ended, which items were in it | the attempt, closed |
 | `on_task_complete` | outcome and findings with evidence | saved findings, and which wait for a reviewer |
 | `on_repository_change` | old and new revision, affected paths | what is no longer valid |
+| `resolve_finding` | the id of a finding, workspace and project | what it is for this caller now, and whether it may be used |
+| `verify_finding` | what this run found when it checked it | whether the record is new |
+
+The last two need `verified_findings`: see [Verified findings](../intelligence/findings.md).
 
 A request is `{"version", "event", "request_id", "payload"}`, a response
 `{"version", "request_id", "status", "result" | "error"}`.
@@ -93,6 +98,12 @@ Codes are stable within a major version. The messages are not.
 | `mandatory_unavailable` |  | yes | Something that must be in the context cannot be shown, or nobody can tell whether there is something. Do not send the call. |
 | `mandatory_over_budget` |  | yes | What must be in the context does not fit the budget. Do not send the call. |
 | `memory_unavailable` | yes |  | The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory. |
+| `finding_unavailable` |  |  | There is no such finding for this caller. It is not said whether there is one for somebody else. |
+| `unsupported_record` |  |  | The record is of a kind or a version that is not taken here. |
+| `scope_conflict` |  |  | The record names another workspace, project, pipeline, task or run than this task has. |
+| `verification_outdated` |  |  | The finding is not current, or is not what was checked. Resolve it again and check that. |
+| `verification_conflict` |  |  | This record_id, or this run about the same finding, has said something else before. |
+| `not_independent` |  |  | The run that found something cannot verify it. |
 | `internal_error` | yes |  | A defect. The log on stderr has its kind. |
 
 ## What a task is shown
@@ -149,12 +160,13 @@ A repository starts empty, or with a file of facts that a reviewer has read:
 | `ncp lifecycle ...` | |
 | --- | --- |
 | `setup` | Bind project, store and ledger. |
-| `status` | Can it be used, and if not, why. Counts, no ids. |
+| `status` | Can it be used, and if not, why. Counts, no ids. The settings in force, and where each comes from. |
+| `migrate` | Preview, apply or roll back a [profile](./profiles.md) for an existing project. |
 | `serve --stdio` | The contract for one host. |
 | `change` | Report a merge. |
 | `schema` | The JSON Schema, or `--examples`. |
 | `review list`, `show`, `facts` | What waits, and what was published. |
-| `review publish`, `reject`, `revoke`, `revalidate` | Decide. |
+| `review publish`, `reject`, `revoke`, `revalidate` | Decide. `revoke` also ends a finding. |
 | `review load` | Start with facts from a JSON file: the plan first, then exactly that. |
 
 A reviewer proves who they are with a token, in `NCP_REVIEWER_TOKEN` or at the prompt.
@@ -182,6 +194,7 @@ max_context_tokens = 840        # at most this much, whatever a host asks for
 max_items = 6
 timeout_ms = 2000
 retention_days = 90             # of closed tasks, receipts and request ids
+verified_findings = false       # true in the profile "standard"
 ```
 
 `sidecar`, `access_policy`, `principal_scope` and `witness` mean the same as in
@@ -190,7 +203,8 @@ retention_days = 90             # of closed tasks, receipts and request ids
 ## The ledger
 
 `.ncp/lifecycle.db` has bindings, tasks, receipts, request ids, and what is known about
-findings and facts: ids, digests, counts, paths, symbols and evidence references. It
+findings and facts: ids, digests, counts, paths, symbols and evidence references; with
+`verified_findings` also subjects, runs and verifications. It
 holds no text of a prompt, a finding or an answer. Of a published fact it has the
 significant words, to find it by, and drops them when the fact is revoked. It is a file of its own: the NCP store has no new table
 and no migration, so an older package can go on with it. The ledger is migrated by the

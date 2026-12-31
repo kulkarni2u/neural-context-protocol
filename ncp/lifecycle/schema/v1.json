@@ -372,6 +372,18 @@
           "title": "Delivery",
           "type": "string"
         },
+        "findings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FindingCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Left out unless this server resolves and verifies findings."
+        },
         "knowledge": {
           "title": "Knowledge",
           "type": "boolean"
@@ -422,6 +434,12 @@
             "mandatory_unavailable",
             "mandatory_over_budget",
             "memory_unavailable",
+            "finding_unavailable",
+            "unsupported_record",
+            "scope_conflict",
+            "verification_outdated",
+            "verification_conflict",
+            "not_independent",
             "internal_error"
           ]
         },
@@ -535,6 +553,20 @@
           "title": "Derived From",
           "type": "array"
         },
+        "effective_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Since when it is so, in UTC. Left out: since now.",
+          "title": "Effective At"
+        },
         "evidence": {
           "items": {
             "$ref": "#/$defs/Evidence"
@@ -569,6 +601,22 @@
           "title": "Propose",
           "type": "boolean"
         },
+        "subject": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What it is about, in words both sides use. Two findings that hold, have the same subject and state different values contradict each other.",
+          "title": "Subject"
+        },
         "symbols": {
           "items": {
             "maxLength": 200,
@@ -585,6 +633,20 @@
           "minLength": 1,
           "title": "Text",
           "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "It expires then.",
+          "title": "Valid Until"
         }
       },
       "required": [
@@ -592,6 +654,373 @@
         "text"
       ],
       "title": "Finding",
+      "type": "object"
+    },
+    "FindingCapability": {
+      "additionalProperties": false,
+      "description": "The versions of the records this server speaks, and the scope they have here.",
+      "properties": {
+        "finding": {
+          "const": 1,
+          "title": "Finding",
+          "type": "integer"
+        },
+        "project_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "verification": {
+          "const": 1,
+          "title": "Verification",
+          "type": "integer"
+        },
+        "workspace_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding",
+        "verification",
+        "workspace_id",
+        "project_id"
+      ],
+      "title": "FindingCapability",
+      "type": "object"
+    },
+    "FindingRecord": {
+      "description": "``finding.v1``: a finding as one reader may see it now. NCP to Sarathi, on request, and kept nowhere.",
+      "properties": {
+        "kind": {
+          "const": "finding",
+          "title": "Kind",
+          "type": "string"
+        },
+        "occurred_at": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+          "title": "Occurred At",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/FindingState"
+        },
+        "pipeline_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Pipeline Id",
+          "type": "string"
+        },
+        "project_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "record_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Record Id",
+          "type": "string"
+        },
+        "run_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "task_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "workspace_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "record_id",
+        "workspace_id",
+        "project_id",
+        "pipeline_id",
+        "task_id",
+        "run_id",
+        "occurred_at",
+        "kind",
+        "payload"
+      ],
+      "title": "FindingRecord",
+      "type": "object"
+    },
+    "FindingResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "finding": {
+          "$ref": "#/$defs/FindingRecord"
+        },
+        "usable": {
+          "description": "It is current, and this run has accepted it as it is now. Otherwise it is no ground for anything.",
+          "title": "Usable",
+          "type": "boolean"
+        },
+        "verified": {
+          "anyOf": [
+            {
+              "enum": [
+                "accepted",
+                "rejected",
+                "unresolved"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What this run said about it as it is now. null: nothing yet.",
+          "title": "Verified"
+        }
+      },
+      "required": [
+        "finding",
+        "usable",
+        "verified"
+      ],
+      "title": "FindingResolved",
+      "type": "object"
+    },
+    "FindingSource": {
+      "description": "One thing the finding rests on, itself or through a finding or fact it was made from.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "test",
+            "file",
+            "commit"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "ref": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Ref",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "source_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Source Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id",
+        "kind",
+        "ref",
+        "revision"
+      ],
+      "title": "FindingSource",
+      "type": "object"
+    },
+    "FindingState": {
+      "description": "The state for this reader at ``occurred_at``. The envelope names the reader's task; ``record_id`` the finding.",
+      "properties": {
+        "claim": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Claim"
+        },
+        "conflicts_with": {
+          "default": [],
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 100,
+          "title": "Conflicts With",
+          "type": "array"
+        },
+        "effective_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effective At"
+        },
+        "origin_run_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Origin Run Id",
+          "type": "string"
+        },
+        "origins": {
+          "$ref": "#/$defs/Origins"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/FindingSource"
+          },
+          "maxItems": 200,
+          "title": "Sources",
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "stale",
+            "superseded",
+            "expired",
+            "uncertain",
+            "unresolved"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subject"
+        },
+        "superseded_by": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Superseded By"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Valid Until"
+        },
+        "verification_method": {
+          "enum": [
+            "test",
+            "source_read",
+            "commit",
+            "review",
+            "none"
+          ],
+          "title": "Verification Method",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "claim",
+        "sources",
+        "origin_run_id",
+        "verification_method",
+        "origins"
+      ],
+      "title": "FindingState",
+      "type": "object"
+    },
+    "FindingVerified": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "record_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Record Id",
+          "type": "string"
+        },
+        "status": {
+          "description": "Whether the record is new here. Not its decision.",
+          "enum": [
+            "accepted",
+            "duplicate"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_id",
+        "record_id",
+        "status"
+      ],
+      "title": "FindingVerified",
       "type": "object"
     },
     "Host": {
@@ -652,6 +1081,33 @@
       "title": "HostCapabilities",
       "type": "object"
     },
+    "Origins": {
+      "description": "How many separate origins say this, among those the reader may see. Verifications are never one.",
+      "properties": {
+        "count": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        },
+        "independence": {
+          "enum": [
+            "single",
+            "shared",
+            "independent",
+            "unknown"
+          ],
+          "title": "Independence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "independence"
+      ],
+      "title": "Origins",
+      "type": "object"
+    },
     "Receipt": {
       "additionalProperties": false,
       "properties": {
@@ -681,6 +1137,26 @@
           },
           "title": "Evidence",
           "type": "array"
+        },
+        "finding_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Findings of other tasks that may matter here. Not in the context, and not to be used before this run has resolved and verified them. Left out unless capabilities.findings is there.",
+          "title": "Finding Ids"
         },
         "items": {
           "items": {
@@ -938,6 +1414,28 @@
             }
           },
           "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "resolve_finding"
+            },
+            "payload": {
+              "$ref": "#/$defs/ResolveFinding"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "verify_finding"
+            },
+            "payload": {
+              "$ref": "#/$defs/VerifyFinding"
+            }
+          },
+          "type": "object"
         }
       ],
       "properties": {
@@ -947,7 +1445,9 @@
             "before_model_call",
             "after_model_call",
             "on_task_complete",
-            "on_repository_change"
+            "on_repository_change",
+            "resolve_finding",
+            "verify_finding"
           ]
         },
         "payload": {
@@ -970,6 +1470,63 @@
         "request_id",
         "payload"
       ],
+      "type": "object"
+    },
+    "ResolveFinding": {
+      "additionalProperties": false,
+      "description": "Only an opaque id and where it belongs. Asking keeps nothing and changes nothing; each answer is made anew.",
+      "properties": {
+        "finding_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "project_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "description": "A full commit SHA. A branch name does not say which revision it is.",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "If the task has moved on since it was started.",
+          "title": "Revision"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        },
+        "workspace_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_handle",
+        "finding_id",
+        "workspace_id",
+        "project_id"
+      ],
+      "title": "ResolveFinding",
       "type": "object"
     },
     "Response": {
@@ -1002,6 +1559,12 @@
                 },
                 {
                   "$ref": "#/$defs/ChangeRecorded"
+                },
+                {
+                  "$ref": "#/$defs/FindingResolved"
+                },
+                {
+                  "$ref": "#/$defs/FindingVerified"
                 }
               ]
             },
@@ -1207,6 +1770,22 @@
           "title": "Revision",
           "type": "string"
         },
+        "run_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Names this run of the task, for findings and verifications. Left out: NCP makes one up. The same run that is resumed has the same one.",
+          "title": "Run Id"
+        },
         "task_id": {
           "description": "The issue key or another name of the task. It selects the pipeline.",
           "maxLength": 256,
@@ -1276,6 +1855,22 @@
           "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
           "title": "Revision",
           "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Left out unless capabilities.findings is there.",
+          "title": "Run Id"
         },
         "task_handle": {
           "maxLength": 256,
@@ -1370,6 +1965,45 @@
       ],
       "title": "Usage",
       "type": "object"
+    },
+    "VerifyFinding": {
+      "additionalProperties": false,
+      "properties": {
+        "record": {
+          "additionalProperties": true,
+          "description": "verification.v1. Its envelope names the scope, the pipeline, the task and the run of this handle.",
+          "title": "Record",
+          "type": "object"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "description": "A full commit SHA. A branch name does not say which revision it is.",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The one it was resolved for, if that was given then.",
+          "title": "Revision"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_handle",
+        "record"
+      ],
+      "title": "VerifyFinding",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1401,6 +2035,11 @@
     "capability_unavailable": {
       "blocks_dispatch": false,
       "meaning": "This server or principal does not offer what was asked for.",
+      "retryable": false
+    },
+    "finding_unavailable": {
+      "blocks_dispatch": false,
+      "meaning": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
       "retryable": false
     },
     "idempotency_conflict": {
@@ -1443,6 +2082,11 @@
       "meaning": "The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory.",
       "retryable": true
     },
+    "not_independent": {
+      "blocks_dispatch": false,
+      "meaning": "The run that found something cannot verify it.",
+      "retryable": false
+    },
     "receipt_closed": {
       "blocks_dispatch": false,
       "meaning": "The attempt was reported already. A retry needs a receipt of its own.",
@@ -1461,6 +2105,11 @@
     "repository_unbound": {
       "blocks_dispatch": false,
       "meaning": "The project was never bound to a repository. Run the set-up.",
+      "retryable": false
+    },
+    "scope_conflict": {
+      "blocks_dispatch": false,
+      "meaning": "The record names another workspace, project, pipeline, task or run than this task has.",
       "retryable": false
     },
     "task_closed": {
@@ -1483,9 +2132,24 @@
       "meaning": "No task with that handle belongs to this principal.",
       "retryable": false
     },
+    "unsupported_record": {
+      "blocks_dispatch": false,
+      "meaning": "The record is of a kind or a version that is not taken here.",
+      "retryable": false
+    },
     "unsupported_version": {
       "blocks_dispatch": false,
       "meaning": "The major version is not known here. Nothing was read or written.",
+      "retryable": false
+    },
+    "verification_conflict": {
+      "blocks_dispatch": false,
+      "meaning": "This record_id, or this run about the same finding, has said something else before.",
+      "retryable": false
+    },
+    "verification_outdated": {
+      "blocks_dispatch": false,
+      "meaning": "The finding is not current, or is not what was checked. Resolve it again and check that.",
       "retryable": false
     }
   }

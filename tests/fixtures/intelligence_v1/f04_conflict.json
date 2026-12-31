@@ -1,0 +1,536 @@
+{
+  "scenario": "F04",
+  "about": "250 or 500: two reports of one source count once, a contradiction is kept until somebody with the authority decides, and a decision settles only what took effect before it.",
+  "steps": [
+    {
+      "about": "Runs r1 and r2 have both read config/topics.toml and report 250."
+    },
+    {
+      "name": "two_reports",
+      "about": "Two reports, one source: one origin.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "two_reports",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "two_reports",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "shared"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "verify"
+    },
+    {
+      "name": "verify",
+      "about": "Run r9 checks the source itself.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "verify",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "verify",
+        "status": "ok",
+        "result": {
+          "finding_id": "find_1",
+          "record_id": "v1",
+          "status": "accepted"
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "verify_again",
+      "about": "The answer was lost and the record is sent again. Nothing is counted or charged twice.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "verify_again",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "verify_again",
+        "status": "ok",
+        "result": {
+          "finding_id": "find_1",
+          "record_id": "v1",
+          "status": "duplicate"
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "same_id_other_content",
+      "about": "A record_id cannot say something else later.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "same_id_other_content",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "rejected",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "same_id_other_content",
+        "status": "error",
+        "error": {
+          "code": "verification_conflict",
+          "message": "This record_id, or this run about the same finding, has said something else before.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "verified",
+      "about": "Usable. The verification is no further origin.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "verified",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "verified",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "shared"
+              }
+            }
+          },
+          "usable": true,
+          "verified": "accepted"
+        },
+        "replayed": false
+      },
+      "then": "use"
+    },
+    {
+      "about": "Run r3 has read docs/capacity.md and reports 500, and that it has been so for four days less."
+    },
+    {
+      "name": "conflict_250",
+      "about": "Being newer proves nothing: both stand. The verification of r9 does not help.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "conflict_250",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "conflict_250",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "unresolved",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [
+                "find_2"
+              ],
+              "origins": {
+                "count": 1,
+                "independence": "shared"
+              }
+            }
+          },
+          "usable": false,
+          "verified": "accepted"
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    },
+    {
+      "name": "conflict_500",
+      "about": "The other side.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "conflict_500",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_2",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "conflict_500",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_2",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "unresolved",
+              "claim": "The events topic has 500 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_2",
+                  "kind": "file",
+                  "ref": "docs/capacity.md",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r3",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-05T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [
+                "find_3",
+                "find_1"
+              ],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    },
+    {
+      "about": "A reviewer publishes 500 for this repository, in effect since 2026-06-10: authority, scope and time."
+    },
+    {
+      "name": "superseded",
+      "about": "250 is over, and has no claim any more.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "superseded",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "superseded",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "superseded",
+              "claim": null,
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": "fact_1",
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "shared"
+              }
+            }
+          },
+          "usable": false,
+          "verified": "accepted"
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    },
+    {
+      "name": "replacement",
+      "about": "What superseded_by names has to be resolved and verified like everything else.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "replacement",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "fact_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "replacement",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "fact_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 500 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_2",
+                  "kind": "file",
+                  "ref": "docs/capacity.md",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "review_1",
+              "verification_method": "review",
+              "effective_at": "2026-06-10T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "shared"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "verify"
+    }
+  ]
+}

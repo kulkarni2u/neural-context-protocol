@@ -1,0 +1,807 @@
+{
+  "about": "One request of a client and the answer of NCP at a time, in the order they were sent. principal is who the connection has authenticated; no record or request names one.",
+  "steps": [
+    {
+      "name": "start",
+      "about": "The run is named. capabilities.findings says that findings are resolved here, in which versions, and what the scope is called.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "on_task_start",
+        "request_id": "start",
+        "payload": {
+          "repository_id": "payments",
+          "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "task_id": "PAY-204",
+          "host": {
+            "name": "test",
+            "capabilities": {
+              "modify_input": true,
+              "report_delivery": true
+            }
+          },
+          "run_id": "r9"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "start",
+        "status": "ok",
+        "result": {
+          "task_handle": "tsk_1",
+          "repository_id": "payments",
+          "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "pipeline_id": "payments:PAY-204",
+          "principal": "harness-b",
+          "capabilities": {
+            "delivery": "automatic",
+            "report_delivery": true,
+            "knowledge": true,
+            "repository_change": false,
+            "findings": {
+              "finding": 1,
+              "verification": 1,
+              "workspace_id": "w1",
+              "project_id": "demo"
+            }
+          },
+          "max_context_tokens": 840,
+          "timeout_ms": 2000,
+          "run_id": "r9"
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "receipt",
+      "about": "finding_ids names findings of other tasks that may matter. Their text is not in the context.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "receipt",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "t-1",
+          "attempt_id": "a-1",
+          "text": "Add a consumer",
+          "max_tokens": 500,
+          "paths": [
+            "config/topics.toml"
+          ]
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "receipt",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_1",
+          "status": "empty",
+          "reason": "nothing_relevant",
+          "delivery": "automatic",
+          "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "context": "",
+          "context_tokens": 0,
+          "budget_tokens": 500,
+          "items": [],
+          "evidence": [],
+          "withheld": {},
+          "finding_ids": [
+            "find_1"
+          ]
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "authorized",
+      "about": "Current, and this run has not checked it yet.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "authorized",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "authorized",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "verify"
+    },
+    {
+      "name": "wrong_scope",
+      "about": "The record names another workspace.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "wrong_scope",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w2",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "wrong_scope",
+        "status": "error",
+        "error": {
+          "code": "scope_conflict",
+          "message": "The record names another workspace, project, pipeline, task or run than this task has.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "reserved_kind",
+      "about": "Not a verification.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "reserved_kind",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "proposal",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "reserved_kind",
+        "status": "error",
+        "error": {
+          "code": "unsupported_record",
+          "message": "record: unknown_kind",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "wrong_revision",
+      "about": "Checked at a commit of which nobody knows how it relates to this one.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "wrong_revision",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "wrong_revision",
+        "status": "error",
+        "error": {
+          "code": "verification_outdated",
+          "message": "The finding is not current, or is not what was checked. Resolve it again and check that.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "unchecked",
+      "about": "accepted without having checked every source.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "unchecked",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "unchecked",
+        "status": "error",
+        "error": {
+          "code": "invalid_request",
+          "message": "record: invalid_record: payload: value_error",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "accepted",
+      "about": "This run looked at every source itself.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "accepted",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "accepted",
+        "status": "ok",
+        "result": {
+          "finding_id": "find_1",
+          "record_id": "v1",
+          "status": "accepted"
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "verified",
+      "about": "The same question again: now this run may use it.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "verified",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "verified",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "current",
+              "claim": "The events topic has 250 partitions.",
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": true,
+          "verified": "accepted"
+        },
+        "replayed": false
+      },
+      "then": "use"
+    },
+    {
+      "name": "not_independent",
+      "about": "The run that found it.",
+      "principal": "harness-a",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "not_independent",
+        "payload": {
+          "task_handle": "tsk_2",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v2",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-105",
+            "task_id": "PAY-105",
+            "run_id": "r1",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_1",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_1",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r1",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "not_independent",
+        "status": "error",
+        "error": {
+          "code": "not_independent",
+          "message": "The run that found something cannot verify it.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "denied",
+      "about": "There is one, but this principal may not read its pipeline.",
+      "principal": "limited",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "denied",
+        "payload": {
+          "task_handle": "tsk_3",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "denied",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    },
+    {
+      "name": "unknown",
+      "about": "There is none. The answer is that of denied.",
+      "principal": "limited",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "unknown",
+        "payload": {
+          "task_handle": "tsk_3",
+          "finding_id": "find_none",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "unknown",
+        "status": "error",
+        "error": {
+          "code": "finding_unavailable",
+          "message": "There is no such finding for this caller. It is not said whether there is one for somebody else.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      },
+      "then": "stop"
+    },
+    {
+      "name": "expired",
+      "about": "Past its valid_until. There is no claim.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "expired",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_2",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "expired",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_2",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "expired",
+              "claim": null,
+              "subject": "broker",
+              "sources": [
+                {
+                  "source_id": "src_2",
+                  "kind": "file",
+                  "ref": "ops/broker.md",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r2",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": "2026-06-02T00:00:00.000000Z",
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    },
+    {
+      "name": "unresolved",
+      "about": "Another finding says something else, and nobody has decided. Both keep their claim.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "unresolved",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_3",
+          "workspace_id": "w1",
+          "project_id": "demo"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "unresolved",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_3",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "unresolved",
+              "claim": "Retries stop after 3 attempts.",
+              "subject": "retries",
+              "sources": [
+                {
+                  "source_id": "src_3",
+                  "kind": "file",
+                  "ref": "ops/retry.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r3",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [
+                "find_4"
+              ],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    },
+    {
+      "name": "accept_unresolved",
+      "about": "One side cannot be accepted. A reviewer decides.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "verify_finding",
+        "request_id": "accept_unresolved",
+        "payload": {
+          "task_handle": "tsk_1",
+          "record": {
+            "kind": "verification",
+            "schema_version": 1,
+            "record_id": "v3",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:05Z",
+            "payload": {
+              "finding_id": "find_3",
+              "decision": "accepted",
+              "checked_revisions": [
+                {
+                  "source_id": "src_3",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "verifier_run_id": "r9",
+              "evidence_refs": [
+                "check-1"
+              ],
+              "reason": "source_read"
+            }
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "accept_unresolved",
+        "status": "error",
+        "error": {
+          "code": "verification_outdated",
+          "message": "The finding is not current, or is not what was checked. Resolve it again and check that.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    },
+    {
+      "name": "stale",
+      "about": "In this revision the source is another one.",
+      "principal": "harness-b",
+      "request": {
+        "version": "1.0",
+        "event": "resolve_finding",
+        "request_id": "stale",
+        "payload": {
+          "task_handle": "tsk_1",
+          "finding_id": "find_1",
+          "workspace_id": "w1",
+          "project_id": "demo",
+          "revision": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "stale",
+        "status": "ok",
+        "result": {
+          "finding": {
+            "schema_version": 1,
+            "record_id": "find_1",
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "pipeline_id": "payments:PAY-204",
+            "task_id": "PAY-204",
+            "run_id": "r9",
+            "occurred_at": "2026-12-30T10:00:00.000000Z",
+            "kind": "finding",
+            "payload": {
+              "status": "stale",
+              "claim": null,
+              "subject": "events.partitions",
+              "sources": [
+                {
+                  "source_id": "src_1",
+                  "kind": "file",
+                  "ref": "config/topics.toml",
+                  "revision": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                }
+              ],
+              "origin_run_id": "r1",
+              "verification_method": "source_read",
+              "effective_at": "2026-06-01T00:00:00.000000Z",
+              "valid_until": null,
+              "superseded_by": null,
+              "conflicts_with": [],
+              "origins": {
+                "count": 1,
+                "independence": "single"
+              }
+            }
+          },
+          "usable": false,
+          "verified": null
+        },
+        "replayed": false
+      },
+      "then": "stop"
+    }
+  ]
+}

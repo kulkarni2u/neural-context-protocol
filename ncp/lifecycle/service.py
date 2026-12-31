@@ -95,7 +95,9 @@ class LifecycleService:
                 c.isspace() or ord(c) < 32 for c in request_id):
             raise LifecycleError("invalid_request", "request_id must be a token of at most 256 characters")
         key = self._key(event, request_id, principal)
-        payload_digest = digest(contract.VERSION, told.model_dump(mode="json"))
+        if event in contract.FINDING_EVENTS:
+            raise LifecycleError("capability_unavailable", "[lifecycle] verified_findings is off")
+        payload_digest = digest(contract.VERSION, contract.as_sent(told))
         steps: dict[str, Callable[[Any, RequestKey, str], tuple[dict[str, Any], bool]]] = {
             "on_task_start": self._start, "before_model_call": self._before, "after_model_call": self._after,
             "on_task_complete": self._complete, "on_repository_change": self._change,
