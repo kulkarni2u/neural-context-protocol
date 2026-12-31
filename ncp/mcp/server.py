@@ -147,6 +147,7 @@ def _json_bytes(payload: object) -> bytes:
 
 ToolHandler = Callable[..., object]
 DEFAULT_FETCH_SESSION_ID = "__default__"
+MAX_QUERY_TEXT_CHARS = 1000
 
 MCP_TOOLS: list[dict[str, object]] = [
     {
@@ -165,16 +166,17 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "task": {"type": "string"},
                 "slot": {"type": "string", "description": "What is being resolved (snake_case, no spaces)"},
                 "intent": {"type": "string", "description": "Why this action (snake_case, no spaces)"},
+                "query_text": {"type": "string", "description": "Words to retrieve for. Default: task and slot."},
                 "pipeline_id": {"type": "string"},
                 "session_id": {"type": "string", "description": "Optional fetch-session token"},
-                "stream": {"type": "boolean", "description": "Stream sections progressively (NDJSON over HTTP, notifications over stdio)."},
-                "k": {"type": "integer", "description": "Subconscious chunks to retrieve (overrides the pressure-based default)."},
+                "stream": {"type": "boolean", "description": "Stream sections (NDJSON over HTTP, notifications over stdio)."},
+                "k": {"type": "integer", "description": "Chunks to retrieve (default depends on pressure)."},
                 "diversity_limit": {"type": "integer", "description": "Max chunks per author (default 2)."},
-                "max_tokens": {"type": "integer", "description": "Estimated token ceiling for the context block. Omit to let the adaptive budget decide (see response budget_tokens)."},
-                "compact": {"type": "boolean", "description": "Compact telemetry (default); false requests full diagnostics."},
+                "max_tokens": {"type": "integer", "description": "Estimated token ceiling for the context. Default: adaptive (see response budget_tokens)."},
+                "compact": {"type": "boolean", "description": "Compact telemetry (default); false for full diagnostics."},
                 "delta": {"type": "boolean", "description": "Default false. true renders chunks this session already received unchanged as 'chunk:<id> seen:1'; false resets that state. Needs an explicit session_id."},
                 "echo_ids": {"type": "boolean", "description": "Default true. false omits pending_whisper_ids and retrieved_chunk_ids; ncp_post_turn then uses the ids the server holds for this session."},
-                "response_max_tokens": {"type": "integer", "minimum": 1, "description": "Estimated token ceiling for the whole serialized response; diagnostics are dropped first, then context is re-fitted before streaming."},
+                "response_max_tokens": {"type": "integer", "minimum": 1, "description": "Estimated token ceiling for the whole serialized response; diagnostics are dropped first, then context is re-fitted."},
                 "context_policy": {"type": "string", "description": "Name of a [context_policies.<name>] entry applied to this request only. Unknown or invalid names are rejected."},
                 "recent": {"type": "array", "items": {"type": "string"}},
                 "tried": {"type": "array", "items": {"type": "string"}},
@@ -1186,6 +1188,19 @@ def _with_arguments(tool: dict[str, object], arguments: dict[str, object]) -> di
     return {**tool, "inputSchema": schema}
 
 
+def _query_text_arg(args: dict[str, object]) -> str:
+    """The caller's own words to search for, or "" to search for task and slot."""
+    raw = args.get("query_text")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("ncp_get_context 'query_text' must be a string")
+    query_text = " ".join(raw.split())
+    if len(query_text) > MAX_QUERY_TEXT_CHARS:
+        raise ValueError(f"ncp_get_context 'query_text' must have at most {MAX_QUERY_TEXT_CHARS} characters")
+    return query_text
+
+
 def handlers_for_tools(
     handlers: dict[str, ToolHandler],
     tools: Sequence[dict[str, object]],
@@ -1806,6 +1821,7 @@ def make_handlers(
             response_max_tokens = _int_arg(args, "response_max_tokens", 0)
             if response_max_tokens < 1:
                 raise ValueError("ncp_get_context 'response_max_tokens' must be >= 1")
+        query_text = _query_text_arg(args)
         skill_ids: list[str] | None = None
         if args.get("skills") is not None:
             raw_skills = args["skills"]
@@ -1947,7 +1963,10 @@ def make_handlers(
             assembler.encoder.trust_pins = prior_pins
         # Pieces would go out after the last check, so a guarded context is not streamed.
         stream = bool(args.get("stream", False)) and guard is None
-        search_text = conscious.task + " " + conscious.slot
+        # Budgets and tiers are sized by the name of the work: more words to search
+        # for do not ask for more tokens.
+        name_text = conscious.task + " " + conscious.slot
+        search_text = query_text or name_text
         try:
             caller_k: int | None = max(1, int(args["k"])) if "k" in args else None  # type: ignore[arg-type]
         except (ValueError, TypeError):
@@ -1973,7 +1992,7 @@ def make_handlers(
             caller_max_tokens=caller_max_tokens,
             conscious=conscious,
             budget=budget,
-            search_text=search_text,
+            search_text=name_text,
             budget_snapshot=budget_snapshot,
             request_config=request_config,
         )
@@ -2004,7 +2023,7 @@ def make_handlers(
                 max_tokens=effective_max_tokens,
                 as_of=as_of,
                 delta=DeltaContext(prior_delivered, skip_recent_agent=conscious.agent_id) if delta_applied else None,
-                selection=None if tracer is None else tracer.selection(conscious, budget, search_text),
+                selection=None if tracer is None else tracer.selection(conscious, budget, name_text),
             )
         except (RequiredUnavailable, InsufficientBudget) as exc:
             return refused(exc)
@@ -2028,7 +2047,7 @@ def make_handlers(
         if budget_snapshot is not None:
             response["budget"] = budget_snapshot.to_dict()
         if tier_hints_enabled:
-            response.update(_tier_signal(result, budget=budget, search_text=search_text).to_dict())
+            response.update(_tier_signal(result, budget=budget, search_text=name_text).to_dict())
         if budget_tokens_block is not None:
             response["budget_tokens"] = budget_tokens_block
         if skill_ids is not None:

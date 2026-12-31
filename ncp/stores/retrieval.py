@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, TYPE_CHECKING, TypeVar
 
@@ -193,6 +195,77 @@ def normalize_query_terms(text: str) -> set[str]:
     return {term for term in text.lower().split() if term}
 
 
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+
+# The combining marks that SQLite's tokenizer leaves out of a word. Any other mark ends it.
+_LEFT_OUT = frozenset(
+    chr(code)
+    for code in (*range(0x300, 0x305), *range(0x306, 0x30D), 0x30F, 0x311, 0x31B, *range(0x323, 0x329), 0x32D, 0x32E,
+                 0x330, 0x331)
+)
+
+
+class _Folding(dict[int, str]):
+    """For ``str.translate``: each character as SQLite's ``unicode61`` tokenizer takes it, worked out on first use."""
+
+    def __missing__(self, code: int) -> str:
+        self[code] = folded = self._fold(chr(code))
+        return folded
+
+    @staticmethod
+    def _fold(char: str) -> str:
+        if char in _LEFT_OUT:
+            return ""
+        category = unicodedata.category(char)
+        if category[0] not in "LN" and category != "Co":
+            return " "
+        small = char.casefold()
+        if len(small) > 1:
+            small = char.lower()[0]
+        # Only a Latin letter with one mark loses it: "é" is "e", but "が" is not "か".
+        parts = unicodedata.normalize("NFD", small)
+        return parts[0] if len(parts) == 2 and parts[0].isascii() else small
+
+
+_FOLDING = _Folding()
+
+
+def lexical_words(text: str) -> list[str]:
+    """The words of ``text`` in order, without case, punctuation and the accents of Latin letters.
+
+    These are the words that SQLite's full-text index (FTS5, ``unicode61``) finds, so that a query matches the
+    same chunks in every store. Compatibility forms stay what they are, as there: "ＡＰＩ" in full width is not
+    "api". One difference is known and left: SQLite takes a character that is newer than its own Unicode tables
+    (6.1, from 2012), such as "🤖" or "₽", for a letter. Here it is what Python's tables say, so it separates words.
+    """
+    if text.isascii():
+        return _ASCII_WORD_RE.findall(text.lower())
+    return text.translate(_FOLDING).split()
+
+
+def lexical_query_terms(text: str) -> set[str]:
+    """What a query looks for: each piece between spaces, as the words in it.
+
+    A piece of several words, such as ``fix_payment_bug`` or ``store.py``, is one
+    phrase: it matches these words in a row. A piece without any word stays as it
+    is and matches nothing, unlike a blank query, which leaves every chunk in.
+    """
+    return {" ".join(lexical_words(piece)) or piece for piece in text.split()}
+
+
+def _with_phrases(words: list[str], phrases: list[list[str]]) -> list[str]:
+    """``words`` and, for each time that a phrase occurs in them, the phrase as one more term."""
+    found: list[str] = []
+    for phrase in phrases:
+        size = len(phrase)
+        found += [
+            " ".join(phrase)
+            for start, word in enumerate(words)
+            if word == phrase[0] and words[start : start + size] == phrase
+        ]
+    return words + found
+
+
 def lexical_signal_for_candidate(
     *,
     query_terms: set[str],
@@ -224,13 +297,16 @@ def normalize_bm25_scores(raw_scores: list[float]) -> list[float]:
 
 def build_lexical_candidates(text: str, documents: list[str]) -> list[LexicalCandidate]:
     """Build normalized lexical candidate signals in the input row order."""
-    query_terms = normalize_query_terms(text)
-    corpus = [document.lower().split() for document in documents]
+    query_terms = lexical_query_terms(text)
+    phrases = [term.split() for term in sorted(query_terms) if " " in term]
+    corpus = [_with_phrases(lexical_words(document), phrases) for document in documents]
     if not corpus:
         return []
-    bm25 = BM25Okapi(corpus)
-    raw_scores = bm25.get_scores(text.split())
-    normalized_scores = normalize_bm25_scores(list(raw_scores))
+    if any(corpus):
+        raw_scores = list(BM25Okapi(corpus).get_scores(sorted(query_terms)))
+    else:  # Nothing but punctuation, which BM25 divides by.
+        raw_scores = [0.0] * len(corpus)
+    normalized_scores = normalize_bm25_scores(raw_scores)
     return [
         LexicalCandidate(
             doc_tokens=doc_tokens,
