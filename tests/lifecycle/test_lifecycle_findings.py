@@ -393,6 +393,17 @@ def test_a_withdrawal_reaches_the_facts_that_rest_on_it(
     assert [i["item_id"] for i in repository.context("PAY-304", **asked)["items"]] == [after]
 
 
+def test_a_fact_that_waits_already_is_named_too(repository: Repository, story: Story) -> None:
+    parent = story.found("PAY-101", "r1", claim())
+    accept(story, parent)
+    fact = publish_from(repository, derived(story, parent), "Reading in parallel stops at 250 consumers.")
+    repository.change(REV_1, REV_2, ["ops/consumers.toml"])
+    waiting = repository.review().waiting()
+    assert repository.review().revoke(parent) == [fact]
+    assert [c["candidate_id"] for c in repository.review().waiting()] == [
+        c["candidate_id"] for c in waiting if c["item_id"] != parent]
+
+
 def test_nothing_is_published_from_what_was_made_of_something_withdrawn(repository: Repository, story: Story) -> None:
     parent = story.found("PAY-101", "r1", claim())
     accept(story, parent)
@@ -549,6 +560,52 @@ def test_nobody_who_recorded_it_can_verify_it(repository: Repository, story: Sto
     story.begin(*child_run, "harness-a")
     record = story.record(result(ask(story, fact, task=child_run, principal="harness-a"))["finding"], "v-fact", task=child_run)
     assert code(story.verify("say-fact", "", record, task=child_run, principal="harness-a")) == "not_independent"
+
+
+def test_a_finding_that_was_published_twice(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    one = publish_from(repository, item, "Partitions of the events topic: 250, set by hand.", paths=[TOPICS])
+    assert story.found("PAY-101", "r2", claim()) == item
+    two = publish_from(repository, item, "Operators size the events topic for 250 readers.", paths=[TOPICS],
+                       distinct_from=[one])
+    for run in ("r1", "r2"):
+        task = ("PAY-400", run)
+        story.begin(*task, "harness-a")
+        for fact in (one, two):
+            record = story.record(result(ask(story, fact, task=task, principal="harness-a"))["finding"],
+                                  f"v-{run}-{fact}", task=task)
+            told = story.verify(f"say-{run}-{fact}", "", record, task=task, principal="harness-a")
+            assert code(told) == "not_independent"
+    assert look(story, item)["status"] == "current"
+    repository.review().revoke(one)
+    assert code(ask(story, item)) == "finding_unavailable"
+
+
+def test_a_run_that_nobody_noted_ends_the_exchange(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    plain = story.found("PAY-102", "r1", finding())
+    reconfigure(repository, "verified_findings = true", "verified_findings = false")
+    repository.complete("PAY-102", finding())
+    reconfigure(repository, "verified_findings = false", "verified_findings = true")
+    assert look(story, item)["status"] == "current"
+    assert code(ask(story, plain)) == "finding_unavailable"
+    fact = publish_from(repository, plain, "Money is rounded once.", paths=["billing/rounding.py"])
+    assert look(story, fact)["origins"] == {"count": 1, "independence": "unknown"}
+
+
+def test_switched_off_a_revoked_fact_ends_what_it_always_ended(make: Callable[..., Repository]) -> None:
+    repository = make(extra="")
+    [note] = repository.complete("PAY-101", finding())
+    fact = repository.publish(candidate_id=note["candidate_id"])
+    handle = repository.start("PAY-101")["task_handle"]
+    repository.ok("before_model_call", before(handle, required_item_ids=[fact]))
+    told = {"task_handle": handle, "outcome": "success", "findings": [
+        finding("Invoices are rounded by one service.", key="k", derived_from=[fact])]}
+    [made] = repository.ok("on_task_complete", told)["findings"]
+    other = repository.publish("One service rounds the invoices.", candidate_id=made["candidate_id"],
+                               paths=["billing/service.py"], symbols=[], distinct_from=[fact])
+    assert repository.review().revoke(fact) == []
+    assert [i["item_id"] for i in repository.context("PAY-300", paths=["billing/service.py"])["items"]] == [other]
 
 
 def test_recording_it_again_does_not_make_the_second_run_its_origin(make: Callable[..., Repository]) -> None:

@@ -193,7 +193,8 @@ when it is turned on again.
   `finding_runs`, `task_runs`, `verifications`. The version of the file does not change and no other table
   does, so the previous package goes on using it. No store is migrated.
 - Findings recorded while it was off, or by an older package, have no known run. They are
-  shown to their own task as before and cannot be resolved by another.
+  shown to their own task as before and cannot be resolved by another. The same goes for
+  one that is recorded again while it is off; an older package does not note that.
 - A finding that was made from one of another task stays withheld if that one is
   withdrawn. An older package does not check this for the notes of a task's own.
 - **Turning off `[lifecycle]` does not withdraw what was published.** Facts are global

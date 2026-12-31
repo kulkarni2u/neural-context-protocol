@@ -27,7 +27,7 @@ from ncp.integration.visibility import ReadGuard
 from ncp.lifecycle import records
 from ncp.lifecycle.contract import AfterModelCall, BeforeModelCall, Finding, RepositoryChange, TaskComplete
 from ncp.lifecycle.errors import LifecycleError
-from ncp.lifecycle.findings import Findings, add_detail, has_detail, require_details
+from ncp.lifecycle.findings import Findings, add_detail, forget_run, has_detail, require_details
 from ncp.lifecycle.ledger import Ledger, RequestKey, StoredReceipt, Task
 from ncp.lifecycle.matching import Question, match
 from ncp.lifecycle.reading import (
@@ -296,6 +296,8 @@ class GuardedKnowledge:
                     lost = known and not has_detail(connection, item.item_id)
                     add_detail(connection, item.item_id, run_id=None if lost else task.run_id, effective_at=finding.effective_at,
                                subject=finding.subject)
+                if known and task.run_id is None:
+                    forget_run(connection, item.item_id)
                 if before is not None and before.item_id != item.item_id:
                     self.store.supersede(before.item_id, item.item_id)
                     records.set_state(connection, [before.item_id], "replaced", replaced_by=item.item_id)

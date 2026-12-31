@@ -88,8 +88,8 @@ class Ground:
     runs: Mapping[str, frozenset[str]]
     # item id -> what was decided about it, or "queued".
     decided: Mapping[str, frozenset[str]]
-    # finding -> the fact that was published after looking at it, in its latest version.
-    published: Mapping[str, str]
+    # finding -> the facts that were published after looking at it, each in its latest version.
+    published: Mapping[str, frozenset[str]]
     verdicts: Mapping[str, tuple[Verdict, ...]]
     edges: Edges
 
@@ -148,6 +148,12 @@ def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | No
         subject, dumps(sorted(distinct))))
     if run_id is not None:
         connection.execute("INSERT OR IGNORE INTO finding_runs VALUES (?,?)", (item_id, run_id))
+
+
+def forget_run(connection: sqlite3.Connection, item_id: str) -> None:
+    """Somebody recorded it who is not known as a run, so nobody can say any more who is independent of it."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='finding_details'").fetchone() is not None:
+        connection.execute("UPDATE finding_details SET run_id=NULL WHERE item_id=?", (item_id,))
 
 
 def has_detail(connection: sqlite3.Connection, item_id: str) -> bool:
@@ -351,7 +357,7 @@ class Look:
         if strong.kind != "fact" or weak.kind != "finding":
             return False
         details = self.ground.details
-        return self.ground.published.get(weak.item_id) == strong.item_id or (
+        return strong.item_id in self.ground.published.get(weak.item_id, ()) or (
             details[strong.item_id].effective_at >= details[weak.item_id].effective_at)
 
     # -- who has checked it ------------------------------------------------
@@ -380,16 +386,18 @@ class Look:
 
         For a fact these are the runs of the findings a reviewer looked at.
         """
-        found: set[str] = set()
+        return {run for item_id in self._behind(item) for run in self.ground.runs.get(item_id, ())}
+
+    def _behind(self, item: Item) -> set[str]:
+        """The item, what it was made from, and for a fact the findings a reviewer looked at."""
         seen: set[str] = set()
         frontier = {origin.item_id for origin in self.lineage(item).items}
         while frontier:
             seen |= frontier
-            found |= {run for item_id in frontier for run in self.ground.runs.get(item_id, ())}
-            looked_at = {finding for finding, fact in self.ground.published.items() if fact in frontier}
+            looked_at = {finding for finding, facts in self.ground.published.items() if facts & frontier}
             made_from = {source for item_id in frontier for source in self.ground.items[item_id].derived_from}
             frontier = ((looked_at | made_from) & set(self.ground.items)) - seen
-        return found
+        return seen
 
     def _same(self, old: str, new: str, paths: Sequence[str]) -> bool | None:
         return unchanged(old, new, paths, git=self.knowledge.git, edges=self.ground.edges) if paths else True
@@ -418,7 +426,9 @@ class Look:
             lineage = self.lineage(report)
             roots = {("run", run) for run in self.runs(report)}
             evidence = [e for origin in lineage.items for e in origin.evidence]
-            unknown |= lineage.unknown or lineage.broken or not evidence
+            unknown |= lineage.unknown or lineage.broken or not evidence or any(
+                self.ground.items[i].kind == "finding" and self.ground.details[i].run_id is None
+                for i in self._behind(report))
             roots |= {("file", _paths(e)[0]) if _paths(e) else ("commit", e["ref"]) for e in evidence}
             roots |= {("item", origin.item_id) for origin in lineage.items}
             touching = [group for group in groups if group & roots]
@@ -580,8 +590,7 @@ class Findings:
             if item.kind != "finding" or item.state != "live" or item.pipeline_id == task.pipeline_id or (
                     not look.offered(item)):
                 continue
-            fact = look.ground.items.get(look.ground.published.get(item.item_id, ""))
-            if fact is not None and fact.state == "live":
+            if any(look.ground.items[fact].state == "live" for fact in look.ground.published.get(item.item_id, ())):
                 continue  # that one is in the context itself
             found = match(question, paths=item.paths, symbols=item.symbols, words=frozenset())
             if found is not None:

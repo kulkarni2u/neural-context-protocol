@@ -243,7 +243,8 @@ class Review:
                 about.kind == "finding" or self._knowledge.findings is not None) else []
             records.set_state(connection, [item_id], "revoked")
             records.decide(connection, item_id, "withdrawn", by=self._principal)
-            self._knowledge.set_aside(connection, resting, by=self._principal)
+            in_force = {fact.item_id for fact in records.facts(connection) if fact.state == "live"}
+            self._knowledge.set_aside(connection, [i for i in resting if i in in_force], by=self._principal)
         return resting
 
     # -- starting with something -------------------------------------------
