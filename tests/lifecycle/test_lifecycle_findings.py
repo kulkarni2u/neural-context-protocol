@@ -1,0 +1,638 @@
+"""Findings of one task for another: who may read one, whether it holds, and what a verification is worth."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from finding_scenarios import (
+    CAPACITY, CLAIM_250, CLAIM_500, FIXTURES, LIMITED, SCENARIOS, SHARING, SUBJECT, TOPICS, Story, claim, result,
+)
+from lifecycle_helpers import REV_1, REV_2, REV_3, Checkout, Repository, before, finding, live, pgvector, start
+from ncp.config import load_config
+from ncp.consistency.state import digest
+from ncp.intelligence import parse_record
+from ncp.lifecycle import ERROR_CODES, Ledger, LifecycleError, RepositoryMemory
+from ncp.lifecycle import contract
+from ncp.lifecycle.findings import MAX_OFFERS, MAX_STEPS, contradicts
+from ncp.lifecycle.review import ReviewRefused
+from ncp.mcp import server
+from ncp.stores.factory import create_store
+from ncp.types import ChunkEdge
+
+READER = ("PAY-204", "r9")
+PARALLEL = "How many consumers can read in parallel?"
+
+
+@pytest.fixture(params=["sqlite", pytest.param("pgvector", marks=live)])
+def make(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., Repository]]:
+    """Each call is a project of its own, on the store of this run."""
+    def build(name: str = "payments", *, extra: str = SHARING, store: str = "", **kwargs: Any) -> Repository:
+        return Repository(tmp_path / name, extra=extra + store, principals=LIMITED, **kwargs)
+
+    if request.param == "sqlite":
+        yield build
+        return
+    with pgvector() as configuration:
+        yield lambda *args, **kwargs: build(*args, store=configuration(), **kwargs)
+
+
+@pytest.fixture
+def repository(make: Callable[..., Repository]) -> Repository:
+    return make()
+
+
+@pytest.fixture
+def story(repository: Repository) -> Story:
+    """Run r9 of harness-b is at work on another task."""
+    story = Story(repository)
+    story.begin(*READER)
+    return story
+
+
+def ask(story: Story, item_id: str, **kwargs: Any) -> dict[str, Any]:
+    return story.resolve("ask", "", item_id, "", **kwargs)
+
+
+def look(story: Story, item_id: str, **kwargs: Any) -> dict[str, Any]:
+    """The payload of the finding, with ``usable`` and ``verified``."""
+    told = result(ask(story, item_id, **kwargs))
+    parse_record(told["finding"])
+    return {**told["finding"]["payload"], "usable": told["usable"], "verified": told["verified"]}
+
+
+def code(response: dict[str, Any]) -> str:
+    assert response["status"] == "error", response
+    return response["error"]["code"]
+
+
+def accept(story: Story, item_id: str, record_id: str = "v1", decision: str = "accepted", **kwargs: Any) -> str:
+    seen = result(ask(story, item_id))
+    record = story.record(seen["finding"], record_id, decision, **kwargs)
+    return result(story.verify(f"say-{record_id}", "", record))["status"]
+
+
+def rows(repository: Repository, query: str, *values: Any) -> list[tuple[Any, ...]]:
+    with sqlite3.connect(repository.ledger.path) as connection:
+        return connection.execute(query, values).fetchall()
+
+
+def reconfigure(repository: Repository, old: str, new: str) -> None:
+    path = repository.root / ".ncp" / "config.toml"
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+    repository.config = load_config(cwd=repository.root)
+    repository.restart()
+
+
+# -- the fixtures ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_the_fixtures_are_what_the_service_answers(repository: Repository, name: str) -> None:
+    assert SCENARIOS[name](repository) == json.loads((FIXTURES / name).read_text())
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_the_fixtures_fit_the_published_schemas(name: str) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    wire = contract.published("v1.json")
+    records = {kind: json.loads((FIXTURES / f"{kind}.v1.schema.json").read_text()) for kind in ("finding", "verification")}
+    told = json.loads((FIXTURES / name).read_text())
+    for step in told["steps"]:
+        if "request" not in step:
+            continue
+        for shape, value in (("Request", step["request"]), ("Response", step["response"])):
+            jsonschema.Draft202012Validator({**wire, "oneOf": [{"$ref": f"#/$defs/{shape}"}]}).validate(value)
+        answer = step["response"]
+        if answer["status"] == "error":
+            assert answer["error"]["code"] in ERROR_CODES
+        elif step["request"]["event"] == "resolve_finding":
+            found = answer["result"]["finding"]
+            jsonschema.Draft202012Validator(records["finding"]).validate(found)
+            assert parse_record(found).model_dump(mode="json") == found
+            # What a client may do follows from the answer alone.
+            current = found["payload"]["status"] == "current"
+            assert step["then"] == ("use" if answer["result"]["usable"] else "verify" if current else "stop")
+        elif step["request"]["event"] == "verify_finding":
+            jsonschema.Draft202012Validator(records["verification"]).validate(step["request"]["payload"]["record"])
+
+
+# -- switched off ---------------------------------------------------------
+
+
+def test_switched_off_the_contract_is_what_it_was(make: Callable[..., Repository]) -> None:
+    repository = make(extra="")
+    told = repository.start("PAY-101")
+    assert not {"run_id"} & set(told) and "findings" not in told["capabilities"]
+    assert "run_id" not in repository.ok("on_task_start", start("PAY-101", run_id="r1"))
+    assert "finding_ids" not in repository.ok("before_model_call", before(told["task_handle"]))
+    asked = {"task_handle": told["task_handle"], "finding_id": "x", "workspace_id": "w1", "project_id": "demo"}
+    assert repository.code("resolve_finding", asked) == "capability_unavailable"
+    assert repository.code("verify_finding", {"task_handle": "x", "record": {}}) == "capability_unavailable"
+    # An expiry is not dropped in silence.
+    assert repository.code("on_task_complete", {"task_handle": told["task_handle"], "outcome": "success", "findings": [
+        finding(valid_until="2026-06-02T00:00:00Z")]}) == "capability_unavailable"
+    with pytest.raises(ReviewRefused, match="verified_findings"):
+        repository.publish(subject="rounding")
+    tables = {name for name, in rows(repository, "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not tables & {"finding_details", "task_runs", "verifications"}
+    assert server.LIFECYCLE_MCP_TOOL in server.tools_for_config(repository.config)
+    events = server.LIFECYCLE_MCP_TOOL["inputSchema"]["properties"]["event"]["enum"]  # type: ignore[index]
+    assert not set(events) & set(contract.FINDING_EVENTS)
+
+
+def test_a_request_from_before_the_upgrade_is_still_the_same_request() -> None:
+    complete = {"task_handle": "t", "outcome": "success", "findings": [finding()]}
+    for event, payload in (("on_task_start", start()), ("on_task_complete", complete)):
+        told = contract.parse_event(event, payload)
+        old = told.model_dump(mode="json")
+        old.pop("run_id", None)
+        for entry in old.get("findings", ()):
+            for name in ("subject", "effective_at", "valid_until"):
+                del entry[name]
+        assert digest(contract.as_sent(told)) == digest(old)
+    assert contract.as_sent(contract.parse_event("on_task_start", start(run_id="r1")))["run_id"] == "r1"
+
+
+def test_turning_it_off_and_on_again_loses_nothing(repository: Repository, story: Story) -> None:
+    item, gone = story.found("PAY-101", "r1", claim()), story.found("PAY-102", "r2", finding())
+    accept(story, item)
+    fact = repository.publish()
+    repository.review().revoke(gone)
+    version = rows(repository, "PRAGMA user_version")
+    reconfigure(repository, "verified_findings = true", "verified_findings = false")
+    assert code(ask(story, item)) == "capability_unavailable"
+    assert [i["item_id"] for i in repository.context("PAY-301")["items"]] == [fact]  # published is published
+    reconfigure(repository, "verified_findings = false", "verified_findings = true")
+    assert look(story, item)["usable"] is True
+    assert code(ask(story, gone)) == "finding_unavailable"
+    # An older package reads the version and the tables it knows.
+    assert rows(repository, "PRAGMA user_version") == version
+    assert Ledger(repository.ledger.path).task(story.handles[READER], "harness-b").run_id is None
+
+
+def test_without_the_lifecycle_a_published_fact_stays_until_it_is_revoked(repository: Repository) -> None:
+    fact = repository.publish()
+    path = repository.root / ".ncp" / "config.toml"
+    text = path.read_text()
+    path.write_text(text.replace("[lifecycle]\nenabled = true", "[lifecycle]\nenabled = false"))
+    config = load_config(cwd=repository.root)
+    assert config.lifecycle.enabled is False
+
+    def ordinary() -> list[str]:
+        return [chunk.chunk_id for chunk in create_store(config).query("round money on the invoice total", k=5)]
+
+    assert fact in ordinary()  # it is a global chunk
+    path.write_text(text)
+    repository.review().revoke(fact)
+    assert fact not in ordinary()
+
+
+# -- who may read it ------------------------------------------------------
+
+
+def test_every_reason_for_which_it_is_absent_looks_the_same(repository: Repository, story: Story) -> None:
+    current = story.found("PAY-101", "r1", claim())
+    private = story.found("PAY-102", "r2", finding(propose=False))
+    rejected = story.found("PAY-103", "r3", finding("Round every line up."))
+    [waiting] = [c for c in repository.review().waiting() if c["item_id"] == rejected]
+    repository.review().reject(waiting["candidate_id"])
+    revoked = story.found("PAY-104", "r4", finding("Round every line down."))
+    repository.review().revoke(revoked)
+    story.begin("PAY-900", "r8", "limited")
+    answers = [
+        ask(story, "find_none"), ask(story, private), ask(story, rejected), ask(story, revoked),
+        ask(story, current, workspace_id="w2"),
+        ask(story, current, task=("PAY-900", "r8"), principal="limited")]
+    assert {json.dumps(answer, sort_keys=True) for answer in answers} == {json.dumps(answers[0], sort_keys=True)}
+    assert code(answers[0]) == "finding_unavailable"
+    assert look(story, current)["status"] == "current"
+
+
+def test_a_failed_task_and_a_changed_text_are_no_findings(repository: Repository, story: Story) -> None:
+    [failed] = repository.complete("PAY-101", finding(), outcome="failure")
+    assert code(ask(story, failed["item_id"])) == "finding_unavailable"
+    item = story.found("PAY-102", "r2", claim())
+    with sqlite3.connect(repository.ledger.path) as connection:
+        connection.execute("UPDATE items SET text_sha256='0' WHERE item_id=?", (item,))
+    assert code(ask(story, item)) == "finding_unavailable"
+
+
+def test_a_finding_from_before_it_was_on_has_no_known_run(make: Callable[..., Repository]) -> None:
+    repository = make(extra="verified_findings = false\n" + SHARING.partition("\n")[2])
+    [old] = repository.complete("PAY-101", finding())
+    reconfigure(repository, "verified_findings = false", "verified_findings = true")
+    story = Story(repository)
+    story.begin(*READER)
+    assert code(ask(story, old["item_id"])) == "finding_unavailable"
+
+
+def test_an_answer_names_nobody_and_no_other_task(repository: Repository, story: Story) -> None:
+    told = json.dumps(ask(story, story.found("PAY-101", "r1", claim())))
+    assert "harness-a" not in told and "PAY-101" not in told
+
+
+def test_a_claim_the_reader_may_not_see_is_not_hinted_at(make: Callable[..., Repository]) -> None:
+    principals = {"narrow": 'pipelines = ["payments:PAY-204", "payments:PAY-101"]'}
+    repository = make()
+    path = repository.root / ".ncp" / "config.toml"
+    path.write_text(path.read_text().replace("[principals.limited]", (
+        f'[principals.narrow]\nagent_id = "narrow"\ntoken_sha256 = "{"0" * 64}"\n{principals["narrow"]}\n'
+        "[principals.limited]")))
+    repository.config = load_config(cwd=repository.root)
+    repository.restart()
+    story = Story(repository)
+    story.begin(*READER, "narrow")
+    one = story.found("PAY-101", "r1", claim())
+    story.found("PAY-102", "r2", claim())
+    other = story.found("PAY-103", "r3", claim(CLAIM_500, path=CAPACITY))
+    seen = look(story, one, principal="narrow")
+    assert (seen["status"], seen["conflicts_with"], seen["origins"]) == (
+        "current", [], {"count": 1, "independence": "single"})
+    assert code(ask(story, other, principal="narrow")) == "finding_unavailable"
+
+
+def test_the_handle_of_somebody_else_or_of_a_closed_task(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    assert code(ask(story, item, principal="harness-a")) == "unknown_task"
+    repository.ok("on_task_complete", {"task_handle": story.handles[READER], "outcome": "success"}, principal="harness-b")
+    assert code(ask(story, item)) == "task_closed"
+
+
+def test_without_intelligence_the_scope_is_that_of_the_lifecycle(make: Callable[..., Repository]) -> None:
+    repository = make(extra="verified_findings = true\n")
+    told = repository.start("PAY-101", principal="harness-b")
+    scope = told["capabilities"]["findings"]
+    assert scope["project_id"] == "payments" and scope["workspace_id"] == repository.service.knowledge.guards.principal_scope
+    assert told["run_id"] != repository.start("PAY-101", principal="harness-b")["run_id"]
+
+
+# -- what it was made from ------------------------------------------------
+
+
+def derived(story: Story, parent: str, task_id: str = "PAY-204", run_id: str = "r9") -> str:
+    """Run r9 has accepted ``parent`` and concludes something from it."""
+    handle = story.handles[task_id, run_id]
+    saved = story.repository.ok("on_task_complete", {"task_handle": handle, "outcome": "success", "findings": [{
+        "key": "consumers", "text": "At most 250 consumers can read in parallel.", "paths": ["ops/consumers.toml"],
+        "evidence": [{"kind": "file", "ref": "ops/consumers.toml", "revision": REV_1}], "derived_from": [parent]}]},
+        principal="harness-b")
+    return saved["findings"][0]["item_id"]
+
+
+def test_only_what_this_run_has_accepted_can_be_built_on(repository: Repository, story: Story) -> None:
+    parent = story.found("PAY-101", "r1", claim())
+    told = {"task_handle": story.handles[READER], "outcome": "success", "findings": [
+        finding(derived_from=[parent])]}
+    assert repository.code("on_task_complete", told, principal="harness-b") == "items_outside_receipt"
+    accept(story, parent)
+    assert repository.send("on_task_complete", told, principal="harness-b")["status"] == "ok"
+
+
+@pytest.mark.parametrize("event, status", [
+    ("revoked", None), ("replaced", "stale"), ("changed", "stale"), ("expired", "expired"), ("disputed", "uncertain")])
+def test_what_happens_to_a_source_happens_to_what_was_made_from_it(
+        repository: Repository, story: Story, event: str, status: str | None) -> None:
+    parent = story.found("PAY-101", "r1", claim(valid_until="2099-01-01T00:00:00Z"))
+    accept(story, parent)
+    child = derived(story, parent)
+    story.begin("PAY-300", "r10")
+    seen = look(story, child, task=("PAY-300", "r10"))
+    assert seen["status"] == "current" and {s["ref"] for s in seen["sources"]} == {TOPICS, "ops/consumers.toml"}
+    own = [item["item_id"] for item in repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"])["items"]]
+    assert own == [child]
+    revision = REV_1
+    if event == "revoked":
+        repository.review().revoke(parent)
+    elif event == "replaced":
+        story.found("PAY-101", "r1b", claim("The events topic was removed."))
+    elif event == "changed":
+        revision = REV_2
+        repository.change(REV_1, REV_2, [TOPICS])
+    elif event == "expired":
+        with sqlite3.connect(repository.ledger.path) as connection:
+            connection.execute("UPDATE items SET valid_until=1 WHERE item_id=?", (parent,))
+    else:
+        story.found("PAY-103", "r3", claim(CLAIM_500, path=CAPACITY))
+    repository.restart()
+    answer = ask(story, child, task=("PAY-300", "r10"), revision=revision)
+    if status is None:
+        assert code(answer) == "finding_unavailable"
+    else:
+        assert result(answer)["finding"]["payload"]["status"] == status
+        assert result(answer)["finding"]["payload"]["claim"] is None
+    if event != "disputed":  # its own task does not get it either, also with the exchange off
+        assert repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"], revision=revision)["items"] == []
+        reconfigure(repository, "verified_findings = true", "verified_findings = false")
+        assert repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"], revision=revision)["items"] == []
+
+
+@pytest.mark.parametrize("length, status", [(2, "uncertain"), (MAX_STEPS, "current"), (MAX_STEPS + 2, "uncertain")])
+def test_a_circle_or_a_long_way_ends_and_is_called_unknown(
+        repository: Repository, story: Story, length: int, status: str) -> None:
+    items = [story.found(f"PAY-{100 + n}", f"r{n}", finding(f"Step {n} of the build is cached.", key="k",
+                                                            paths=[f"build/{n}.py"], symbols=[], evidence=[
+        {"kind": "commit", "ref": REV_1, "revision": REV_1}])) for n in range(100, 100 + length)]
+    with sqlite3.connect(repository.ledger.path) as connection:
+        for item, source in zip(items, items[1:] + ([items[0]] if length == 2 else []), strict=False):
+            connection.execute("UPDATE items SET derived_json=? WHERE item_id=?", (json.dumps([source]), item))
+    seen = look(story, items[0])
+    assert seen["status"] == status
+    assert (seen["origins"]["independence"] == "unknown") is (status == "uncertain")
+
+
+# -- contradictions -------------------------------------------------------
+
+
+def test_neither_time_nor_number_nor_a_verification_settles_a_contradiction(repository: Repository, story: Story) -> None:
+    old = story.found("PAY-101", "r1", claim())
+    accept(story, old)
+    story.begin("PAY-300", "r10")
+    new = story.found("PAY-102", "r2", claim(CLAIM_500, path=CAPACITY, effective_at="2026-06-09T00:00:00Z"))
+    story.found("PAY-103", "r3", claim(CLAIM_500, path="docs/other.md"))
+    for item, text in ((old, CLAIM_250), (new, CLAIM_500)):
+        seen = look(story, item)
+        assert (seen["status"], seen["claim"], seen["usable"]) == ("unresolved", text, False)
+        record = story.record(result(ask(story, item))["finding"], f"v-{item}", task=("PAY-300", "r10"))
+        assert code(story.verify(f"say-{item}", "", record, task=("PAY-300", "r10"))) == "verification_outdated"
+    assert look(story, new)["origins"] == {"count": 2, "independence": "independent"}
+
+
+@pytest.mark.parametrize("effective_at, status", [
+    ("2026-06-01T00:00:00Z", "superseded"), ("2026-05-31T23:59:59Z", "unresolved")])
+def test_a_reviewer_settles_only_what_took_effect_before(
+        repository: Repository, story: Story, effective_at: str, status: str) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    fact = repository.publish(CLAIM_500, evidence=[{"kind": "file", "ref": CAPACITY}], paths=[CAPACITY], symbols=[],
+                              subject=SUBJECT, effective_at=effective_at)
+    seen = look(story, item)
+    assert seen["status"] == status
+    assert (seen["superseded_by"], seen["conflicts_with"]) == ((fact, []) if status == "superseded" else (None, [fact]))
+    assert look(story, fact)["status"] == ("current" if status == "superseded" else "unresolved")
+
+
+def test_two_facts_that_contradict_each_other_settle_nothing(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    given = {"symbols": [], "subject": SUBJECT}
+    one = repository.publish(CLAIM_500, evidence=[{"kind": "file", "ref": CAPACITY}], paths=[CAPACITY], **given)
+    two = repository.publish("Every broker runs in one zone.", evidence=[{"kind": "file", "ref": "ops/zones.md"}],
+                             paths=["ops/zones.md"], **given)
+    repository.store.add_chunk_edges([ChunkEdge(src_chunk_id=one, dst_chunk_id=two, edge_type="contradicts")])
+    assert [look(story, i)["status"] for i in (one, two)] == ["unresolved", "unresolved"]
+    seen = look(story, item)
+    assert seen["status"] == "unresolved" and one in seen["conflicts_with"]
+
+
+@pytest.mark.parametrize("one, other, same_subject, expected", [
+    (CLAIM_250, CLAIM_500, True, True),
+    (CLAIM_250, CLAIM_500, False, True),
+    ("Retries are enabled.", "Retries are not enabled.", False, True),
+    ("Money is rounded half to even.", "Money is rounded half to odd.", False, True),
+    (CLAIM_250, CLAIM_250, True, False),
+    (CLAIM_250, "The page has 3 buttons and a long explanation of the invoice.", False, False)])
+def test_what_counts_as_a_contradiction(one: str, other: str, same_subject: bool, expected: bool) -> None:
+    assert contradicts(one, other, same_subject=same_subject) is expected
+    assert contradicts(other, one, same_subject=same_subject) is expected
+
+
+def test_a_claim_about_the_future_is_not_in_effect_and_contradicts_nothing(repository: Repository, story: Story) -> None:
+    now = story.found("PAY-101", "r1", claim())
+    later = story.found("PAY-102", "r2", claim(CLAIM_500, path=CAPACITY, effective_at="2099-01-01T00:00:00Z"))
+    assert [look(story, i)["status"] for i in (now, later)] == ["current", "uncertain"]
+
+
+# -- verifications --------------------------------------------------------
+
+
+def test_a_verification_counts_once_and_makes_no_origin(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    [stored] = repository.store.get_chunks_by_ids([item])
+    seen = result(ask(story, item))["finding"]
+    record = story.record(seen, "v1")
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(lambda n: repository.ok("verify_finding", {
+            "task_handle": story.handles[READER], "record": record}, principal="harness-b", request_id=f"c{n}"), range(16)))
+    assert sorted(a["status"] for a in answers) == ["accepted"] + ["duplicate"] * 15
+    assert accept(story, item, "v2") == "duplicate"  # another name for the same check
+    assert rows(repository, "SELECT COUNT(*) FROM verifications") == [(1,)]
+    assert look(story, item)["origins"] == {"count": 1, "independence": "single"}
+    [after] = repository.store.get_chunks_by_ids([item])
+    assert (after.base_trust, after.scope, after.src) == (stored.base_trust, stored.scope, stored.src)
+    told = story.record(seen, "v3", "unresolved")
+    assert code(story.verify("say again", "", told, request_id="r-again")) == "verification_conflict"
+
+
+def test_it_counts_for_the_run_that_checked_and_no_other(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item)
+    assert look(story, item)["usable"] is True
+    story.begin("PAY-204", "r10")
+    seen = look(story, item, task=("PAY-204", "r10"))
+    assert (seen["usable"], seen["verified"]) == (False, None)
+    story.begin("PAY-204", "r9")  # the same run, after a crash of the harness
+    assert look(story, item)["usable"] is True
+
+
+def test_a_rejection_disputes_it_for_everybody(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    story.begin("PAY-300", "r10")
+    accept(story, item, "v1", "rejected")
+    seen = look(story, item, task=("PAY-300", "r10"))
+    assert (seen["status"], seen["conflicts_with"], seen["usable"]) == ("unresolved", [], False)
+    assert repository.review().show(rows(repository, "SELECT candidate_id FROM candidates")[0][0])["verifications"] == {
+        "rejected": 1}
+
+
+def test_the_origin_cannot_verify_itself_nor_what_became_of_it(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    [candidate] = [c["candidate_id"] for c in repository.review().waiting()]
+    fact = repository.publish(CLAIM_250, candidate_id=candidate, evidence=[{"kind": "file", "ref": TOPICS}],
+                              paths=[TOPICS], symbols=[])
+    origin = ("PAY-105", "r1")
+    story.begin(*origin, "harness-a")
+    for name in (item, fact):
+        seen = result(ask(story, name, task=origin, principal="harness-a"))["finding"]
+        told = story.verify(f"say-{name}", "", story.record(seen, f"v-{name}", task=origin), task=origin,
+                            principal="harness-a")
+        assert code(told) == "not_independent"
+    seen = result(ask(story, fact))["finding"]
+    assert seen["payload"]["verification_method"] == "review" and "r1" != seen["payload"]["origin_run_id"]
+    assert accept(story, fact) == "accepted"
+
+
+def test_a_verification_is_about_the_files_as_they_were(tmp_path: Path) -> None:
+    checkout = Checkout(tmp_path / "payments")
+    one = checkout.commit(config__topics="250", docs__readme="a")
+    two = checkout.commit(docs__readme="b")
+    three = checkout.commit(config__topics="500")
+    repository = Repository(checkout.root, extra=SHARING)
+    story = Story(repository)
+    told = repository.ok("on_task_start", start("PAY-101", run_id="r1", revision=one))
+    item = repository.ok("on_task_complete", {
+        "task_handle": told["task_handle"], "outcome": "success", "findings": [claim(path="config/topics", evidence=[
+            {"kind": "file", "ref": "config/topics", "revision": one}])]})["findings"][0]["item_id"]
+    told = repository.ok("on_task_start", start(READER[0], run_id=READER[1], revision=one), principal="harness-b")
+    story.handles[READER] = told["task_handle"]
+    seen = result(ask(story, item, revision=two))["finding"]
+    record = story.record(seen, "v1")
+    [checked] = record["payload"]["checked_revisions"]
+
+    def say(revision: str, at: str, record_id: str = "v1") -> dict[str, Any]:
+        payload = {**record["payload"], "checked_revisions": [{**checked, "revision": at}]}
+        return repository.send("verify_finding", {"task_handle": story.handles[READER], "revision": revision, "record": {
+            **record, "record_id": record_id, "payload": payload}}, principal="harness-b")
+
+    assert code(say(two, three)) == "verification_outdated"  # looked at another file
+    assert code(say(three, three)) == "verification_outdated"  # it is over there
+    assert result(say(two, two))["status"] == "accepted"
+    assert look(story, item, revision=one)["usable"] is look(story, item, revision=two)["usable"] is True
+    seen = look(story, item, revision=three)
+    assert (seen["status"], seen["usable"], seen["claim"]) == ("stale", False, None)
+    assert look(story, item, revision=REV_3)["status"] == "uncertain"
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({"kind": "outcome"}, "invalid_request"), ({"kind": "finding"}, "invalid_request"),
+    ({"kind": "decision"}, "unsupported_record"), ({"schema_version": 2}, "unsupported_record"),
+    ({"project_id": "x"}, "scope_conflict"), ({"task_id": "PAY-1"}, "scope_conflict"),
+    ({"pipeline_id": "payments:PAY-1"}, "scope_conflict"), ({"occurred_at": "yesterday"}, "invalid_request")])
+def test_a_record_that_does_not_belong_here(
+        repository: Repository, story: Story, change: dict[str, Any], expected: str) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    record = {**story.record(result(ask(story, item))["finding"], "v1"), **change}
+    answer = story.verify("say", "", record)
+    assert code(answer) == expected and "yesterday" not in json.dumps(answer)
+    assert rows(repository, "SELECT COUNT(*) FROM verifications") == [(0,)]
+
+
+# -- outages --------------------------------------------------------------
+
+
+def test_an_outage_is_no_answer_about_a_finding(
+        repository: Repository, story: Story, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item)
+    record = story.record(result(ask(story, item))["finding"], "v9")
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise sqlite3.OperationalError("disk I/O error at /secret/path")
+
+    monkeypatch.setattr(type(repository.service.knowledge), "_guard", broken)
+    for answer in (ask(story, item), story.verify("say", "", record)):
+        assert code(answer) == "memory_unavailable" and "secret" not in json.dumps(answer)
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("locked"), LifecycleError("memory_unavailable")])
+def test_an_outage_of_the_hint_does_not_cost_the_context(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    fact = repository.publish(mandatory=True)
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise error
+
+    findings = repository.service.knowledge.findings
+    monkeypatch.setattr(type(findings), "offers", broken)
+    receipt = repository.context()
+    assert ([i["item_id"] for i in receipt["items"]], receipt["status"], receipt["finding_ids"]) == ([fact], "ready", [])
+
+
+def test_a_read_that_ends_after_its_time_changes_no_receipt(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository.publish()
+    service, late = repository.service, []
+    bounded = service.bounded
+
+    def too_slow(work: Callable[[], Any]) -> Any:
+        if work.__name__ != "read":
+            return bounded(work)
+        late.append(work)
+        raise LifecycleError("memory_unavailable") from TimeoutError()
+
+    decide = service._require_optional
+
+    def meanwhile(*args: Any) -> str:
+        late.pop()()  # it ends just now
+        return decide(*args)
+
+    monkeypatch.setattr(service, "bounded", too_slow)
+    monkeypatch.setattr(service, "_require_optional", meanwhile)
+    receipt = repository.context()
+    assert (receipt["status"], receipt["items"], receipt["context"]) == ("degraded", [], "")
+
+
+# -- receipts -------------------------------------------------------------
+
+
+def test_a_receipt_names_findings_and_never_shows_them(repository: Repository, story: Story) -> None:
+    mine = story.found("PAY-204", "r8", claim("The events topic is compacted.", key="mine"), principal="harness-b")
+    items = [story.found(f"PAY-{110 + n}", f"r{n}", claim(text, subject=None)) for n, text in enumerate((
+        "Consumer groups commit by hand.", "Old segments go to cold storage at night.", "A producer has to set a key.",
+        "Billing is the only writer.", "The schema registry checks every message.", "Lag is watched by the platform team.",
+        "Replays need a ticket."))]
+    asked = before(story.handles[READER], paths=[TOPICS])
+
+    def receipt(**changes: Any) -> dict[str, Any]:
+        return repository.ok("before_model_call", {**asked, **changes}, principal="harness-b", request_id=changes.pop(
+            "turn_id", "q1"))
+
+    first = receipt()
+    assert len(first["finding_ids"]) == MAX_OFFERS and set(first["finding_ids"]) <= set(items)
+    assert mine not in first["finding_ids"] and "Consumer groups" not in json.dumps(first)
+    one, two, *_ = first["finding_ids"]
+    repository.review().revoke(one)
+    assert receipt()["finding_ids"] == first["finding_ids"][1:]  # the replay
+    accept(story, two)
+    assert not {one, two} & set(receipt(turn_id="t-2")["finding_ids"])
+    assert receipt(turn_id="t-3", paths=["docs/unrelated.md"], text="x")["finding_ids"] == []
+
+
+# -- the hosts ------------------------------------------------------------
+
+
+def test_the_sdk_goes_the_whole_way(repository: Repository) -> None:
+    a = RepositoryMemory.open(repository.root, principal="harness-a", host="a")
+    b = RepositoryMemory.open(repository.root, principal="harness-b", host="b")
+    with a.task(repo="payments", revision=REV_1, task_id="PAY-101", run_id="r1") as task:
+        task.record(CLAIM_250, key="k", subject=SUBJECT, paths=[TOPICS], evidence=[{"kind": "file", "ref": TOPICS}],
+                    effective_at="2026-06-01T00:00:00Z")
+    assert task.result is not None
+    [found] = task.result["findings"]
+    with b.task(repo="payments", revision=REV_1, task_id="PAY-204") as task:
+        seen = task.resolve(found["item_id"])
+        assert (seen["finding"]["payload"]["claim"], seen["usable"]) == (CLAIM_250, False)
+        told = [task.verify(seen["finding"], "accepted", reason="source_read", evidence_refs=["c1"], record_id="v1")
+                for _ in range(2)]
+        assert told[0]["status"] == "accepted" and task.resolve(found["item_id"])["usable"] is True
+        with pytest.raises(LifecycleError, match="finding_unavailable"):
+            task.resolve("find_none")
+
+
+def test_mcp_lists_the_events_only_if_they_are_there(repository: Repository) -> None:
+    [tool] = [t for t in server.tools_for_config(repository.config) if t["name"] == "ncp_lifecycle"]
+    assert tool["inputSchema"]["properties"]["event"]["enum"] == list(contract.EVENTS)  # type: ignore[index]
+    handler = server.make_handlers(repository.store, config=repository.config)["ncp_lifecycle"]
+    answer = handler({"version": "1.0", "event": "on_task_start", "request_id": "m1", "payload": start(run_id="r1")})
+    told = answer if isinstance(answer, dict) else json.loads(answer)
+    assert told["result"]["capabilities"]["findings"]["finding"] == 1
+
+
+def test_a_reviewer_ends_only_what_they_may_see(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    review = repository.review()
+    review._may_see = lambda about: False  # type: ignore[method-assign]
+    with pytest.raises(ReviewRefused, match="no such fact"):
+        review.revoke(item)
+    assert look(story, item)["status"] == "current"
+
+
+def test_a_fact_cannot_be_dated_in_the_future(repository: Repository) -> None:
+    with pytest.raises(ReviewRefused, match="future"):
+        repository.publish(effective_at="2099-01-01T00:00:00Z")
