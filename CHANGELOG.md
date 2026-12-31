@@ -122,13 +122,17 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
-- pgvector, and SQLite when the query has an embedding, match words without regard to
-  case, accents and punctuation, as SQLite's full-text index does: `content` finds
-  `content,`, and `Skill` ranks like `skill`. A name such as `fix_payment_bug` or
-  `store.py` is a phrase there too and finds these words in a row. Matching turns of
-  `recent` are ranked the same way. **Rankings on pgvector change**, and a query that found nothing before
-  and was filled by trust and age may now have real matches. Nothing is stored
-  differently, so there is no migration.
+- pgvector, and SQLite when the query has an embedding, match the same words as
+  SQLite's full-text index: without regard to case, punctuation and the accents of
+  Latin letters. `content` finds `content,`, and `Skill` ranks like `skill`. A name
+  such as `fix_payment_bug` or `store.py` is a phrase there too and finds these
+  words in a row. The stores still rank in their own ways, and differ for
+  characters newer than Unicode 6.1 directly beside a word (see
+  `docs/NCP_HTTP_API.md`). Matching turns of `recent` are ranked the same way.
+  **Rankings on pgvector change**, and a query that found nothing before and was
+  filled by trust and age may now have real matches. Nothing is stored
+  differently, so there is no migration. Matching takes about twice as long
+  (`docs/NCP_BENCHMARK_LEXICAL_MATCHING.md`).
 - `AsyncPgvectorStore`: `async_get_decision` and `async_query_decisions` failed with a
   `KeyError` as soon as there was a decision to return.
 - A branch entry is no longer published twice after a restore from a backup that is

@@ -195,18 +195,52 @@ def normalize_query_terms(text: str) -> set[str]:
     return {term for term in text.lower().split() if term}
 
 
-_WORD_RE = re.compile(r"[^\W_]+")
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+
+# The combining marks that SQLite's tokenizer leaves out of a word. Any other mark ends it.
+_LEFT_OUT = frozenset(
+    chr(code)
+    for code in (*range(0x300, 0x305), *range(0x306, 0x30D), 0x30F, 0x311, 0x31B, *range(0x323, 0x329), 0x32D, 0x32E,
+                 0x330, 0x331)
+)
+
+
+class _Folding(dict[int, str]):
+    """For ``str.translate``: each character as SQLite's ``unicode61`` tokenizer takes it, worked out on first use."""
+
+    def __missing__(self, code: int) -> str:
+        self[code] = folded = self._fold(chr(code))
+        return folded
+
+    @staticmethod
+    def _fold(char: str) -> str:
+        if char in _LEFT_OUT:
+            return ""
+        category = unicodedata.category(char)
+        if category[0] not in "LN" and category != "Co":
+            return " "
+        small = char.casefold()
+        if len(small) > 1:
+            small = char.lower()[0]
+        # Only a Latin letter with one mark loses it: "é" is "e", but "が" is not "か".
+        parts = unicodedata.normalize("NFD", small)
+        return parts[0] if len(parts) == 2 and parts[0].isascii() else small
+
+
+_FOLDING = _Folding()
 
 
 def lexical_words(text: str) -> list[str]:
-    """The words of ``text`` in order, without case, accents and punctuation.
+    """The words of ``text`` in order, without case, punctuation and the accents of Latin letters.
 
-    These are the words that SQLite's full-text index finds, so that one query
-    matches the same chunks in every store.
+    These are the words that SQLite's full-text index (FTS5, ``unicode61``) finds, so that a query matches the
+    same chunks in every store. Compatibility forms stay what they are, as there: "ＡＰＩ" in full width is not
+    "api". One difference is known and left: SQLite takes a character that is newer than its own Unicode tables
+    (6.1, from 2012), such as "🤖" or "₽", for a letter. Here it is what Python's tables say, so it separates words.
     """
-    if not text.isascii():
-        text = "".join(char for char in unicodedata.normalize("NFKD", text) if not unicodedata.combining(char))
-    return _WORD_RE.findall(text.lower())
+    if text.isascii():
+        return _ASCII_WORD_RE.findall(text.lower())
+    return text.translate(_FOLDING).split()
 
 
 def lexical_query_terms(text: str) -> set[str]:
