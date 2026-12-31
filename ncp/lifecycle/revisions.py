@@ -82,6 +82,10 @@ class Git:
                 self._differences.popitem(last=False)
         return found
 
+    def has_path(self, revision: str, path: str) -> bool:
+        """Whether there is a file or a folder of that name in the revision."""
+        return _SHA.match(revision) is not None and self._run("cat-file", "-e", f"{revision}:{path}") is not None
+
     def read(self, revision: str, path: str) -> bytes | None:
         """The file as it was in that revision."""
         return self._run("cat-file", "blob", f"{revision}:{path}") if _SHA.match(revision) else None

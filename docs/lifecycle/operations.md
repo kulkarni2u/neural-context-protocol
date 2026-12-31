@@ -46,6 +46,7 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 | `replay_unavailable` | The server was restarted, or something in the receipt may no longer be shown. Ask with a new `attempt_id`. |
 | A finding has no `candidate_id` | `note` says why: `no_evidence`, `no_paths`, `task_not_successful`, `not_proposed`, `already_published`. |
 | `publish` says that git cannot answer | The project has no checkout with that revision. Fetch it, or `--attest` that you have seen the evidence. |
+| `publish` says that a path is not in the revision | It is misspelled, or was removed. A change to it would never be seen, so the fact is refused, also with `--attest`. |
 
 Logs have the kind of an error and where it was raised, never a value.
 

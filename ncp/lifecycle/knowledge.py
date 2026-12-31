@@ -8,6 +8,7 @@ private chunk global. A fact is a new chunk that a reviewer wrote
 from __future__ import annotations
 
 import copy
+import re
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -41,6 +42,7 @@ from ncp.types import BudgetContext, ChunkEdge, ConsciousBlock, NCPResponse, Sub
 # Reasons that are counted in a receipt, for items the caller could have read.
 _COUNTED = ("stale", "revision_uncertain", "expired")
 _WITHDRAWN_SECONDS = 30 * 86400.0
+_OWN_LINE = re.compile(r"\s*(?:evidence|applies to)\s*:", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,15 +305,15 @@ class GuardedKnowledge:
             pipeline_id=task.pipeline_id, finding_key=finding.key, text_sha256=records.text_digest(text),
             terms=frozenset(), paths=paths, symbols=tuple(dict.fromkeys(finding.symbols)), evidence=evidence,
             revision=task.revision, created_by=task.principal, derived_from=made_from)
-        if self.store.get_chunks_by_ids([item.item_id]):
-            return item, redactions
-        written = self.store.write(SubconsciousChunk(
+        written = bool(self.store.get_chunks_by_ids([item.item_id])) or self.store.write(SubconsciousChunk(
             chunk_id=item.item_id, layer="semantic", content=describe(text, finding.paths, finding.symbols, evidence),
             src="agent_inferred", base_trust=0.6, written_by=guard.agent_id(), pipeline_id=task.pipeline_id,
             scope="pipeline", source_refs=[e["evidence_id"] for e in evidence]), allow_duplicate=True)
         if not written:
             raise LifecycleError("memory_unavailable", "the store did not keep a finding")
-        if made_from:  # the store takes the links within the pipeline, and the ceilings on trust that go with them
+        # The store takes the links within the pipeline, and the ceilings on trust that go with them. Also when the
+        # chunk was there: an earlier try may have ended between the two.
+        if made_from:
             self.store.add_chunk_edges([
                 ChunkEdge(src_chunk_id=item.item_id, dst_chunk_id=source, edge_type="derived_from")
                 for source in made_from])
@@ -386,7 +388,8 @@ def describe(statement: str, paths: Sequence[str], symbols: Sequence[str], evide
         more = len(values) - limit
         return [value[:120] for value in values[:limit]] + ([f"+{more} more"] if more > 0 else [])
 
-    text = statement
+    # The lines below are NCP's own. A statement cannot have one that looks like them.
+    text = "\n".join("\\" + line if _OWN_LINE.match(line) else line for line in statement.splitlines())
     if paths or symbols:
         text += APPLIES + ", ".join([*some(paths), *some(symbols)])
     for entry in evidence[:3]:

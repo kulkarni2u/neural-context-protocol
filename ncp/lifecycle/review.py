@@ -248,6 +248,11 @@ class Review:
 
     def _checked(self, entry: ManifestFact, revision: str, attest: bool) -> tuple[dict[str, str], ...]:
         """The evidence at ``revision``, with who has seen it: git, or only the reviewer."""
+        git = self._knowledge.git
+        if git.has(revision):  # nobody would ever see a change of a path that is misspelled
+            for path in entry.paths:
+                if not git.has_path(revision, path):
+                    raise ReviewRefused(f"path {path} is not in {revision[:12]}")
         given = self._knowledge.evidence([{**e.model_dump(), "revision": revision} for e in entry.evidence])
         out = []
         for one in given:
