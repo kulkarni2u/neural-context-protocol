@@ -170,6 +170,9 @@ class Finding(_Shape):
     evidence: list[Evidence] = Field(default_factory=list, max_length=10)
     paths: Paths = Field(default_factory=list, description="What the finding depends on.")
     symbols: Symbols = Field(default_factory=list)
+    derived_from: Ids = Field(
+        default_factory=list, description="Items out of this task's receipts that the text was made from. "
+                                          "It is withheld as soon as one of them no longer holds.")
     propose: bool = Field(default=True, description="Queue it for a reviewer if it is eligible.")
 
 

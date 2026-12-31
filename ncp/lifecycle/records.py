@@ -1,0 +1,206 @@
+"""What the ledger knows about findings and facts: where each applies, what proves it, and whether it still holds.
+
+The text is not here. It is a chunk in the NCP store, under the same id. The
+ledger keeps the significant words of a published statement, to find it, and
+drops them when it is revoked.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from ncp.consistency.state import digest, dumps
+
+State = Literal["live", "stale", "revoked", "replaced"]
+
+SCHEMA = (
+    # A finding belongs to the pipeline of its task, a fact to the repository. State: see above.
+    """CREATE TABLE items (
+        item_id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL, pipeline_id TEXT NOT NULL,
+        finding_key TEXT, text_sha256 TEXT NOT NULL, terms_json TEXT NOT NULL, paths_json TEXT NOT NULL,
+        symbols_json TEXT NOT NULL, evidence_json TEXT NOT NULL, derived_json TEXT NOT NULL, revision TEXT NOT NULL, mandatory INTEGER NOT NULL,
+        created_by TEXT NOT NULL, created_at REAL NOT NULL, valid_until REAL, replaced_by TEXT)""",
+    "CREATE INDEX items_of ON items (kind, pipeline_id, state)",
+    """CREATE TABLE candidates (
+        candidate_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items (item_id), kind TEXT NOT NULL,
+        state TEXT NOT NULL, created_at REAL NOT NULL, decided_at REAL, decided_by TEXT, result_id TEXT)""",
+    "CREATE INDEX candidates_queued ON candidates (item_id) WHERE state = 'queued'",
+    # paths_json is NULL if it is not known what differs.
+    """CREATE TABLE changes (
+        old_revision TEXT NOT NULL, new_revision TEXT NOT NULL, paths_json TEXT, kind TEXT NOT NULL,
+        reported_by TEXT NOT NULL, reported_at REAL NOT NULL, PRIMARY KEY (old_revision, new_revision))""",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Item:
+    item_id: str
+    kind: Literal["finding", "fact"]
+    state: State
+    pipeline_id: str
+    finding_key: str | None
+    text_sha256: str
+    terms: frozenset[str]
+    # Including those of the evidence: a test that changed proves nothing any more.
+    paths: tuple[str, ...]
+    symbols: tuple[str, ...]
+    # evidence_id, kind, ref, revision, and checked_by for a fact.
+    evidence: tuple[Mapping[str, str], ...]
+    revision: str
+    created_by: str
+    mandatory: bool = False
+    valid_until: float | None = None
+    # Items a finding was made from, facts of the repository among them. The stores have no links across pipelines.
+    derived_from: tuple[str, ...] = ()
+
+    def evidence_given(self) -> list[dict[str, str]]:
+        """The evidence without what the ledger added to it."""
+        return [{key: entry[key] for key in ("kind", "ref", "revision")} for entry in self.evidence]
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    candidate_id: str
+    kind: Literal["finding", "revalidation"]
+    item: Item
+    created_at: float
+
+
+def spread(start: Iterable[str], links: Iterable[tuple[str, Iterable[str]]]) -> set[str]:
+    """Everything that was made, directly or not, from one of ``start``. ``links``: an item and what it was made from."""
+    links, seen, found = [(item_id, set(sources)) for item_id, sources in links], set(start), set()
+    while more := {item_id for item_id, sources in links if item_id not in seen and sources & seen}:
+        seen |= more
+        found |= more
+    return found
+
+
+def text_digest(text: str) -> str:
+    return digest("lifecycle-text", " ".join(text.split()).casefold())
+
+
+def evidence_id(repository_id: str, kind: str, ref: str, revision: str) -> str:
+    return f"ev_{digest(repository_id, kind, ref, revision)[:16]}"
+
+
+def add_item(connection: sqlite3.Connection, item: Item) -> None:
+    """Add an item. Adding it again changes nothing, its state included."""
+    connection.execute(
+        "INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        (item.item_id, item.kind, item.state, item.pipeline_id, item.finding_key, item.text_sha256,
+         dumps(sorted(item.terms)), dumps(list(item.paths)), dumps(list(item.symbols)),
+         dumps([dict(e) for e in item.evidence]), dumps(list(item.derived_from)), item.revision,
+         int(item.mandatory), item.created_by, time.time(), item.valid_until))
+
+
+def set_state(connection: sqlite3.Connection, item_ids: Iterable[str], state: State, *,
+              replaced_by: str | None = None) -> None:
+    for item_id in item_ids:
+        connection.execute("UPDATE items SET state=?, replaced_by=COALESCE(?, replaced_by) WHERE item_id=?",
+                           (state, replaced_by, item_id))
+        if state == "revoked":
+            connection.execute("UPDATE items SET terms_json='[]' WHERE item_id=?", (item_id,))
+
+
+def _item(row: sqlite3.Row) -> Item:
+    return Item(
+        row["item_id"], row["kind"], row["state"], row["pipeline_id"], row["finding_key"], row["text_sha256"],
+        frozenset(json.loads(row["terms_json"])), tuple(json.loads(row["paths_json"])),
+        tuple(json.loads(row["symbols_json"])), tuple(json.loads(row["evidence_json"])), row["revision"],
+        row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])))
+
+
+def facts(connection: sqlite3.Connection) -> list[Item]:
+    """Every fact that was ever published, whatever became of it."""
+    return [_item(row) for row in connection.execute("SELECT * FROM items WHERE kind='fact' ORDER BY item_id")]
+
+
+def findings(connection: sqlite3.Connection, pipeline_id: str) -> list[Item]:
+    return [_item(row) for row in connection.execute(
+        "SELECT * FROM items WHERE kind='finding' AND pipeline_id=? ORDER BY item_id", (pipeline_id,))]
+
+
+def findings_from(connection: sqlite3.Connection, item_ids: Iterable[str]) -> set[str]:
+    """The live findings of any pipeline that were made from one of ``item_ids``, directly or not."""
+    links = [(row[0], set(json.loads(row[1]))) for row in connection.execute(
+        "SELECT item_id, derived_json FROM items WHERE kind='finding' AND state='live' AND derived_json != '[]'")]
+    return spread(item_ids, links)
+
+
+def item(connection: sqlite3.Connection, item_id: str) -> Item | None:
+    row = connection.execute("SELECT * FROM items WHERE item_id=?", (item_id,)).fetchone()
+    return None if row is None else _item(row)
+
+
+def published_from(connection: sqlite3.Connection, pipeline_id: str) -> dict[str, str]:
+    """``{finding: the fact a reviewer published after looking at it}``. The fact is not derived from it."""
+    return {row[0]: row[1] for row in connection.execute(
+        "SELECT c.item_id, c.result_id FROM candidates c JOIN items i USING (item_id)"
+        " WHERE c.state='published' AND i.pipeline_id=? AND c.result_id IS NOT NULL", (pipeline_id,))}
+
+
+def queue(connection: sqlite3.Connection, item_id: str, kind: str) -> str:
+    """Wait for a reviewer. Queueing it again, while it waits, is the same entry."""
+    row = connection.execute(
+        "SELECT candidate_id FROM candidates WHERE item_id=? AND kind=? AND state='queued'", (item_id, kind)).fetchone()
+    if row is not None:
+        return str(row[0])
+    count = connection.execute("SELECT COUNT(*) FROM candidates WHERE item_id=?", (item_id,)).fetchone()[0]
+    candidate_id = f"cand_{digest(item_id, kind, count)[:20]}"
+    connection.execute("INSERT INTO candidates VALUES (?,?,?,'queued',?,NULL,NULL,NULL)",
+                       (candidate_id, item_id, kind, time.time()))
+    return candidate_id
+
+
+def candidates(connection: sqlite3.Connection, candidate_id: str | None = None) -> list[Candidate]:
+    """Those that wait, oldest first."""
+    rows = connection.execute(
+        "SELECT * FROM candidates WHERE state='queued' AND (? IS NULL OR candidate_id=?) ORDER BY created_at, rowid",
+        (candidate_id, candidate_id)).fetchall()
+    found = []
+    for row in rows:
+        about = item(connection, row["item_id"])
+        assert about is not None
+        found.append(Candidate(row["candidate_id"], row["kind"], about, row["created_at"]))
+    return found
+
+
+def decide(connection: sqlite3.Connection, item_id: str, state: str, *, by: str, result_id: str | None = None,
+           candidate_id: str | None = None) -> int:
+    """Close what waits about this item. How many entries that were."""
+    return connection.execute(
+        "UPDATE candidates SET state=?, decided_at=?, decided_by=?, result_id=?"
+        " WHERE state='queued' AND item_id=? AND (? IS NULL OR candidate_id=?)",
+        (state, time.time(), by, result_id, item_id, candidate_id, candidate_id)).rowcount
+
+
+def add_change(connection: sqlite3.Connection, old: str, new: str, paths: Sequence[str] | None, *, kind: str,
+               by: str) -> None:
+    """Remember what differs. Of two reports about the same step, everything either of them names differs."""
+    row = connection.execute(
+        "SELECT paths_json FROM changes WHERE old_revision=? AND new_revision=?", (old, new)).fetchone()
+    if row is not None and row["paths_json"] is not None:
+        paths = sorted({*json.loads(row["paths_json"]), *(paths or ())})
+    connection.execute("INSERT OR REPLACE INTO changes VALUES (?,?,?,?,?,?)",
+                       (old, new, None if paths is None else dumps(sorted(set(paths))), kind, by, time.time()))
+
+
+def changes(connection: sqlite3.Connection) -> dict[tuple[str, str], frozenset[str] | None]:
+    return {
+        (row["old_revision"], row["new_revision"]):
+            None if row["paths_json"] is None else frozenset(json.loads(row["paths_json"]))
+        for row in connection.execute("SELECT * FROM changes")}
+
+
+def item_counts(connection: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "items": {f"{row[0]}_{row[1]}": row[2] for row in connection.execute(
+            "SELECT kind, state, COUNT(*) FROM items GROUP BY kind, state")},
+        "waiting_for_review": connection.execute("SELECT COUNT(*) FROM candidates WHERE state='queued'").fetchone()[0],
+        "changes": connection.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
+    }

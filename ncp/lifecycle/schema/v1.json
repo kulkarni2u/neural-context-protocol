@@ -523,6 +523,18 @@
     "Finding": {
       "additionalProperties": false,
       "properties": {
+        "derived_from": {
+          "description": "Items out of this task's receipts that the text was made from. It is withheld as soon as one of them no longer holds.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 200,
+          "title": "Derived From",
+          "type": "array"
+        },
         "evidence": {
           "items": {
             "$ref": "#/$defs/Evidence"

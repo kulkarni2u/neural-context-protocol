@@ -1002,6 +1002,8 @@ class NCPResponse(NCPModel):
     # The selected context policy's identity (name/version/sha256/cap), the
     # same block ncp_get_context returns; None when no policy was selected.
     context_policy: dict[str, Any] | None = None
+    # The receipt of the turn's context; only with ``lifecycle`` (see ``ncp.lifecycle``).
+    receipt: dict[str, Any] | None = None
 
     @field_validator("model", "turn_id")
     @classmethod

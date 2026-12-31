@@ -18,6 +18,7 @@ from ncp.assembler import Assembler, AssemblyResult
 from ncp.config import NCPConfig, load_config
 from ncp.context_policy import ResolvedContextPolicy, resolve_context_policy
 from ncp.costs import calculate_cost
+from ncp.encoder import PidginEncoder
 from ncp.overview import DEFAULT_MAX_PIPELINES, DEFAULT_MAX_TOKENS, DEFAULT_SINCE_SECONDS
 from ncp.overview import overview as _build_overview
 from ncp.notify import (
@@ -53,6 +54,7 @@ from ncp.types import (
 if TYPE_CHECKING:
     from ncp.integration.reads import ProtectedStore
     from ncp.integration.visibility import ReadGuard
+    from ncp.lifecycle.owned import OwnedTurn
 
 _CONFIG: NCPConfig | None = None
 
@@ -681,6 +683,7 @@ def run(
     context_policy: str | None = None,
     guard: ReadGuard | None = None,
     task_id: str | None = None,
+    lifecycle: OwnedTurn | None = None,
 ) -> NCPResponse:
     """Run one blocking local-runtime call through an adapter.
 
@@ -690,15 +693,19 @@ def run(
     changes again, ``ReadInterrupted`` is raised. ``task_id`` names a task
     with a consistency contract: unless the contract is VALID before and
     after the call, ``RevalidationRequired`` is raised and no memo is used.
+
+    ``lifecycle`` comes from ``TaskSession.run`` (see ``ncp.lifecycle``). It
+    brings its own guard, store and configuration, and the response has the
+    receipt of the context. No memo is used then.
     """
 
     prepare = partial(
         _begin_turn,
         agent=agent, turn=turn, adapter=adapter or LocalAdapter(), budget=budget, query_text=query_text, store=store,
         config=config, k=k, diversity_limit=diversity_limit, max_tokens=max_tokens, context_policy=context_policy,
-        guard=guard, task_id=task_id,
+        guard=guard, task_id=task_id, lifecycle=lifecycle,
     )
-    if guard is None:
+    if guard is None and lifecycle is None:
         return _run_turn(prepare())
     from ncp.integration.reads import ReadInterrupted
 
@@ -723,6 +730,7 @@ def stream(
     context_policy: str | None = None,
     guard: ReadGuard | None = None,
     task_id: str | None = None,
+    lifecycle: OwnedTurn | None = None,
 ):
     """Yield a streamed response through the adapter.
 
@@ -737,7 +745,7 @@ def stream(
     started = _begin_turn(
         agent=agent, turn=turn, adapter=adapter or LocalAdapter(), budget=budget, query_text=query_text, store=store,
         config=config, k=k, diversity_limit=diversity_limit, max_tokens=max_tokens, context_policy=context_policy,
-        guard=guard, task_id=task_id,
+        guard=guard, task_id=task_id, lifecycle=lifecycle,
     )
     started.start = time.perf_counter()  # a stream's latency has never included assembly
     if started.memo is not None:
@@ -756,8 +764,10 @@ def stream(
                 chunks.append(chunk)
                 yield chunk
             started.check()
-        except Exception as exc:
-            started.log_interrupted(exc, "".join(chunks))
+        except BaseException as exc:
+            started.abandon(exc, sent=True if chunks else None)  # also if the caller closes the stream
+            if isinstance(exc, Exception):
+                started.log_interrupted(exc, "".join(chunks))
             raise
         content = "".join(chunks)
         response = started.response(content)
@@ -781,6 +791,9 @@ class _Turn:
     protected: ProtectedStore | None
     check: Callable[[], None]
     start: float
+    lifecycle: OwnedTurn | None = None
+    # Memory was out, so there is nothing to record and nowhere to record it.
+    unrecorded: bool = False
 
     def response(self, content: str) -> NCPResponse:
         return _build_response(
@@ -793,11 +806,18 @@ class _Turn:
         return _build_memo_response(agent=self.agent, adapter=self.adapter, memo=self.memo, start=self.start)
 
     def record(self, content: str, response: NCPResponse) -> NCPResponse:
-        return _finish_turn(
-            assembler=self.assembler, assembly=self.assembly, agent=self.agent, turn=self.turn, content=content,
-            response=response, memo=self.memo, memo_signature=self.memo_signature, policy_block=self.policy_block,
-            guarded=self.protected is not None,
-        )
+        if not self.unrecorded:
+            response = _finish_turn(
+                assembler=self.assembler, assembly=self.assembly, agent=self.agent, turn=self.turn, content=content,
+                response=response, memo=self.memo, memo_signature=self.memo_signature, policy_block=self.policy_block,
+                guarded=self.protected is not None,
+            )
+        return response if self.lifecycle is None else self.lifecycle.finish(response, self.assembly.context)
+
+    def abandon(self, exc: BaseException, *, sent: bool | None) -> None:
+        """Close the receipt of a call that did not end well. Nothing to do without one."""
+        if self.lifecycle is not None:
+            self.lifecycle.abandon(exc, self.assembly.context, sent=sent)
 
     def log_interrupted(self, exc: Exception, content: str) -> None:
         """The provider was called, so its cost counts even though the answer is thrown away."""
@@ -824,7 +844,12 @@ def _begin_turn(
     context_policy: str | None,
     guard: ReadGuard | None,
     task_id: str | None,
+    lifecycle: OwnedTurn | None = None,
 ) -> _Turn:
+    if lifecycle is not None:
+        if any(given is not None for given in (store, config, k, diversity_limit, context_policy, guard, task_id)):
+            raise ValueError("lifecycle brings its own store, config, limits and guard")
+        return _begin_lifecycle_turn(lifecycle, agent, turn, adapter, budget or BudgetContext(), query_text, max_tokens)
     resolved_config = config or _CONFIG or configure(cwd=Path.cwd())
     resolved_store = _guarded_store_argument(store, guard) or (None if guard else create_store(resolved_config))
     if task_id is not None and guard is None:
@@ -874,6 +899,34 @@ def _begin_turn(
     )
 
 
+def _begin_lifecycle_turn(
+    lifecycle: OwnedTurn, agent: ConsciousBlock, turn: str, adapter: BaseAdapter, budget: BudgetContext,
+    query_text: str | None, max_tokens: int | None,
+) -> _Turn:
+    from ncp.integration.reads import Emission
+
+    start = time.perf_counter()
+    found = lifecycle.assemble(
+        agent=agent, text=query_text or turn, budget=budget, ctx_window=adapter.ctx_window, max_tokens=max_tokens)
+    started = partial(
+        _Turn, turn=turn, adapter=adapter, config=lifecycle.config, memo_signature=None, memo=None, policy_block=None,
+        start=start, lifecycle=lifecycle)
+    if found is None:  # The agent block needs no memory.
+        bare = PidginEncoder().assemble(conscious=agent.capped(), chunks=[], whispers=[], budget=budget)
+        return started(
+            agent=agent, assembler=cast(Assembler, None), protected=None, check=_nothing, unrecorded=True,
+            assembly=AssemblyResult(context=bare, conscious=agent, chunks=[], whispers=[], pending_whisper_ids=[],
+                                    evicted_high_relevance=[], evicted_whispers=[]))
+    assembler, assembly = found
+    protected = cast("ProtectedStore", assembler.store)
+    try:
+        return started(agent=protected.check_agent(agent), assembler=assembler, assembly=assembly, protected=protected,
+                       check=Emission(protected, assembly, assembly.basis).check)
+    except Exception as exc:
+        lifecycle.abandon(exc, assembly.context, sent=False)
+        raise
+
+
 def _guarded_boundary(guard: ReadGuard, assembly: AssemblyResult) -> str:
     """Whose memo it is, and every source in its revision, those of earlier turns included."""
     sources = json.dumps(sorted((assembly.sources or {}).items()))
@@ -889,11 +942,16 @@ def _run_turn(started: _Turn) -> NCPResponse:
         started.check()
         return started.record(str(started.memo["result_summary"]), started.memo_response())
     _reset_usage(started.adapter)
-    content = started.adapter.call(started.assembly.context, started.turn)
+    try:
+        content = started.adapter.call(started.assembly.context, started.turn)
+    except BaseException as exc:
+        started.abandon(exc, sent=None)
+        raise
     response = started.response(content)
     try:
         started.check()
     except Exception as exc:
+        started.abandon(exc, sent=True)
         started.log_interrupted(exc, content)
         raise
     return started.record(content, response)

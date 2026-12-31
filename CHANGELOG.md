@@ -54,8 +54,19 @@ All notable changes to Neural Context Protocol will be documented in this file.
   `after_model_call`, `on_task_complete`, `on_repository_change`) with a published JSON
   Schema, examples and stable error codes. One project, its store and a ledger are bound
   to one repository; requests can be repeated; delivered, used and verified items are
-  reported separately, against a receipt. The ledger is a file of its own without any
-  text, so the store has no migration. `docs/lifecycle/README.md` is the contract.
+  reported separately, against a receipt. The ledger is a file of its own that holds no
+  text of a prompt or a finding, and the store has no migration.
+  `docs/lifecycle/README.md` is the contract.
+- Repository memory behind that contract. A task gets the facts of its repository that a
+  reviewer has verified, that match its paths, symbols or words, and whose files are the
+  same in its revision; and its own earlier notes. A finding of a task stays private, and
+  a reviewer publishes a statement of its own (`ncp lifecycle review`). A changed file
+  withholds what rests on it. Hosts: `ncp.lifecycle.RepositoryMemory` for Python,
+  `ncp.run` and `ncp.stream` through it, `ncp lifecycle serve --stdio` for any language,
+  and the MCP tool `ncp_lifecycle` with manual delivery. `ncp lifecycle setup` binds a
+  repository, `status` says what is wrong. Quickstart: `docs/lifecycle/quickstart.md`;
+  Python and Node.js hosts: `examples/15_lifecycle/`.
+- `NCPResponse.receipt`: the receipt of such a call, otherwise None.
 - Experimental, off by default: `[intelligence]`. `ncp_get_context` with `trace`
   returns a `retrieval.v1` record of the selected chunks (id, revision, reason,
   estimated tokens; never text), keeps `required_ids` whole or answers

@@ -1,37 +1,55 @@
-"""One repository on disk: a config, a SQLite store and a bound ledger, all synthetic."""
+"""One repository on disk: a config, a SQLite store, a sidecar and a bound ledger, all synthetic. No network."""
 
 from __future__ import annotations
 
 import itertools
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
 from ncp.config import load_config
-from ncp.lifecycle import Ledger, LifecycleService, bind_repository
+from ncp.lifecycle import Ledger, LifecycleService
+from ncp.lifecycle.review import Review
+from ncp.lifecycle.setup import set_up
+from ncp.principals import hash_token
 from ncp.stores.sqlite import SQLiteStore
 
 REV_1, REV_2, REV_3 = "a1" * 20, "b2" * 20, "c3" * 20
+HARNESSES = ("harness-a", "harness-b")
+STATEMENT = "Round money half to even, once, on the invoice total."
+TEST_FILE = "tests/test_rounding.py"
+TEST = {"kind": "test", "ref": f"{TEST_FILE}::test_half_even"}
 
 
 class Repository:
-    """``call`` sends an event as ``principal`` and returns the response of the wire."""
+    """``ok`` and ``code`` send an event as ``principal`` over the wire format."""
 
-    def __init__(self, root: Path, *, repository_id: str = "payments", extra: str = "", bind: bool = True) -> None:
+    def __init__(self, root: Path, *, repository_id: str = "payments", extra: str = "", bind: bool = True,
+                 principals: dict[str, str] | None = None) -> None:
         self.root = root
+        self.repository_id = repository_id
         (root / ".ncp").mkdir(parents=True, exist_ok=True)
+        people = {name: "" for name in HARNESSES} | {"rita": 'capabilities = ["verify"]'} | (principals or {})
         (root / ".ncp" / "config.toml").write_text(
-            f'[lifecycle]\nenabled = true\nrepository_id = "{repository_id}"\nprincipal = "harness-a"\n{extra}')
+            f'[embedding]\nenabled = false\n[lifecycle]\nenabled = true\nrepository_id = "{repository_id}"\nprincipal = "harness-a"\n{extra}\n'
+            + "".join(f'[principals.{name}]\nagent_id = "{name}"\ntoken_sha256 = "{hash_token(name)}"\n{more}\n'
+                      for name, more in people.items()))
         self.config = load_config(cwd=root)
-        self.store = SQLiteStore(self.config.store_path)
-        self.ledger = Ledger(root / self.config.lifecycle.ledger, create=bind)
+        self.store: Any = SQLiteStore(self.config.store_path)
+        self.ledger = Ledger(root / self.config.lifecycle.ledger)
         if bind:
-            bind_repository(self.ledger, self.config, self.store, by="operator")
+            set_up(self.config, self.store, reviewer="rita")
         self.ids = itertools.count(1)
         self.service = self.open()
 
     def open(self, **kwargs: Any) -> LifecycleService:
         """Another process, as far as memory is concerned."""
-        return LifecycleService(self.config, self.store, **kwargs)
+        return LifecycleService(self.config, SQLiteStore(self.config.store_path), **kwargs)
+
+    def restart(self) -> None:
+        self.store = SQLiteStore(self.config.store_path)
+        self.service = self.open()
 
     def send(self, event: str, payload: dict[str, Any], *, request_id: str | None = None,
              principal: str | None = None, version: str = "1.0") -> dict[str, Any]:
@@ -51,7 +69,64 @@ class Repository:
 
     def start(self, task_id: str = "PAY-101", *, revision: str = REV_1, modify_input: bool = True,
               **kwargs: Any) -> dict[str, Any]:
-        return self.ok("on_task_start", start(task_id, revision=revision, modify_input=modify_input), **kwargs)
+        return self.ok("on_task_start", start(
+            task_id, revision=revision, modify_input=modify_input, repository_id=self.repository_id), **kwargs)
+
+    # -- whole steps -----------------------------------------------------
+
+    def context(self, task_id: str = "PAY-204", *, revision: str = REV_1, principal: str = "harness-b",
+                **changes: Any) -> dict[str, Any]:
+        """The receipt a new task gets for its first turn."""
+        handle = self.start(task_id, revision=revision, principal=principal)["task_handle"]
+        return self.ok("before_model_call", before(handle, **changes), principal=principal)
+
+    def complete(self, task_id: str, *findings: dict[str, Any], revision: str = REV_1,
+                 principal: str = "harness-a", outcome: str = "success") -> list[dict[str, Any]]:
+        handle = self.start(task_id, revision=revision, principal=principal)["task_handle"]
+        return self.ok("on_task_complete", {"task_handle": handle, "outcome": outcome, "findings": list(findings)},
+                       principal=principal)["findings"]
+
+    def review(self, principal: str = "rita") -> Review:
+        return self.service.review(principal)
+
+    def publish(self, statement: str = STATEMENT, *, revision: str = REV_1, **changes: Any) -> str:
+        given = {"evidence": [TEST], "paths": ["billing/rounding.py"], "symbols": ["round_total"], "attest": True,
+                 **changes}
+        return self.review().publish(statement, revision=revision, **given)["item_id"]
+
+    def change(self, old: str, new: str, paths: list[str] | None, **kwargs: Any) -> dict[str, Any]:
+        return self.ok("on_repository_change", {
+            "repository_id": self.repository_id, "old_revision": old, "new_revision": new, "affected_paths": paths},
+            **{"principal": "rita", **kwargs})
+
+
+class Checkout:
+    """A git repository with nobody's settings in it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *arguments: str) -> str:
+        kept = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        return subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True, text=True, timeout=30,
+            env={**kept, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}).stdout.strip()
+
+    def commit(self, **files: str | None) -> str:
+        """Commit ``{path with __ for / and _py for .py: text}`` or, for None, a deletion."""
+        for name, text in files.items():
+            path = self.root / name.replace("__", "/").replace("_py", ".py")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text)
+            self.git("add", "-A", str(path))
+        self.git("commit", "-q", "--allow-empty", "-m", "change")
+        return self.git("rev-parse", "HEAD")
 
 
 def start(task_id: str = "PAY-101", **changes: Any) -> dict[str, Any]:
@@ -62,10 +137,17 @@ def start(task_id: str = "PAY-101", **changes: Any) -> dict[str, Any]:
 
 
 def before(handle: str, **changes: Any) -> dict[str, Any]:
-    return {"task_handle": handle, "turn_id": "t-1", "attempt_id": "a-1", "text": "Fix rounding", "max_tokens": 500,
-            **changes}
+    return {"task_handle": handle, "turn_id": "t-1", "attempt_id": "a-1", "text": "Fix rounding of the invoice total",
+            "max_tokens": 500, **changes}
 
 
 def after(handle: str, receipt_id: str, **changes: Any) -> dict[str, Any]:
     return {"task_handle": handle, "receipt_id": receipt_id, "attempt_id": "a-1", "dispatch": "sent",
             "outcome": "success", "delivered_ids": [], **changes}
+
+
+def finding(text: str = STATEMENT, *, key: str = "rounding", revision: str = REV_1, **changes: Any) -> dict[str, Any]:
+    return {"key": key, "text": text, "evidence": [{**TEST, "revision": revision}], "paths": ["billing/rounding.py"],
+            "symbols": ["round_total"], **changes}
+
+

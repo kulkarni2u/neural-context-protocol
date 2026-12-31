@@ -15,6 +15,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
+from uuid import uuid4
 
 from ncp.config import NCPConfig
 from ncp.consistency.state import digest
@@ -24,8 +25,10 @@ from ncp.lifecycle.contract import (
     AfterModelCall, BeforeModelCall, RepositoryChange, TaskComplete, TaskStart,
 )
 from ncp.lifecycle.errors import LifecycleError
-from ncp.lifecycle.ledger import Ledger, RequestKey, Task, new_id
-from ncp.lifecycle.source import KnowledgeSource, NoKnowledge, Selected, evidence_of
+from ncp.lifecycle.ledger import Ledger, RequestKey, StoredReceipt, Task, new_id
+from ncp.lifecycle.knowledge import GuardedKnowledge
+from ncp.lifecycle.review import Review
+from ncp.lifecycle.source import KnowledgeSource, Selected, evidence_of
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -52,13 +55,14 @@ class LifecycleService:
             raise LifecycleError("lifecycle_disabled")
         self.config = config
         self.store = store
-        self.ledger = Ledger(config.project_root / self.settings.ledger)
+        self.ledger = Ledger(
+            config.project_root / self.settings.ledger, lock_wait=self.settings.timeout_ms / 1000)
         self.principal = principal or self.settings.principal
-        self.knowledge: KnowledgeSource = knowledge or NoKnowledge(self.settings.repository_id)
+        self.knowledge: KnowledgeSource = knowledge or GuardedKnowledge(config, store, self.ledger)
         self._reads = threading.BoundedSemaphore(_MAX_READS)
         self._contexts: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
-        # Whether anything here must be in some context. Asked when a task starts, for the time of an outage.
+        # Whether anything here must be in some context, as last seen. For the time of an outage.
         self._mandatory = False
 
     # -- entry points ----------------------------------------------------
@@ -91,16 +95,47 @@ class LifecycleService:
         if not isinstance(request_id, str) or not 0 < len(request_id) <= 256 or any(
                 c.isspace() or ord(c) < 32 for c in request_id):
             raise LifecycleError("invalid_request", "request_id must be a token of at most 256 characters")
-        caller = principal or self.principal
-        if caller is None:
-            raise LifecycleError("access_denied", "the process has no configured principal")
-        key = RequestKey(self.settings.repository_id, caller, event, request_id)
+        key = self._key(event, request_id, principal)
         payload_digest = digest(contract.VERSION, told.model_dump(mode="json"))
         steps: dict[str, Callable[[Any, RequestKey, str], tuple[dict[str, Any], bool]]] = {
             "on_task_start": self._start, "before_model_call": self._before, "after_model_call": self._after,
             "on_task_complete": self._complete, "on_repository_change": self._change,
         }
-        return steps[event](told, key, payload_digest)
+        try:
+            return steps[event](told, key, payload_digest)
+        except Exception as exc:
+            if isinstance(exc, LifecycleError) or not is_outage(exc):
+                raise
+            raise LifecycleError("memory_unavailable") from exc
+
+    def _key(self, event: str, request_id: str, principal: str | None) -> RequestKey:
+        caller = principal or self.principal
+        if caller is None:
+            raise LifecycleError("access_denied", "the process has no configured principal")
+        return RequestKey(self.settings.repository_id, caller, event, request_id)
+
+    def review(self, principal: str) -> Review:
+        """The decisions of a reviewer, for trusted code that has authenticated ``principal``."""
+        if not isinstance(self.knowledge, GuardedKnowledge):
+            raise LifecycleError("capability_unavailable")
+        self._bound(self.settings.repository_id)
+        return Review(self.knowledge, principal)
+
+    def without_memory(self, asked: BeforeModelCall) -> dict[str, Any]:
+        """The receipt of a turn whose task could not even be started."""
+        return self._degraded(asked, LifecycleError("memory_unavailable"))
+
+    def issue_owned(self, asked: BeforeModelCall, principal: str | None,
+                    select: Callable[[Task, int], Selected]) -> dict[str, Any]:
+        """:meth:`_before` for a context that ``ncp.run`` assembles. The same rules, and the same receipt."""
+        key = self._key("before_model_call", f"run-{uuid4().hex}", principal)
+        return self._attempt(asked, key, digest(contract.VERSION, asked.model_dump(mode="json")), select)[0]
+
+    def close_owned(self, payload: dict[str, Any], principal: str | None, turn_id: str | None) -> dict[str, Any]:
+        """:meth:`_after` for a turn that ``ncp.run`` has recorded already, as ``turn_id``."""
+        told: AfterModelCall = contract.parse(AfterModelCall, payload)
+        key = self._key("after_model_call", f"run-{uuid4().hex}", principal)
+        return self._after(told, key, digest(contract.VERSION, payload), lambda *_: turn_id)[0]
 
     # -- the events ------------------------------------------------------
 
@@ -137,6 +172,11 @@ class LifecycleService:
         return self._once(key, payload_digest, work)
 
     def _before(self, told: BeforeModelCall, key: RequestKey, payload_digest: str) -> tuple[dict[str, Any], bool]:
+        return self._attempt(told, key, payload_digest,
+                             lambda task, budget: self.knowledge.select(task, told, budget=budget))
+
+    def _attempt(self, told: BeforeModelCall, key: RequestKey, payload_digest: str,
+                 select: Callable[[Task, int], Selected]) -> tuple[dict[str, Any], bool]:
         try:
             task = self._task(told.task_handle, key.principal)
             known = self.ledger.begin(key, payload_digest)
@@ -147,20 +187,20 @@ class LifecycleService:
         if known is not None:
             return self._again(task, known), True
         try:
-            return self.issue(task, told, key, lambda budget: self.knowledge.select(task, told, budget=budget))
+            return self._issue(task, told, key, select)
         except BaseException:
             self._forget(key)
             raise
 
-    def issue(self, task: Task, told: BeforeModelCall, key: RequestKey,
-              select: Callable[[int], Selected]) -> tuple[dict[str, Any], bool]:
+    def _issue(self, task: Task, told: BeforeModelCall, key: RequestKey,
+               select: Callable[[Task, int], Selected]) -> tuple[dict[str, Any], bool]:
         """Select within the time and the budget there is, and write the receipt."""
         budget = min(told.max_tokens, self.settings.max_context_tokens)
         revision = told.revision or task.revision
         started = time.perf_counter()
         degraded: str | None = None
         try:
-            chosen = self.bounded(lambda: select(budget))
+            chosen = self.bounded(lambda: select(task, budget))
         except LifecycleError as exc:
             if exc.code not in _OUTAGES:
                 raise
@@ -223,7 +263,9 @@ class LifecycleService:
             raise LifecycleError("replay_unavailable")
         return receipt
 
-    def _after(self, told: AfterModelCall, key: RequestKey, payload_digest: str) -> tuple[dict[str, Any], bool]:
+    def _after(self, told: AfterModelCall, key: RequestKey, payload_digest: str,
+               record: Callable[[Task, StoredReceipt, AfterModelCall], str | None] | None = None,
+               ) -> tuple[dict[str, Any], bool]:
         def work() -> Callable[[Any], dict[str, Any]]:
             task = self._task(told.task_handle, key.principal, closed=True)
             receipt = self.ledger.receipt(told.receipt_id, task.handle)
@@ -232,7 +274,7 @@ class LifecycleService:
             if receipt.attempt_id != told.attempt_id:
                 raise LifecycleError("unknown_receipt", "the receipt belongs to another attempt")
             _require_received(told, set(receipt.items))
-            turn_id = self.knowledge.record_turn(task, receipt, told)
+            turn_id = (record or self.knowledge.record_turn)(task, receipt, told)
 
             def apply(connection: Any) -> dict[str, Any]:
                 self.ledger.close_receipt(
@@ -316,6 +358,10 @@ class LifecycleService:
 
     def _require_optional(self, told: BeforeModelCall, exc: LifecycleError) -> str:
         """An outage only degrades what was optional. ``timeout`` or ``outage``, for the receipt."""
+        try:
+            self._mandatory = self.knowledge.has_mandatory()
+        except LifecycleError:
+            pass  # the ledger is out as well: what was seen last counts
         if told.required_item_ids or self._mandatory:
             raise LifecycleError("mandatory_unavailable", "memory cannot be used now") from exc
         return "timeout" if isinstance(exc.__cause__, TimeoutError) else "outage"

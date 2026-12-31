@@ -1,8 +1,8 @@
 """What the lifecycle remembers besides the store: bindings, tasks, receipts, and which request was answered how.
 
-One SQLite file, for its owner only. It has ids, digests and counts, no text of
-a task, an answer or a finding: those are in the NCP store, behind its access
-rules. The store does not know this file, so it can be switched off or deleted
+One SQLite file, for its owner only. It has ids, digests, paths, symbols and
+counts, and the significant words of published facts, but no text of a task, an
+answer or a finding: those are in the NCP store, behind its access rules. The store does not know this file, so it can be switched off or deleted
 without losing memory.
 
 Migrations are numbered and never edited after a release; add a new one. A file
@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from ncp.consistency.state import digest, dumps
+from ncp.lifecycle import records
 from ncp.lifecycle.errors import LifecycleError
 
 APPLICATION_ID = 0x4E43504C  # "NCPL"
-_LOCK_WAIT_SECONDS = 5.0
 
 _V1 = (
     """CREATE TABLE repository (
@@ -57,7 +57,7 @@ _V1 = (
     "CREATE INDEX receipts_open ON receipts (handle) WHERE closed_at IS NULL",
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1),)
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, records.SCHEMA))
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,10 +103,11 @@ def new_id(prefix: str) -> str:
 class Ledger:
     """Every call opens the file anew, so several processes and threads can share it."""
 
-    def __init__(self, path: Path, *, create: bool = False,
+    def __init__(self, path: Path, *, create: bool = False, lock_wait: float = 5.0,
                  migrations: Sequence[tuple[int, Sequence[str]]] = MIGRATIONS) -> None:
         """Only the set-up creates the file. If it went missing later, an empty one would forget what was revoked."""
         self.path = path
+        self._lock_wait = lock_wait
         self._migrations = tuple(migrations)
         self._checked = False
         if create:
@@ -122,7 +123,7 @@ class Ledger:
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
-            f"{self.path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=_LOCK_WAIT_SECONDS)
+            f"{self.path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=self._lock_wait)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
@@ -298,6 +299,12 @@ class Ledger:
                              {item["item_id"]: item["item_revision"] for item in items})
 
     @staticmethod
+    def received(connection: sqlite3.Connection, handle: str) -> set[str]:
+        """Every item this task was given in some receipt."""
+        return {row[0] for row in connection.execute(
+            "SELECT DISTINCT item_id FROM receipt_items JOIN receipts USING (receipt_id) WHERE handle=?", (handle,))}
+
+    @staticmethod
     def close_receipt(
         connection: sqlite3.Connection, receipt_id: str, *, dispatch: str, outcome: str,
         delivered: Sequence[str] | None, used: Sequence[str] | None, verified: Sequence[str] | None,
@@ -332,6 +339,7 @@ class Ledger:
             latencies = sorted(row[0] for row in connection.execute(
                 "SELECT assembly_ms FROM receipts ORDER BY created_at DESC LIMIT 1000"))
             return {
+                **records.item_counts(connection),
                 "schema_version": self._version(connection),
                 "tasks": by("SELECT CASE WHEN closed_at IS NULL THEN 'open' ELSE 'closed' END, COUNT(*) FROM tasks"
                             " GROUP BY 1"),

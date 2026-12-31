@@ -6,7 +6,8 @@ fact in the request it sends, without a tool call and without a line in the prom
 that asks for it.
 
 This is off unless a project turns it on with `[lifecycle]`. Switched off, NCP reads
-and writes exactly what it did before.
+and writes exactly what it did before. Start with the
+[five-minute quickstart](./quickstart.md).
 
 ## The contract
 
@@ -54,7 +55,7 @@ A request is `{"version", "event", "request_id", "payload"}`, a response
 | `status` | `reason` | What to do |
 | --- | --- | --- |
 | `ready` | | Put `context` into the request as data. |
-| `empty` | `nothing_relevant`, `budget`, `no_knowledge` | Send the request without it. |
+| `empty` | `nothing_relevant`, `withheld`, `budget`, `no_knowledge` | Send the request without it. |
 | `degraded` | `timeout`, `outage` | Send the request without it. Memory could not be asked. |
 
 If something that *must* be in the context is missing or does not fit, the answer is
@@ -88,9 +89,102 @@ Codes are stable within a major version. The messages are not.
 | `memory_unavailable` | yes |  | The store or the ledger cannot be used now. |
 | `internal_error` | yes |  | A defect. The log on stderr has its kind. |
 
+## What a task is shown
+
+Everything is read through the guard of [protected knowledge](../integration/README.md),
+as the principal of the task and in the pipeline of the task. On top of that:
+
+- **Facts of the repository.** Only what a reviewer published here. A chunk that is
+  merely `global` in the store is not a fact.
+- **Relevant ones.** A fact has to match a path or a symbol of the turn, or share at
+  least two significant words with its text. `reasons` in the receipt says which:
+  `path_match`, `symbol_match`, `text_match`; `mandatory` or `required` if it had to be
+  there; `same_task` for a private note.
+- **Ones that hold.** The files a fact depends on, its test included, have to be the same
+  in the revision of the task as in the one it was verified against. Git answers that;
+  where it cannot, an unbroken chain of reported changes does. If neither can, the fact
+  is withheld as `revision_uncertain`. Two facts that hold and contradict each other are
+  both withheld (`conflicted`).
+- **Private notes of the same task**, from an earlier run of it.
+- **Nothing made from what no longer holds.** A finding names in `derived_from` the items
+  it was made from. If one of them goes, it goes as well.
+
+`withheld` in the receipt has the number of items for each reason, no ids. What a
+principal may not read is not counted.
+
+A repeat of the same request is checked again. If anything in the first answer may no
+longer be shown, it is `replay_unavailable`, never the old text.
+
+## From a finding to a fact
+
+`on_task_complete` keeps findings in the pipeline of their task. Secrets are redacted
+before anything is written; a path, symbol or reference that looks like one is refused.
+A finding of a successful task that has evidence and paths waits for a reviewer.
+
+Only a principal with the capability `verify` decides, and not the one that captured the
+finding. What it publishes is a new statement with evidence of its own, looked up in git
+at the merged revision. The private finding is neither copied nor made global. If a
+similar fact exists, publishing is refused until the reviewer says whether the new one
+supersedes it or is distinct from it.
+
+A repository starts empty, or with a file of facts that a reviewer has read:
+
+```json
+{"repository_id": "payments", "revision": "<full SHA>", "facts": [{
+  "statement": "Round money half to even, once, on the invoice total.",
+  "paths": ["billing/rounding.py"],
+  "evidence": [{"kind": "test", "ref": "tests/test_rounding.py::test_half_even", "revision": "<full SHA>"}]}]}
+```
+
+`ncp lifecycle review load facts.json` shows the plan, its problems and a digest;
+`--reviewed DIGEST` loads exactly that. Services, tables and topics belong in the
+[ontology](../NCP_ONTOLOGY.md), which has `scan` and `seed` for them.
+
+| `ncp lifecycle ...` | |
+| --- | --- |
+| `setup` | Bind project, store and ledger. |
+| `status` | Can it be used, and if not, why. Counts, no ids. |
+| `serve --stdio` | The contract for one host. |
+| `change` | Report a merge. |
+| `schema` | The JSON Schema, or `--examples`. |
+| `review list`, `show`, `facts` | What waits, and what was published. |
+| `review publish`, `reject`, `revoke`, `revalidate` | Decide. |
+| `review load` | Start with facts from a JSON file: the plan first, then exactly that. |
+
+A reviewer proves who they are with a token, in `NCP_REVIEWER_TOKEN` or at the prompt.
+There is no event and no MCP tool for a decision: a model cannot make one.
+
+## If something is missing
+
+| | |
+| --- | --- |
+| The store fails or needs longer than `timeout_ms` | `degraded`, empty context, the work goes on |
+| The same, while a mandatory fact exists | blocked: nobody can tell whether it applies |
+| A mandatory fact that applies is stale, contradicted or does not fit | blocked, with the reason |
+| Access denied, repository unknown or ambiguous | an error; nothing wider is tried |
+
+## Configuration
+
+```toml
+[lifecycle]
+enabled = true
+repository_id = "payments"
+principal = "claude-code"       # who the SDK and stdio act as, unless they are told otherwise
+change_principals = ["ci"]      # may report merges, besides reviewers
+max_context_tokens = 840        # at most this much, whatever a host asks for
+max_items = 6
+timeout_ms = 2000
+retention_days = 90             # of closed tasks, receipts and request ids
+```
+
+`sidecar`, `access_policy`, `principal_scope` and `witness` mean the same as in
+`[knowledge]`, whose values are used if that is enabled.
+
 ## The ledger
 
-`.ncp/lifecycle.db` has bindings, tasks, receipts and request ids. It holds ids,
-digests and counts, no text. It is a file of its own: the NCP store has no new table
+`.ncp/lifecycle.db` has bindings, tasks, receipts, request ids, and what is known about
+findings and facts: ids, digests, counts, paths, symbols and evidence references. It
+holds no text of a prompt, a finding or an answer. Of a published fact it has the
+significant words, to find it by, and drops them when the fact is revoked. It is a file of its own: the NCP store has no new table
 and no migration, so an older package can go on with it. The ledger is migrated by the
 first process that opens it; a package that is older than the ledger refuses it.

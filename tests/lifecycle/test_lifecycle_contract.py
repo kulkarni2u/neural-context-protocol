@@ -17,6 +17,7 @@ from ncp.config import load_config
 from ncp.lifecycle import ERROR_CODES, Ledger, LifecycleError, LifecycleService, bind_repository, build_schema, published
 from ncp.lifecycle.contract import EVENTS, RESULTS
 from ncp.lifecycle.ledger import MIGRATIONS
+from ncp.lifecycle.setup import set_up
 from ncp.lifecycle.source import NoKnowledge, Selected, SelectedItem
 from ncp.stores.sqlite import SQLiteStore
 
@@ -139,7 +140,7 @@ def test_a_task_starts_on_the_bound_repository(repository: Repository) -> None:
     assert (task["pipeline_id"], task["principal"], task["repository_id"]) == (
         "payments:PAY-101", "harness-a", "payments")
     assert task["capabilities"] == {
-        "delivery": "automatic", "report_delivery": True, "knowledge": False, "repository_change": False}
+        "delivery": "automatic", "report_delivery": True, "knowledge": True, "repository_change": False}
 
 
 def test_a_host_that_cannot_change_its_input_gets_manual_delivery(repository: Repository) -> None:
@@ -158,10 +159,9 @@ def test_an_issue_key_or_a_folder_does_not_name_a_repository(repository: Reposit
 
 def test_two_repositories_cannot_share_a_store(repository: Repository, tmp_path: Path) -> None:
     other = Repository(tmp_path / "other", repository_id="other")
-    other.store = repository.store
     with pytest.raises(LifecycleError, match="ambiguous_binding"):
         bind_repository(other.ledger, other.config, repository.store, by="operator", replace=True)
-    other.service = other.open()
+    other.service = LifecycleService(other.config, repository.store)
     assert other.code("on_task_start", start(repository_id="other")) == "ambiguous_binding"
 
 
@@ -174,8 +174,8 @@ def test_a_project_that_moved_is_ambiguous_until_it_is_bound_again(repository: R
     assert LifecycleService(config, store).handle(request)["error"]["code"] == "ambiguous_binding"
     with pytest.raises(LifecycleError, match="ambiguous_binding"):
         bind_repository(ledger, config, store, by="operator")
-    assert bind_repository(ledger, config, store, by="operator", replace=True) is True
-    assert bind_repository(ledger, config, store, by="operator") is False
+    assert set(set_up(config, store, reviewer="rita", replace=True).values()) == {True, False}
+    assert not any(set_up(config, store, reviewer="rita").values())
     assert LifecycleService(config, store).handle(request)["status"] == "ok"
 
 
@@ -306,6 +306,7 @@ def test_completing_a_task_closes_it_and_its_open_attempts(repository: Repositor
 
 
 def test_without_memory_nothing_is_offered_and_nothing_is_pretended(repository: Repository) -> None:
+    repository.service = repository.open(knowledge=NoKnowledge("payments"))
     handle = repository.start()["task_handle"]
     receipt = repository.ok("before_model_call", before(handle))
     assert (receipt["status"], receipt["reason"], receipt["context"], receipt["items"]) == (
