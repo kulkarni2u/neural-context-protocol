@@ -324,8 +324,8 @@ def review_reject_command(cwd: Path | None, candidate_id: str) -> None:
 @click.argument("fact_id")
 def review_revoke_command(cwd: Path | None, fact_id: str) -> None:
     """Withdraw a fact, or a finding, for good, with everything that was made from it."""
-    _run(lambda: _review(cwd).revoke(fact_id))
-    _echo({"item_id": fact_id, "state": "revoked"})
+    waiting = _run(lambda: _review(cwd).revoke(fact_id))
+    _echo({"item_id": fact_id, "state": "revoked", **({"to_revalidate": waiting} if waiting else {})})
 
 
 @review_group.command("revalidate")

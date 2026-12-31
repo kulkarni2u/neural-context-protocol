@@ -87,7 +87,7 @@ All notable changes to Neural Context Protocol will be documented in this file.
   sees it only as far as it may read that task, and may use it only after it has checked
   it itself. Every answer is made anew: a withdrawn finding is gone at once, reports of
   one source count once, and a contradiction stays until a reviewer settles it. The
-  ledger gets three tables of its own when it is turned on; no version changes and no
+  ledger gets four tables of its own when it is turned on; no version changes and no
   store is migrated. `docs/intelligence/findings.md` is the contract, with fixtures for
   clients (`tests/fixtures/intelligence_v1`, version 2, F04 and F05).
 - `ncp lifecycle review revoke` also ends a finding that the reviewer may see, and

@@ -86,7 +86,7 @@ the defaults and the names of the tests in this table true.
 | 7.6 | reviewed publication: only by a reviewer | `ncp lifecycle review` | a reviewer's token | a global chunk that ordinary reads see, too | reviewer | local | same | `tests/lifecycle/test_lifecycle_hosts.py::test_set_up_review_and_status_from_a_plain_project` |
 | 7.6 | `lifecycle.change_principals = []` | `[lifecycle]` | `lifecycle.enabled` | these may report a merge, which withdraws facts | operator | local | same | `tests/lifecycle/test_lifecycle_knowledge.py::test_only_a_reviewer_or_a_named_principal_reports_changes` |
 | 8A | `experience.profile = "legacy"` | `ncp lifecycle setup`, `ncp lifecycle migrate` | – | defaults only | operator | none | – | `tests/lifecycle/test_lifecycle_profiles.py::test_without_the_table_nothing_changes` |
-| 8A | `lifecycle.verified_findings = false` | `[lifecycle]`, `[experience]` | `lifecycle.enabled` | three tables in the ledger; findings of one task may be offered to another that may read them | operator; the receiver checks each | local; no model is called | **on** once the repository is bound | `tests/lifecycle/test_lifecycle_findings.py::test_switched_off_the_contract_is_what_it_was` |
+| 8A | `lifecycle.verified_findings = false` | `[lifecycle]`, `[experience]` | `lifecycle.enabled` | four tables in the ledger; findings of one task may be offered to another that may read them | operator; the receiver checks each | local; no model is called | **on** once the repository is bound | `tests/lifecycle/test_lifecycle_findings.py::test_switched_off_the_contract_is_what_it_was` |
 
 ### For a later review
 

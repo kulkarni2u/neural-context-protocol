@@ -27,7 +27,7 @@ from ncp.integration.visibility import ReadGuard
 from ncp.lifecycle import records
 from ncp.lifecycle.contract import AfterModelCall, BeforeModelCall, Finding, RepositoryChange, TaskComplete
 from ncp.lifecycle.errors import LifecycleError
-from ncp.lifecycle.findings import Findings, add_detail, require_details
+from ncp.lifecycle.findings import Findings, add_detail, has_detail, require_details
 from ncp.lifecycle.ledger import Ledger, RequestKey, StoredReceipt, Task
 from ncp.lifecycle.matching import Question, match
 from ncp.lifecycle.reading import (
@@ -289,9 +289,12 @@ class GuardedKnowledge:
             facts = {fact.text_sha256: fact.item_id for fact in records.facts(connection) if fact.state == "live"}
             for finding, (item, redactions) in zip(told.findings, saved, strict=True):
                 before = earlier.get(item.finding_key)
+                known = records.item(connection, item.item_id) is not None
                 records.add_item(connection, item)
                 if self.findings is not None:
-                    add_detail(connection, item.item_id, run_id=task.run_id, effective_at=finding.effective_at,
+                    # Recorded before this was on: nobody knows by which run, and this one was not the first.
+                    lost = known and not has_detail(connection, item.item_id)
+                    add_detail(connection, item.item_id, run_id=None if lost else task.run_id, effective_at=finding.effective_at,
                                subject=finding.subject)
                 if before is not None and before.item_id != item.item_id:
                     self.store.supersede(before.item_id, item.item_id)
@@ -353,18 +356,23 @@ class GuardedKnowledge:
                 fact for fact in records.facts(connection) if fact.state == "live" and any_touches(fact.paths, paths)
                 # A report that comes late says nothing about a fact that was verified on the new files.
                 and not unchanged(told.new_revision, fact.revision, fact.paths, git=self.git, edges=edges)]
-            for fact in affected:
-                self.withdraw(fact.item_id, by=principal)
             ids = [fact.item_id for fact in affected]
-            records.set_state(connection, ids, "stale")
+            again = self.set_aside(connection, ids, by=principal)
             derived = records.findings_from(connection, ids)
             return {
                 "invalidated_ids": ids,
-                "revalidation_ids": [records.queue(connection, item_id, "revalidation") for item_id in ids],
+                "revalidation_ids": again,
                 "withheld_ids": self._visible_to(principal, derived | made_from(self.store, [*ids, *derived])),
             }
 
         return apply
+
+    def set_aside(self, connection: sqlite3.Connection, fact_ids: Sequence[str], *, by: str) -> list[str]:
+        """Withhold facts from everybody until a reviewer has verified them again. The candidates that wait for that."""
+        for item_id in fact_ids:
+            self.withdraw(item_id, by=by)
+        records.set_state(connection, fact_ids, "stale")
+        return [records.queue(connection, item_id, "revalidation") for item_id in fact_ids]
 
     def _visible_to(self, principal: str, chunk_ids: set[str]) -> list[str]:
         """Those of ``chunk_ids`` in pipelines this principal may use. The rest are withheld without being named."""

@@ -127,7 +127,7 @@ of the reader: those of the author are not told. `occurred_at` is when NCP looke
 | --- | --- |
 | `current` | Holds in this revision, and nothing readable contradicts it. |
 | `unresolved` | Another claim that may hold contradicts it, or a run or reviewer rejected it. Both sides keep their claim. |
-| `superseded` | Replaced by its author under the same `key`, or settled by a reviewer. |
+| `superseded` | Replaced by its author under the same `key`, or settled by a reviewer, who may also have replaced the fact that was published from it. |
 | `stale` | A file it rests on is different in this revision, or something it was made from is over. |
 | `expired` | It, or something it was made from, is past `valid_until`. |
 | `uncertain` | Nobody can tell: git does not know the revisions, the way to its evidence is too long or goes in a circle, or it is not in effect yet. |
@@ -149,6 +149,8 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 
 ## How it is decided
 
+- **Who found it.** The same words in the same task are one finding, and every run that
+  has recorded them is an origin: none of them can verify it.
 - **Independence.** Reports that share a run, a file, a commit or something they were made
   from have one origin, however many there are. A report without evidence, or made from a
   note without any, makes it `unknown`. Only what the reader may see is counted.
@@ -168,21 +170,32 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 
 A reviewer who may see a finding ends it with `ncp lifecycle review revoke ID`. From then
 on every question about it, and about what was made from it, is `finding_unavailable`,
-also a repeated one and after a restart. A client that has the text has to ask again
+also a repeated one and after a restart.
+
+- Revoking a **fact** also ends the finding it was published from.
+- A **fact** that was published from the finding, or from something made of it, is withheld
+  from everybody and waits as a candidate for `review revalidate`: it has evidence of its
+  own, and a reviewer has to say whether that is enough. `revoke` prints these facts.
+- A finding made from something withdrawn cannot be published.
+
+A client that has the text has to ask again
 before it uses it: NCP cannot take back what it has given out.
 
 ## Turn it off
 
-Set `verified_findings = false` and restart, or run `ncp lifecycle migrate --rollback`.
+Set `verified_findings = false` and restart. If `ncp lifecycle migrate --apply` turned it
+on, `ncp lifecycle migrate --rollback` does the same; it undoes only that, and not the
+profile of a new project or a setting of your own.
 Nothing is deleted. Findings, verifications and decisions stay in the ledger and are there
 when it is turned on again.
 
-- Three tables are added to `.ncp/lifecycle.db` when it is first used: `finding_details`,
-  `task_runs`, `verifications`. The version of the file does not change and no other table
+- Four tables are added to `.ncp/lifecycle.db` when it is first used: `finding_details`,
+  `finding_runs`, `task_runs`, `verifications`. The version of the file does not change and no other table
   does, so the previous package goes on using it. No store is migrated.
 - Findings recorded while it was off, or by an older package, have no known run. They are
   shown to their own task as before and cannot be resolved by another.
-- A finding that was made from one of another task, and a withdrawal, stay in force.
+- A finding that was made from one of another task stays withheld if that one is
+  withdrawn. An older package does not check this for the notes of a task's own.
 - **Turning off `[lifecycle]` does not withdraw what was published.** Facts are global
   chunks of the store, and ordinary reads see them. To end one, `review revoke` it first.
 

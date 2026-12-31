@@ -84,8 +84,11 @@ class Ground:
 
     items: Mapping[str, Item]
     details: Mapping[str, Detail]
+    # finding -> every run that has recorded it.
+    runs: Mapping[str, frozenset[str]]
     # item id -> what was decided about it, or "queued".
     decided: Mapping[str, frozenset[str]]
+    # finding -> the fact that was published after looking at it, in its latest version.
     published: Mapping[str, str]
     verdicts: Mapping[str, tuple[Verdict, ...]]
     edges: Edges
@@ -117,25 +120,24 @@ class State:
 
 
 def read_ground(connection: sqlite3.Connection) -> Ground:
-    found: dict[str, Item] = {}
-    details: dict[str, Detail] = {}
-    for item, created_at in records.everything(connection):
-        found[item.item_id] = item
-        details[item.item_id] = Detail(None, created_at)
+    every = records.everything(connection)
+    items, published = records.as_decided(connection, [item for item, _ in every])
+    details = {item.item_id: Detail(None, created_at) for item, created_at in every}
+    runs: dict[str, set[str]] = {}
+    for row in connection.execute("SELECT item_id, run_id FROM finding_runs"):
+        runs.setdefault(row["item_id"], set()).add(row["run_id"])
     for row in connection.execute("SELECT * FROM finding_details"):
         details[row["item_id"]] = Detail(
             row["run_id"], row["effective_at"], row["subject"], frozenset(json.loads(row["distinct_json"])))
     decided: dict[str, set[str]] = {}
-    published: dict[str, str] = {}
-    for row in connection.execute("SELECT item_id, state, result_id FROM candidates WHERE kind='finding' ORDER BY rowid"):
+    for row in connection.execute("SELECT item_id, state FROM candidates WHERE kind='finding'"):
         decided.setdefault(row["item_id"], set()).add(row["state"])
-        if row["state"] == "published" and row["result_id"] is not None:
-            published[row["item_id"]] = row["result_id"]
     verdicts: dict[str, list[Verdict]] = {}
     for row in connection.execute("SELECT * FROM verifications ORDER BY rowid"):
         verdicts.setdefault(row["finding_id"], []).append(Verdict(
             row["principal"], row["run_id"], row["decision"], json.loads(row["checked_json"]), row["revision"]))
-    return Ground(found, details, {k: frozenset(v) for k, v in decided.items()}, published,
+    return Ground({item.item_id: item for item in items}, details, {k: frozenset(v) for k, v in runs.items()},
+                  {k: frozenset(v) for k, v in decided.items()}, published,
                   {k: tuple(v) for k, v in verdicts.items()}, records.changes(connection))
 
 
@@ -144,6 +146,12 @@ def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | No
     connection.execute("INSERT OR IGNORE INTO finding_details VALUES (?,?,?,?,?)", (
         item_id, run_id, time.time() if effective_at is None else datetime.fromisoformat(effective_at).timestamp(),
         subject, dumps(sorted(distinct))))
+    if run_id is not None:
+        connection.execute("INSERT OR IGNORE INTO finding_runs VALUES (?,?)", (item_id, run_id))
+
+
+def has_detail(connection: sqlite3.Connection, item_id: str) -> bool:
+    return connection.execute("SELECT 1 FROM finding_details WHERE item_id=?", (item_id,)).fetchone() is not None
 
 
 def subject_of(connection: sqlite3.Connection, item_id: str) -> str | None:
@@ -367,14 +375,21 @@ class Look:
         item = self.available(item_id)
         return item is not None and self.state(item).status == "current" and self.said(item) == "accepted"
 
-    def origin_runs(self, item: Item) -> set[str]:
-        """The runs that found it. For a fact: those of the findings a reviewer looked at."""
-        about = [item.item_id, *(i for i, fact in self.ground.published.items() if fact == item.item_id)]
-        return {run for i in about for run in [self.ground.details[i].run_id] if run is not None}
-
     def runs(self, item: Item) -> set[str]:
-        """Those, and the runs that found what it was made from. None of them is a second pair of eyes."""
-        return {run for origin in self.lineage(item).items for run in self.origin_runs(origin)}
+        """Every run that found it or something it was made from. None of them is a second pair of eyes.
+
+        For a fact these are the runs of the findings a reviewer looked at.
+        """
+        found: set[str] = set()
+        seen: set[str] = set()
+        frontier = {origin.item_id for origin in self.lineage(item).items}
+        while frontier:
+            seen |= frontier
+            found |= {run for item_id in frontier for run in self.ground.runs.get(item_id, ())}
+            looked_at = {finding for finding, fact in self.ground.published.items() if fact in frontier}
+            made_from = {source for item_id in frontier for source in self.ground.items[item_id].derived_from}
+            frontier = ((looked_at | made_from) & set(self.ground.items)) - seen
+        return found
 
     def _same(self, old: str, new: str, paths: Sequence[str]) -> bool | None:
         return unchanged(old, new, paths, git=self.knowledge.git, edges=self.ground.edges) if paths else True

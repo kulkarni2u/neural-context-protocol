@@ -158,6 +158,9 @@ class Review:
     ) -> Item:
         if candidate_id is not None and not records.candidates(connection, candidate_id):
             raise ReviewRefused("somebody else has decided about it")
+        if about is not None and about.kind == "finding" and records.withdrawn_source(
+                connection, about, facts_too=self._knowledge.findings is not None):
+            raise ReviewRefused("something it was made from was withdrawn")
         facts = records.facts(connection)
         old = None
         if supersedes is not None:
@@ -221,10 +224,12 @@ class Review:
                                   candidate_id=candidate_id):
                 raise ReviewRefused("somebody else has decided about it")
 
-    def revoke(self, item_id: str) -> None:
+    def revoke(self, item_id: str) -> list[str]:
         """The fact is wrong, or must not be shared. It is not shown again, and neither is what was made from it.
 
-        The same goes for a finding that this reviewer may see.
+        The same goes for a finding that this reviewer may see. Facts that were published after looking at
+        something made from it have evidence of their own, but nobody has asked whether that is enough: they are
+        withheld, and wait to be verified again. Their ids are returned.
         """
         with self._ledger.reading() as connection:
             about = records.item(connection, item_id)
@@ -233,8 +238,13 @@ class Review:
         with refusals(), self._ledger.writing() as connection:
             self._knowledge.withdraw(
                 item_id, by=self._principal, pipeline_id=about.pipeline_id if about.kind == "finding" else None)
+            # Between facts alone, and with verified_findings off, this is as it always was.
+            resting = records.facts_resting_on(connection, item_id) if (
+                about.kind == "finding" or self._knowledge.findings is not None) else []
             records.set_state(connection, [item_id], "revoked")
             records.decide(connection, item_id, "withdrawn", by=self._principal)
+            self._knowledge.set_aside(connection, resting, by=self._principal)
+        return resting
 
     # -- starting with something -------------------------------------------
 

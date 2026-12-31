@@ -143,7 +143,7 @@ def test_switched_off_the_contract_is_what_it_was(make: Callable[..., Repository
     with pytest.raises(ReviewRefused, match="verified_findings"):
         repository.publish(subject="rounding")
     tables = {name for name, in rows(repository, "SELECT name FROM sqlite_master WHERE type='table'")}
-    assert not tables & {"finding_details", "task_runs", "verifications"}
+    assert not tables & {"finding_details", "finding_runs", "task_runs", "verifications"}
     assert server.LIFECYCLE_MCP_TOOL in server.tools_for_config(repository.config)
     events = server.LIFECYCLE_MCP_TOOL["inputSchema"]["properties"]["event"]["enum"]  # type: ignore[index]
     assert not set(events) & set(contract.FINDING_EVENTS)
@@ -335,6 +335,73 @@ def test_what_happens_to_a_source_happens_to_what_was_made_from_it(
         assert repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"], revision=revision)["items"] == []
 
 
+def publish_from(repository: Repository, item_id: str, statement: str, **changes: Any) -> str:
+    [candidate] = [c["candidate_id"] for c in repository.review().waiting() if c["item_id"] == item_id]
+    given = {"evidence": [{"kind": "file", "ref": "ops/consumers.toml"}], "paths": ["ops/consumers.toml"],
+             "symbols": [], **changes}
+    return repository.publish(statement, candidate_id=candidate, **given)
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_who_withdraws_a_fact_withdraws_the_finding_behind_it(
+        repository: Repository, story: Story, again: bool) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item)
+    fact = publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+    assert look(story, item)["usable"] is True
+    if again:  # the fact in force is another version of the same statement then
+        repository.change(REV_1, REV_2, ["docs/unrelated.md"])
+        fact = repository.review().revalidate(fact, revision=REV_2, attest=True)["item_id"]
+        assert look(story, item)["usable"] is True
+    repository.review().revoke(fact)
+    repository.restart()
+    assert code(ask(story, item)) == "finding_unavailable"
+    story.begin("PAY-300", "r10")
+    receipt = repository.ok("before_model_call", before(story.handles["PAY-300", "r10"], paths=[TOPICS]),
+                            principal="harness-b")
+    assert receipt["finding_ids"] == [] and receipt["items"] == []
+
+
+def test_who_replaces_a_fact_replaces_the_finding_behind_it(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    fact = publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+    other = repository.publish("Topics are created on demand.", evidence=[{"kind": "file", "ref": TOPICS}],
+                               paths=[TOPICS], symbols=[], supersedes=fact)
+    seen = look(story, item)
+    assert (seen["status"], seen["superseded_by"], seen["claim"]) == ("superseded", other, None)
+
+
+@pytest.mark.parametrize("revalidated", [False, True])
+def test_a_withdrawal_reaches_the_facts_that_rest_on_it(
+        repository: Repository, story: Story, revalidated: bool) -> None:
+    parent = story.found("PAY-101", "r1", claim())
+    accept(story, parent)
+    child = derived(story, parent)
+    fact = publish_from(repository, child, "Reading in parallel stops at 250 consumers.")
+    unrelated = repository.publish()
+    if revalidated:
+        repository.change(REV_1, REV_2, ["docs/unrelated.md"])
+        fact = repository.review().revalidate(fact, revision=REV_2, attest=True)["item_id"]
+    asked = {"text": PARALLEL, "paths": ["ops/consumers.toml"]}
+    assert [i["item_id"] for i in repository.context("PAY-301", **asked)["items"]] == [fact]
+    assert repository.review().revoke(parent) == [fact]
+    assert repository.context("PAY-302", **asked)["items"] == []
+    assert fact not in [c.chunk_id for c in repository.store.query(PARALLEL, k=5)]  # for ordinary reads as well
+    assert [i["item_id"] for i in repository.context("PAY-303")["items"]] == [unrelated]
+    # It has evidence of its own, so a reviewer may say that it holds without the finding.
+    after = repository.review().revalidate(fact, revision=REV_1, attest=True)["item_id"]
+    assert [i["item_id"] for i in repository.context("PAY-304", **asked)["items"]] == [after]
+
+
+def test_nothing_is_published_from_what_was_made_of_something_withdrawn(repository: Repository, story: Story) -> None:
+    parent = story.found("PAY-101", "r1", claim())
+    accept(story, parent)
+    child = derived(story, parent)
+    repository.review().revoke(parent)
+    with pytest.raises(ReviewRefused, match="was withdrawn"):
+        publish_from(repository, child, "Reading in parallel stops at 250 consumers.")
+
+
 @pytest.mark.parametrize("length, status", [(2, "uncertain"), (MAX_STEPS, "current"), (MAX_STEPS + 2, "uncertain")])
 def test_a_circle_or_a_long_way_ends_and_is_called_unknown(
         repository: Repository, story: Story, length: int, status: str) -> None:
@@ -466,6 +533,33 @@ def test_the_origin_cannot_verify_itself_nor_what_became_of_it(repository: Repos
     seen = result(ask(story, fact))["finding"]
     assert seen["payload"]["verification_method"] == "review" and "r1" != seen["payload"]["origin_run_id"]
     assert accept(story, fact) == "accepted"
+
+
+def test_nobody_who_recorded_it_can_verify_it(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    assert story.found("PAY-101", "r2", claim()) == item  # the same words in the same task
+    parent_run, child_run = ("PAY-101", "r2"), ("PAY-300", "r2")
+    for task in (parent_run, child_run):
+        story.begin(*task, "harness-a")
+        record = story.record(result(ask(story, item))["finding"], f"v-{task[0]}", task=task)
+        assert code(story.verify(f"say-{task[0]}", "", record, task=task, principal="harness-a")) == "not_independent"
+        assert look(story, item, task=task, principal="harness-a")["usable"] is False
+    accept(story, item)
+    fact = publish_from(repository, derived(story, item), "Reading in parallel stops at 250 consumers.")
+    story.begin(*child_run, "harness-a")
+    record = story.record(result(ask(story, fact, task=child_run, principal="harness-a"))["finding"], "v-fact", task=child_run)
+    assert code(story.verify("say-fact", "", record, task=child_run, principal="harness-a")) == "not_independent"
+
+
+def test_recording_it_again_does_not_make_the_second_run_its_origin(make: Callable[..., Repository]) -> None:
+    repository = make(extra="verified_findings = false\n" + SHARING.partition("\n")[2])
+    plain = finding()
+    [old] = repository.complete("PAY-101", plain)
+    reconfigure(repository, "verified_findings = false", "verified_findings = true")
+    story = Story(repository)
+    story.begin(*READER)
+    assert story.found("PAY-101", "r2", plain) == old["item_id"]
+    assert code(ask(story, old["item_id"])) == "finding_unavailable"
 
 
 def test_a_verification_is_about_the_files_as_they_were(tmp_path: Path) -> None:
