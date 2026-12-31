@@ -75,6 +75,7 @@ dev = [
   "pytest-asyncio",
   "pytest-httpx",
   "pytest-cov",
+  "pytest-xdist",
   "ruff",
   "mypy",
   "tiktoken>=0.7",
