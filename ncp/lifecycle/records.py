@@ -36,6 +36,23 @@ SCHEMA = (
         reported_by TEXT NOT NULL, reported_at REAL NOT NULL, PRIMARY KEY (old_revision, new_revision))""",
 )
 
+# For ``[lifecycle] verified_findings``. Tables of their own and no migration: the version of the file stays what it
+# is, so a package that does not know them goes on using the ledger, and switching this off is all there is to a
+# rollback. They are made when they are first needed, and kept.
+FINDING_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_runs (
+        handle TEXT PRIMARY KEY REFERENCES tasks (handle) ON DELETE CASCADE, run_id TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS finding_details (
+        item_id TEXT PRIMARY KEY REFERENCES items (item_id), run_id TEXT, effective_at REAL NOT NULL, subject TEXT,
+        distinct_json TEXT NOT NULL)""",
+    # What a run said stays when its task is trimmed. Neither a finding nor its trust is changed by it.
+    """CREATE TABLE IF NOT EXISTS verifications (
+        principal TEXT NOT NULL, record_id TEXT NOT NULL, digest TEXT NOT NULL, finding_id TEXT NOT NULL,
+        run_id TEXT NOT NULL, task_id TEXT NOT NULL, revision TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL,
+        checked_json TEXT NOT NULL, basis TEXT NOT NULL, evidence_json TEXT NOT NULL, occurred_at TEXT NOT NULL,
+        received_at REAL NOT NULL, PRIMARY KEY (principal, record_id), UNIQUE (principal, run_id, finding_id, basis))""",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Item:
@@ -57,6 +74,7 @@ class Item:
     valid_until: float | None = None
     # Items a finding was made from, facts of the repository among them. The stores have no links across pipelines.
     derived_from: tuple[str, ...] = ()
+    replaced_by: str | None = None
 
     def evidence_given(self) -> list[dict[str, str]]:
         """The evidence without what the ledger added to it."""
@@ -112,7 +130,8 @@ def _item(row: sqlite3.Row) -> Item:
         row["item_id"], row["kind"], row["state"], row["pipeline_id"], row["finding_key"], row["text_sha256"],
         frozenset(json.loads(row["terms_json"])), tuple(json.loads(row["paths_json"])),
         tuple(json.loads(row["symbols_json"])), tuple(json.loads(row["evidence_json"])), row["revision"],
-        row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])))
+        row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])),
+        row["replaced_by"])
 
 
 def facts(connection: sqlite3.Connection) -> list[Item]:
@@ -123,6 +142,24 @@ def facts(connection: sqlite3.Connection) -> list[Item]:
 def findings(connection: sqlite3.Connection, pipeline_id: str) -> list[Item]:
     return [_item(row) for row in connection.execute(
         "SELECT * FROM items WHERE kind='finding' AND pipeline_id=? ORDER BY item_id", (pipeline_id,))]
+
+
+def everything(connection: sqlite3.Connection) -> list[tuple[Item, float]]:
+    """Every item, with the time it was recorded."""
+    return [(_item(row), row["created_at"]) for row in connection.execute("SELECT * FROM items ORDER BY item_id")]
+
+
+def foreign_sources(connection: sqlite3.Connection, own: Iterable[Item]) -> list[Item]:
+    """The findings of other tasks that ``own`` was made from, directly or not."""
+    seen, found = {item.item_id for item in own}, []
+    frontier = {source for item in own for source in item.derived_from} - seen
+    while frontier:
+        seen |= frontier
+        sources = [about for item_id in sorted(frontier) for about in [item(connection, item_id)]
+                   if about is not None and about.kind == "finding"]
+        found += sources
+        frontier = {source for about in sources for source in about.derived_from} - seen
+    return found
 
 
 def findings_from(connection: sqlite3.Connection, item_ids: Iterable[str]) -> set[str]:

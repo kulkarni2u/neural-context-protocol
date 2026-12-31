@@ -284,9 +284,13 @@ def review_facts_command(cwd: Path | None) -> None:
 @click.option("--distinct-from", multiple=True, metavar="FACT", help="A similar fact that is true as well.")
 @click.option("--valid-days", type=float, default=None, help="Withhold it after this many days.")
 @click.option("--attest", is_flag=True, help="Vouch for the evidence yourself where git cannot answer.")
+@click.option("--subject", default=None, help="What it is about (default: the subject of the finding, if it has one).")
+@click.option("--effective-at", default=None, metavar="TIME", help="Since when it is so, as 2026-12-31T10:00:00Z "
+                                                                   "(default: now). It settles only what is older.")
 def review_publish_command(
     cwd: Path | None, candidate_id: str, revision: str, statement: str | None, as_written: bool, mandatory: bool,
     supersedes: str | None, distinct_from: tuple[str, ...], valid_days: float | None, attest: bool,
+    subject: str | None, effective_at: str | None,
 ) -> None:
     """Publish a statement as a verified fact of the repository. The private finding stays private."""
     if (statement is None) != as_written:
@@ -300,7 +304,8 @@ def review_publish_command(
             statement or shown["text"], candidate_id=candidate_id, revision=revision, symbols=shown["symbols"],
             evidence=[{"kind": e["kind"], "ref": e["ref"]} for e in shown["evidence"]],
             paths=[p for p in shown["paths"] if p not in files] or shown["paths"], mandatory=mandatory,
-            supersedes=supersedes, distinct_from=distinct_from, valid_days=valid_days, attest=attest)
+            supersedes=supersedes, distinct_from=distinct_from, valid_days=valid_days, attest=attest,
+            subject=subject or shown.get("subject"), effective_at=effective_at)
 
     _echo(_run(work))
 
@@ -318,7 +323,7 @@ def review_reject_command(cwd: Path | None, candidate_id: str) -> None:
 @_cwd
 @click.argument("fact_id")
 def review_revoke_command(cwd: Path | None, fact_id: str) -> None:
-    """Withdraw a fact for good, with everything that was made from it."""
+    """Withdraw a fact, or a finding, for good, with everything that was made from it."""
     _run(lambda: _review(cwd).revoke(fact_id))
     _echo({"item_id": fact_id, "state": "revoked"})
 

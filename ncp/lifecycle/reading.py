@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from ncp.consistency.errors import AccessDenied, ConsistencyError
 from ncp.context_policy import AccessFilter
-from ncp.integration.reads import ProtectedStore
-from ncp.integration.visibility import ReadGuard, Resolution
+from ncp.integration.reads import ProtectedStore, ReadInterrupted
+from ncp.integration.visibility import ReadGuard, Resolution, VisibilityUnavailable
 from ncp.lifecycle import records
+from ncp.lifecycle.errors import LifecycleError
 from ncp.lifecycle.matching import Match
 from ncp.lifecycle.records import Item
 from ncp.lifecycle.revisions import Edges, Git, unchanged
@@ -38,12 +41,15 @@ class Known:
     findings: tuple[Item, ...]
     published: Mapping[str, str]
     edges: Edges
+    # Findings of other tasks that something here was made from, however far back.
+    sources: tuple[Item, ...] = ()
 
     def reasons(self, revision: str, git: Git) -> dict[str, str | None]:
         """:meth:`why_not` for every item, and for a finding also if what it was made from does not hold."""
-        found = {item.item_id: self.why_not(item, revision, git) for item in (*self.facts, *self.findings)}
+        found = {item.item_id: self.why_not(item, revision, git) for item in (*self.facts, *self.findings, *self.sources)}
         failing = [item_id for item_id, reason in found.items() if reason is not None]
-        for item_id in records.spread(failing, [(f.item_id, f.derived_from) for f in self.findings if f.derived_from]):
+        for item_id in records.spread(failing, [
+                (f.item_id, f.derived_from) for f in (*self.findings, *self.sources) if f.derived_from]):
             found[item_id] = found[item_id] or "stale"
         return found
 
@@ -162,6 +168,19 @@ def with_view(guard: ReadGuard, view: View) -> LifecycleGuard:
 
 
 def read_known(connection: Any, pipeline_id: str) -> Known:
-    return Known(tuple(records.facts(connection)), tuple(records.findings(connection, pipeline_id)),
-                 records.published_from(connection, pipeline_id), records.changes(connection))
+    findings = records.findings(connection, pipeline_id)
+    return Known(tuple(records.facts(connection)), tuple(findings), records.published_from(connection, pipeline_id),
+                 records.changes(connection), tuple(records.foreign_sources(connection, findings)))
 
+
+@contextmanager
+def refusals() -> Iterator[None]:
+    """NCP's refusals in the terms of the contract. They say nothing about what is protected."""
+    try:
+        yield
+    except AccessDenied as exc:
+        raise LifecycleError("access_denied") from exc
+    except (VisibilityUnavailable, ReadInterrupted) as exc:
+        raise LifecycleError("memory_unavailable") from exc
+    except ConsistencyError as exc:
+        raise LifecycleError("memory_unavailable") from exc

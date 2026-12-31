@@ -23,9 +23,10 @@ from ncp.consistency.state import digest
 from ncp.lifecycle import contract
 from ncp.lifecycle.binding import Binding, require_binding, require_workspace
 from ncp.lifecycle.contract import (
-    AfterModelCall, BeforeModelCall, RepositoryChange, TaskComplete, TaskStart,
+    AfterModelCall, BeforeModelCall, RepositoryChange, ResolveFinding, TaskComplete, TaskStart, VerifyFinding,
 )
 from ncp.lifecycle.errors import LifecycleError
+from ncp.lifecycle.findings import Findings
 from ncp.lifecycle.ledger import Ledger, RequestKey, StoredReceipt, Task, new_id
 from ncp.lifecycle.knowledge import GuardedKnowledge
 from ncp.lifecycle.review import Review
@@ -57,9 +58,11 @@ class LifecycleService:
         self.config = config
         self.store = store
         self.ledger = Ledger(
-            config.project_root / self.settings.ledger, lock_wait=self.settings.timeout_ms / 1000)
+            config.project_root / self.settings.ledger, lock_wait=self.settings.timeout_ms / 1000,
+            findings=self.settings.verified_findings)
         self.principal = principal or self.settings.principal
         self.knowledge: KnowledgeSource = knowledge or GuardedKnowledge(config, store, self.ledger)
+        self._findings = self.knowledge.findings if isinstance(self.knowledge, GuardedKnowledge) else None
         self._reads = threading.BoundedSemaphore(_MAX_READS)
         self._contexts: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
@@ -95,12 +98,11 @@ class LifecycleService:
                 c.isspace() or ord(c) < 32 for c in request_id):
             raise LifecycleError("invalid_request", "request_id must be a token of at most 256 characters")
         key = self._key(event, request_id, principal)
-        if event in contract.FINDING_EVENTS:
-            raise LifecycleError("capability_unavailable", "[lifecycle] verified_findings is off")
         payload_digest = digest(contract.VERSION, contract.as_sent(told))
         steps: dict[str, Callable[[Any, RequestKey, str], tuple[dict[str, Any], bool]]] = {
             "on_task_start": self._start, "before_model_call": self._before, "after_model_call": self._after,
             "on_task_complete": self._complete, "on_repository_change": self._change,
+            "resolve_finding": self._resolve, "verify_finding": self._verify,
         }
         try:
             return steps[event](told, key, payload_digest)
@@ -157,7 +159,7 @@ class LifecycleService:
 
         def work() -> Callable[[Any], dict[str, Any]]:
             task = Task(new_id("tsk"), key.principal, told.task_id, pipeline_id, told.revision, told.host.name,
-                        delivery, False)
+                        delivery, False, None if self._findings is None else told.run_id or new_id("run"))
 
             def apply(connection: Any) -> dict[str, Any]:
                 self.ledger.trim(connection, self.settings.retention_days)
@@ -169,8 +171,10 @@ class LifecycleService:
                         "delivery": delivery, "report_delivery": told.host.capabilities.report_delivery,
                         "knowledge": self.knowledge.available,
                         "repository_change": self.knowledge.may_report_changes(key.principal),
+                        **({} if self._findings is None else {"findings": self._findings.capability}),
                     },
                     "max_context_tokens": self.settings.max_context_tokens, "timeout_ms": self.settings.timeout_ms,
+                    **({} if task.run_id is None else {"run_id": task.run_id}),
                 }
 
             return apply
@@ -205,13 +209,23 @@ class LifecycleService:
         revision = told.revision or task.revision
         started = time.perf_counter()
         degraded: str | None = None
+        selected: list[Selected] = []
+        offered: list[str] = []
+
+        def read(done: list[Selected] = selected) -> list[str]:
+            done.append(select(task, budget))
+            return [] if self._findings is None else self._findings.offers(task, told)
+
         try:
-            chosen = self.bounded(lambda: select(task, budget))
+            offered = self.bounded(read)
         except LifecycleError as exc:
             if exc.code not in _OUTAGES:
                 raise
-            degraded = self._require_optional(told.required_item_ids, exc)
-            chosen = Selected("", 0, budget)
+            # A read that ran out of time may still end later. What was there by now counts, and is looked at once.
+            selected = list(selected)
+            if not selected:  # otherwise only the ids of findings are missing, and those are a hint
+                degraded = self._require_optional(told.required_item_ids, exc)
+        chosen = selected[0] if selected else Selected("", 0, budget)
         elapsed = (time.perf_counter() - started) * 1000
         receipt_id = new_id("rcp")
         receipt: dict[str, Any] = {
@@ -226,6 +240,7 @@ class LifecycleService:
                 "evidence_ids": [e["evidence_id"] for e in item.evidence], "entry": item.entry,
             } for item in chosen.items],
             "evidence": evidence_of(chosen.items), "withheld": dict(chosen.withheld),
+            **({} if self._findings is None else {"finding_ids": offered}),
         }
 
         def apply(connection: Any) -> dict[str, Any]:
@@ -269,7 +284,16 @@ class LifecycleService:
         if items and not self.bounded(lambda: self.knowledge.still_shown(task, receipt["revision"], items)):
             self._drop(known["receipt_id"])
             raise LifecycleError("replay_unavailable")
-        return copy.deepcopy(receipt)
+        again = copy.deepcopy(receipt)
+        if self._findings is not None and (offered := again["finding_ids"]):
+            findings = self._findings
+            try:
+                again["finding_ids"] = self.bounded(lambda: findings.still_offered(task, receipt["revision"], offered))
+            except LifecycleError as exc:
+                if exc.code not in _OUTAGES:
+                    raise
+                again["finding_ids"] = []
+        return again
 
     def _after(self, told: AfterModelCall, key: RequestKey, payload_digest: str,
                record: Callable[[Task, StoredReceipt, AfterModelCall], str | None] | None = None,
@@ -332,6 +356,23 @@ class LifecycleService:
             self._contexts.clear()
         return result
 
+    def _resolve(self, told: ResolveFinding, key: RequestKey, payload_digest: str) -> tuple[dict[str, Any], bool]:
+        """Never from a cache, not even for the same request: whether it may be read and holds is a matter of now."""
+        findings, task = self._require_findings(), self._task(told.task_handle, key.principal)
+        self._bound(self.settings.repository_id)
+        return self.bounded(lambda: findings.resolve(task, told)), False
+
+    def _verify(self, told: VerifyFinding, key: RequestKey, payload_digest: str) -> tuple[dict[str, Any], bool]:
+        findings, task = self._require_findings(), self._task(told.task_handle, key.principal)
+        self._bound(self.settings.repository_id)
+        work = self.bounded(lambda: findings.verify(task, told))
+        return self._once(key, payload_digest, lambda: self.bounded(work))
+
+    def _require_findings(self) -> Findings:
+        if self._findings is None:
+            raise LifecycleError("capability_unavailable", "[lifecycle] verified_findings is off")
+        return self._findings
+
     # -- helpers ---------------------------------------------------------
 
     def _once(self, key: RequestKey, payload_digest: str,
@@ -389,7 +430,7 @@ class LifecycleService:
             "receipt_id": None, "status": "degraded", "reason": reason, "delivery": "manual",
             "revision": told.revision or "0" * 40, "context": "", "context_tokens": 0,
             "budget_tokens": min(told.max_tokens, self.settings.max_context_tokens), "items": [], "evidence": [],
-            "withheld": {},
+            "withheld": {}, **({} if self._findings is None else {"finding_ids": []}),
         }
 
     def bounded(self, read: Callable[[], _T]) -> _T:

@@ -1,0 +1,635 @@
+"""Findings of one task, for another: whether this reader may see one now, whether it holds, and who has checked it.
+
+A finding stays where it is, in the pipeline of its task. Another task gets
+its id and asks. Every answer is made anew, as that reader, from the ledger,
+the guard and git, and is kept nowhere. What the reader may not see is absent,
+whatever the reason: the finding itself, something it was made from, or a
+claim that competes with it.
+
+A finding that was withdrawn, or made from something that was, is gone. One
+that is older than its files, replaced, or past its time says so and has no
+text. Of two claims that contradict each other neither is chosen, unless a
+reviewer decided about it, no earlier than the other took effect. And a claim
+is only usable by a run that has checked it itself.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from typing import TYPE_CHECKING, Any, Literal
+
+from ncp.consistency.errors import AccessDenied
+from ncp.consistency.state import digest, dumps
+from ncp.intelligence.records import RecordError, Verification, VerificationRecord, parse_record
+from ncp.integration.visibility import VisibleRecord
+from ncp.lifecycle import records
+from ncp.lifecycle.contract import BeforeModelCall, Finding, ResolveFinding, VerifyFinding
+from ncp.lifecycle.errors import LifecycleError
+from ncp.lifecycle.ledger import Task
+from ncp.lifecycle.matching import Question, match
+from ncp.lifecycle.reading import APPLIES, Known, View, refusals, with_view
+from ncp.lifecycle.records import Item
+from ncp.lifecycle.revisions import Edges, any_touches, unchanged
+from ncp.stores.consolidation import claim_value_substitutions, same_claim_shape
+
+if TYPE_CHECKING:
+    from ncp.lifecycle.knowledge import GuardedKnowledge
+
+# How far a finding is followed to what it was made from. One that goes further is uncertain.
+MAX_STEPS = 8
+MAX_ANCESTORS = 64
+# Ids in one receipt.
+MAX_OFFERS = 5
+# From here on two statements about the same code are one sentence with something else in it.
+_SAME_SENTENCE = 0.8
+_ESCAPED = re.compile(r"^\\(?=\s*(?:evidence|applies to)\s*:)", re.IGNORECASE | re.MULTILINE)
+_CODES = {"unknown_kind": "unsupported_record", "unsupported_major_version": "unsupported_record"}
+_METHODS = {"test": "test", "file": "source_read", "commit": "commit"}
+
+Status = Literal["current", "stale", "superseded", "expired", "uncertain", "unresolved"]
+
+
+@dataclass(frozen=True, slots=True)
+class Detail:
+    """What ``items`` has no column for. An older package can still use the ledger, and does not see this."""
+
+    run_id: str | None
+    effective_at: float
+    subject: str | None = None
+    # Facts that a reviewer has called true as well.
+    distinct: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    principal: str
+    run_id: str
+    decision: str
+    # source_id -> the commit it was checked at.
+    checked: Mapping[str, str]
+    # Where the verifier's task was.
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
+class Ground:
+    """What the ledger said at one moment."""
+
+    items: Mapping[str, Item]
+    details: Mapping[str, Detail]
+    # item id -> what was decided about it, or "queued".
+    decided: Mapping[str, frozenset[str]]
+    published: Mapping[str, str]
+    verdicts: Mapping[str, tuple[Verdict, ...]]
+    edges: Edges
+
+
+@dataclass(slots=True)
+class Lineage:
+    """An item and everything it was made from, as far as that could be followed."""
+
+    items: list[Item]
+    # Something in it cannot be read by this reader, or was withdrawn.
+    hidden: bool = False
+    # A note that is no longer current.
+    stale: bool = False
+    # A cycle, or further than it is followed.
+    broken: bool = False
+    # Made from a note that nobody said the evidence of.
+    unknown: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class State:
+    status: Status
+    superseded_by: str | None = None
+    conflicts: tuple[str, ...] = ()
+
+
+# -- the tables -----------------------------------------------------------
+
+
+def read_ground(connection: sqlite3.Connection) -> Ground:
+    found: dict[str, Item] = {}
+    details: dict[str, Detail] = {}
+    for item, created_at in records.everything(connection):
+        found[item.item_id] = item
+        details[item.item_id] = Detail(None, created_at)
+    for row in connection.execute("SELECT * FROM finding_details"):
+        details[row["item_id"]] = Detail(
+            row["run_id"], row["effective_at"], row["subject"], frozenset(json.loads(row["distinct_json"])))
+    decided: dict[str, set[str]] = {}
+    published: dict[str, str] = {}
+    for row in connection.execute("SELECT item_id, state, result_id FROM candidates WHERE kind='finding' ORDER BY rowid"):
+        decided.setdefault(row["item_id"], set()).add(row["state"])
+        if row["state"] == "published" and row["result_id"] is not None:
+            published[row["item_id"]] = row["result_id"]
+    verdicts: dict[str, list[Verdict]] = {}
+    for row in connection.execute("SELECT * FROM verifications ORDER BY rowid"):
+        verdicts.setdefault(row["finding_id"], []).append(Verdict(
+            row["principal"], row["run_id"], row["decision"], json.loads(row["checked_json"]), row["revision"]))
+    return Ground(found, details, {k: frozenset(v) for k, v in decided.items()}, published,
+                  {k: tuple(v) for k, v in verdicts.items()}, records.changes(connection))
+
+
+def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | None, effective_at: str | None,
+               subject: str | None, distinct: Iterable[str] = ()) -> None:
+    connection.execute("INSERT OR IGNORE INTO finding_details VALUES (?,?,?,?,?)", (
+        item_id, run_id, time.time() if effective_at is None else datetime.fromisoformat(effective_at).timestamp(),
+        subject, dumps(sorted(distinct))))
+
+
+def subject_of(connection: sqlite3.Connection, item_id: str) -> str | None:
+    row = connection.execute("SELECT subject FROM finding_details WHERE item_id=?", (item_id,)).fetchone()
+    return None if row is None else row["subject"]
+
+
+def verdicts_about(connection: sqlite3.Connection, item_id: str) -> dict[str, int]:
+    return {row[0]: row[1] for row in connection.execute(
+        "SELECT decision, COUNT(DISTINCT run_id) FROM verifications WHERE finding_id=? GROUP BY 1", (item_id,))}
+
+
+# -- one reader, one moment -----------------------------------------------
+
+
+@dataclass(slots=True)
+class Look:
+    """What one task may see in one revision. Not kept: the next question looks again."""
+
+    knowledge: GuardedKnowledge
+    task: Task
+    revision: str
+    ground: Ground
+    now: float
+    _seen: dict[str, VisibleRecord | None] = field(default_factory=dict)
+    _lineages: dict[str, Lineage] = field(default_factory=dict)
+    _holding: dict[str, str | None] | None = None
+
+    # -- what may be read --------------------------------------------------
+
+    def load(self, items: Iterable[Item]) -> None:
+        """Ask the guard about all of these at once."""
+        by_pipeline: dict[str, list[str]] = {}
+        for item in items:
+            if item.item_id not in self._seen:
+                # A fact is global, and read from where the task is. A finding is read in its own pipeline.
+                where = self.task.pipeline_id if item.kind == "fact" else item.pipeline_id
+                by_pipeline.setdefault(where, []).append(item.item_id)
+        for pipeline_id, item_ids in by_pipeline.items():
+            try:
+                found = self.knowledge._guard(self.task.principal, pipeline_id).resolve(item_ids).records
+            except AccessDenied:
+                found = {}
+            self._seen.update({item_id: found.get(item_id) for item_id in item_ids})
+
+    def text(self, item: Item) -> str | None:
+        """The statement, if this reader may have it and it is still what was recorded."""
+        self.load([item])
+        record = self._seen[item.item_id]
+        if record is None or item.state == "revoked":
+            return None
+        text = _ESCAPED.sub("", record.chunk.content.partition(APPLIES)[0].partition("\nevidence: ")[0])
+        return text if records.text_digest(text) == item.text_sha256 else None
+
+    def offered(self, item: Item) -> bool:
+        """Whether its author put it forward and no reviewer has turned it down."""
+        if item.kind == "fact":
+            return item.state != "revoked"
+        decided = self.ground.decided.get(item.item_id, frozenset())
+        return self.ground.details[item.item_id].run_id is not None and item.state != "revoked" and (
+            bool(decided & {"queued", "published"}) or (item.state == "replaced" and "withdrawn" in decided))
+
+    def available(self, item_id: str) -> Item | None:
+        """The item, unless it is absent for this reader. Why is not said, here or to anybody."""
+        item = self.ground.items.get(item_id)
+        if item is None or not self.offered(item) or self.text(item) is None or self.lineage(item).hidden:
+            return None
+        return item
+
+    # -- what it was made from ---------------------------------------------
+
+    def lineage(self, item: Item) -> Lineage:
+        known = self._lineages.get(item.item_id)
+        if known is None:
+            known = self._lineages[item.item_id] = Lineage([item])
+            self._follow(item, known, (item.item_id,))
+        return known
+
+    def _follow(self, item: Item, found: Lineage, path: tuple[str, ...]) -> None:
+        for source_id in item.derived_from:
+            source = self.ground.items.get(source_id) or self._note(item, source_id, found)
+            if source is None:
+                continue
+            if source.item_id in path or len(path) > MAX_STEPS or len(found.items) >= MAX_ANCESTORS:
+                found.broken = True
+                continue
+            if any(source.item_id == other.item_id for other in found.items):
+                continue
+            found.items.append(source)
+            if self.text(source) is None:
+                found.hidden = True
+            self._follow(source, found, (*path, source.item_id))
+
+    def _note(self, item: Item, source_id: str, found: Lineage) -> Item | None:
+        """Something that is not in the ledger: another name of an item, or a note of the same task."""
+        if self._holding is None:
+            self._holding = self._known.reasons(self.revision, self.knowledge.git)
+        holding = frozenset(item_id for item_id, reason in self._holding.items() if reason is None)
+        guard = with_view(self.knowledge._guard(self.task.principal, item.pipeline_id),
+                          View(failing=frozenset(self._holding) - holding, holding=holding, shown_facts=holding))
+        try:
+            record = guard.resolve([source_id]).records.get(source_id)
+        except AccessDenied:
+            record = None
+        if record is None:
+            found.hidden = True
+            return None
+        same = self.ground.items.get(record.chunk.chunk_id)
+        if same is None:
+            found.unknown = True
+            found.stale |= record.stale
+        return same
+
+    # -- whether it holds --------------------------------------------------
+
+    @property
+    def _known(self) -> Known:
+        items = self.ground.items.values()
+        return Known(tuple(i for i in items if i.kind == "fact"), tuple(i for i in items if i.kind == "finding"), {},
+                     self.ground.edges)
+
+    def _own(self, item: Item) -> str | None:
+        return Known((), (), {}, self.ground.edges).why_not(item, self.revision, self.knowledge.git)
+
+    def standing(self, item: Item) -> Status:
+        """Its status without looking at other claims."""
+        lineage = self.lineage(item)
+        own, others = self._own(item), {self._own(source) for source in lineage.items[1:]}
+        record = self._seen.get(item.item_id)
+        if own == "replaced":
+            return "superseded"
+        if own == "expired" or "expired" in others:
+            return "expired"
+        if own == "stale" or others & {"stale", "replaced"} or lineage.stale or (record is not None and record.stale):
+            return "stale"
+        unproven = own is not None or bool(others - {None}) or lineage.broken
+        return "uncertain" if unproven or self.ground.details[item.item_id].effective_at > self.now else "current"
+
+    def state(self, item: Item) -> State:
+        status = self.standing(item)
+        if status != "current":
+            by = item.replaced_by if status == "superseded" else None
+            return State(status, by if by is not None and self.available(by) is not None else None)
+        # What it was made from has to be undisputed as well.
+        ground = {self._disputed(source).status for source in self.lineage(item).items[1:]}
+        if ground - {"current"}:
+            return State("stale" if "superseded" in ground else "uncertain")
+        return self._disputed(item)
+
+    def _disputed(self, item: Item) -> State:
+        """Whether something speaks against an item that holds otherwise."""
+        rivals = self._rivals(item)
+        # A fact that another fact contradicts decides nothing.
+        stronger = sorted(rival.item_id for rival in rivals if self._settles(rival, item) and not any(
+            other.kind == "fact" for other in self._rivals(rival)))
+        if stronger:
+            return State("superseded", stronger[0])
+        competing = tuple(sorted(rival.item_id for rival in rivals if not self._settles(item, rival)))
+        rejected = "rejected" in self.ground.decided.get(item.item_id, ()) or any(
+            verdict.decision == "rejected" and self.stands(verdict, item)
+            for verdict in self.ground.verdicts.get(item.item_id, ()))
+        return State("unresolved" if competing or rejected else "current", conflicts=competing)
+
+    def _rivals(self, item: Item) -> list[Item]:
+        """The claims this reader may see that say something else about the same, and are not known to be over.
+
+        One that cannot be checked in this revision counts: nobody has shown that it is wrong.
+        """
+        mine, text = self.ground.details[item.item_id], self.text(item)
+        assert text is not None
+        about = {}
+        for other in self.ground.items.values():
+            detail = self.ground.details[other.item_id]
+            same_subject = mine.subject is not None and detail.subject == mine.subject
+            if other.item_id != item.item_id and other.state == "live" and self.offered(other) and (
+                    same_subject or any_touches(item.paths, other.paths) or set(item.symbols) & set(other.symbols)
+            ) and not (other.item_id in mine.distinct or item.item_id in detail.distinct):
+                about[other.item_id] = (other, same_subject)
+        named = self._named_contradictions(item)
+        self.load([other for other, _ in about.values()])
+        found = []
+        for other, same_subject in about.values():
+            theirs = self.text(other)
+            if theirs is not None and (other.item_id in named or contradicts(text, theirs, same_subject=same_subject)) and (
+                    self.available(other.item_id) is not None and self.standing(other) in ("current", "uncertain")
+                    and self.ground.details[other.item_id].effective_at <= self.now):
+                found.append(other)
+        return found
+
+    def _named_contradictions(self, item: Item) -> set[str]:
+        guard = self.knowledge._guard(self.task.principal, self.task.pipeline_id)
+        edges = guard.own_store.get_chunk_edges([item.item_id], edge_types=["contradicts"], direction="both", limit=None)
+        return {end for edge in edges for end in (edge.src_chunk_id, edge.dst_chunk_id)}
+
+    def _settles(self, strong: Item, weak: Item) -> bool:
+        """Whether ``strong`` decides about ``weak``. Being newer, or said more often, does not."""
+        if strong.kind != "fact" or weak.kind != "finding":
+            return False
+        details = self.ground.details
+        return self.ground.published.get(weak.item_id) == strong.item_id or (
+            details[strong.item_id].effective_at >= details[weak.item_id].effective_at)
+
+    # -- who has checked it ------------------------------------------------
+
+    def stands(self, verdict: Verdict, item: Item) -> bool:
+        """Whether a verdict is about the files as they are in this revision."""
+        if verdict.decision != "accepted":  # without a proof that something is different, it stands
+            return self._same(verdict.revision, self.revision, item.paths) is not False
+        sources = self.sources(item)
+        return set(verdict.checked) == set(sources) and all(
+            self._same(checked, self.revision, _paths(sources[source_id])) is True
+            for source_id, checked in verdict.checked.items())
+
+    def said(self, item: Item) -> str | None:
+        """What this run has said about the item as it is now."""
+        mine = [verdict for verdict in self.ground.verdicts.get(item.item_id, ())
+                if (verdict.principal, verdict.run_id) == (self.task.principal, self.task.run_id)]
+        return next((verdict.decision for verdict in reversed(mine) if self.stands(verdict, item)), None)
+
+    def usable(self, item_id: str) -> bool:
+        item = self.available(item_id)
+        return item is not None and self.state(item).status == "current" and self.said(item) == "accepted"
+
+    def origin_runs(self, item: Item) -> set[str]:
+        """The runs that found it. For a fact: those of the findings a reviewer looked at."""
+        about = [item.item_id, *(i for i, fact in self.ground.published.items() if fact == item.item_id)]
+        return {run for i in about for run in [self.ground.details[i].run_id] if run is not None}
+
+    def runs(self, item: Item) -> set[str]:
+        """Those, and the runs that found what it was made from. None of them is a second pair of eyes."""
+        return {run for origin in self.lineage(item).items for run in self.origin_runs(origin)}
+
+    def _same(self, old: str, new: str, paths: Sequence[str]) -> bool | None:
+        return unchanged(old, new, paths, git=self.knowledge.git, edges=self.ground.edges) if paths else True
+
+    # -- where it comes from -----------------------------------------------
+
+    def sources(self, item: Item) -> dict[str, Mapping[str, str]]:
+        """The evidence at the root, by its scoped name. The same file at another revision is the same source."""
+        workspace, project = self.knowledge.scope
+        found: dict[str, Mapping[str, str]] = {}
+        for origin in self.lineage(item).items:
+            for entry in origin.evidence:
+                name = f"src_{digest('finding-source', workspace, project, entry['kind'], entry['ref'])[:20]}"
+                found.setdefault(name, entry)
+        return found
+
+    def origins(self, item: Item) -> dict[str, Any]:
+        """How many origins say the same. Reports that share a run, a file or a commit have one."""
+        reports = [item, *(
+            other for other in self.ground.items.values()
+            if other.item_id != item.item_id and other.text_sha256 == item.text_sha256 and other.state == "live"
+            and self.available(other.item_id) is not None and self.standing(other) == "current")]
+        groups: list[set[tuple[str, str]]] = []
+        unknown = False
+        for report in reports:
+            lineage = self.lineage(report)
+            roots = {("run", run) for run in self.runs(report)}
+            evidence = [e for origin in lineage.items for e in origin.evidence]
+            unknown |= lineage.unknown or lineage.broken or not evidence
+            roots |= {("file", _paths(e)[0]) if _paths(e) else ("commit", e["ref"]) for e in evidence}
+            roots |= {("item", origin.item_id) for origin in lineage.items}
+            touching = [group for group in groups if group & roots]
+            groups = [group for group in groups if not group & roots] + [roots.union(*touching)]
+        return {"count": len(groups), "independence": (
+            "unknown" if unknown else "single" if len(reports) == 1 else "shared" if len(groups) == 1 else "independent")}
+
+
+def contradicts(one: str, other: str, *, same_subject: bool) -> bool:
+    """Whether two statements cannot both be so: another number, the opposite, or one word exchanged.
+
+    Without a common subject they have to be the same sentence otherwise. No
+    model is asked, so this finds the plain cases. What it misses, a reviewer or
+    the receiver can still reject.
+    """
+    differ = not same_claim_shape(one, other) or 1 <= claim_value_substitutions(one, other) <= 2
+    return differ and (
+        same_subject or SequenceMatcher(None, one.casefold(), other.casefold()).ratio() >= _SAME_SENTENCE)
+
+
+def _paths(evidence: Mapping[str, str]) -> list[str]:
+    if evidence["kind"] == "commit":
+        return []
+    return [evidence["ref"].partition("::" if evidence["kind"] == "test" else "#")[0]]
+
+
+# -- the questions --------------------------------------------------------
+
+
+class Findings:
+    """The two events, and what a receipt offers. Only made if ``[lifecycle] verified_findings`` is on."""
+
+    def __init__(self, knowledge: GuardedKnowledge) -> None:
+        self._knowledge = knowledge
+
+    @property
+    def capability(self) -> dict[str, Any]:
+        workspace, project = self._knowledge.scope
+        return {"finding": 1, "verification": 1, "workspace_id": workspace, "project_id": project}
+
+    def look(self, task: Task, revision: str | None = None) -> Look:
+        if task.run_id is None:
+            raise LifecycleError("capability_unavailable", "the task was started before this was switched on")
+        self._knowledge.authorize(task.principal, task.pipeline_id)
+        with self._knowledge.ledger.reading() as connection:
+            ground = read_ground(connection)
+        return Look(self._knowledge, task, revision or task.revision, ground, time.time())
+
+    def resolve(self, task: Task, asked: ResolveFinding) -> dict[str, Any]:
+        with refusals():
+            return self._resolve(self.look(task, asked.revision), asked)
+
+    def _resolve(self, look: Look, asked: ResolveFinding) -> dict[str, Any]:
+        task, (workspace, project) = look.task, self._knowledge.scope
+        item = look.available(asked.finding_id) if (
+            asked.workspace_id, asked.project_id) == (workspace, project) else None
+        if item is None:
+            raise LifecycleError("finding_unavailable")
+        state, detail, said = look.state(item), look.ground.details[item.item_id], look.said(item)
+        return {
+            "finding": {
+                "schema_version": 1, "record_id": item.item_id, "workspace_id": workspace, "project_id": project,
+                "pipeline_id": task.pipeline_id, "task_id": task.task_id, "run_id": task.run_id,
+                "occurred_at": _iso(look.now), "kind": "finding",
+                "payload": {
+                    "status": state.status,
+                    "claim": look.text(item) if state.status in ("current", "unresolved") else None,
+                    "subject": detail.subject,
+                    "sources": [{"source_id": name, **{k: entry[k] for k in ("kind", "ref", "revision")}}
+                                for name, entry in look.sources(item).items()],
+                    # Of a fact it is only said that it was reviewed: whose finding it was is private.
+                    "origin_run_id": detail.run_id or f"review_{digest('review-of', item.item_id)[:16]}",
+                    "verification_method": "review" if item.kind == "fact" else next(
+                        (_METHODS[kind] for kind in _METHODS if any(e["kind"] == kind for e in item.evidence)), "none"),
+                    "effective_at": _iso(detail.effective_at),
+                    "valid_until": None if item.valid_until is None else _iso(item.valid_until),
+                    "superseded_by": state.superseded_by, "conflicts_with": list(state.conflicts),
+                    "origins": look.origins(item),
+                },
+            },
+            "usable": state.status == "current" and said == "accepted",
+            "verified": said,
+        }
+
+    def verify(self, task: Task, given: VerifyFinding) -> Callable[[], Callable[[sqlite3.Connection], dict[str, Any]]]:
+        """Check who may say this about what. The rest is for :meth:`LifecycleService._once`.
+
+        The first part runs for a repeated request as well, so that one gets no
+        answer about something that is gone.
+        """
+        with refusals():
+            return self._verify(task, _verification(given.record), given.revision)
+
+    def _verify(self, task: Task, record: VerificationRecord, revision: str | None) -> Callable[
+            [], Callable[[sqlite3.Connection], dict[str, Any]]]:
+        workspace, project = self._knowledge.scope
+        if (record.workspace_id, record.project_id, record.pipeline_id, record.task_id, record.run_id) != (
+                workspace, project, task.pipeline_id, task.task_id, task.run_id):
+            raise LifecycleError("scope_conflict")
+        look, told = self.look(task, revision), record.payload
+        item = look.available(told.finding_id)
+        if item is None:
+            raise LifecycleError("finding_unavailable")
+        if task.run_id in look.runs(item):
+            raise LifecycleError("not_independent")
+        checked = {entry.source_id: entry.revision for entry in told.checked_revisions}
+        basis = digest("verification-basis", item.item_id, sorted(checked.items()))
+
+        def work() -> Callable[[sqlite3.Connection], dict[str, Any]]:
+            with refusals():
+                fits = _fits(look, item, told, checked)
+
+            def apply(connection: sqlite3.Connection) -> dict[str, Any]:
+                # A reviewer may have decided since. Nobody else can while this transaction is open.
+                look.ground = read_ground(connection)
+                before = look.lineage(item).items
+                after = [look.ground.items[origin.item_id] for origin in before]
+                if not look.offered(after[0]) or any(origin.state == "revoked" for origin in after):
+                    raise LifecycleError("finding_unavailable")
+                answer = {"finding_id": item.item_id, "record_id": record.record_id}
+                earlier = connection.execute(
+                    "SELECT digest FROM verifications WHERE principal=? AND record_id=?",
+                    (task.principal, record.record_id)).fetchone()
+                if earlier is not None:
+                    if earlier["digest"] != record.digest():
+                        raise LifecycleError("verification_conflict")
+                    return {**answer, "status": "duplicate"}
+                same = connection.execute(
+                    "SELECT decision FROM verifications WHERE principal=? AND run_id=? AND finding_id=? AND basis=?",
+                    (task.principal, task.run_id, item.item_id, basis)).fetchone()
+                if same is not None:
+                    if same["decision"] != told.decision:
+                        raise LifecycleError("verification_conflict")
+                    return {**answer, "status": "duplicate"}
+                if not fits or [o.state for o in after] != [o.state for o in before]:
+                    raise LifecycleError("verification_outdated")
+                connection.execute("INSERT INTO verifications VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    task.principal, record.record_id, record.digest(), item.item_id, task.run_id, task.task_id,
+                    look.revision, told.decision, told.reason, dumps(checked), basis, dumps(list(told.evidence_refs)),
+                    record.occurred_at, time.time()))
+                return {**answer, "status": "accepted"}
+
+            return apply
+
+        return work
+
+    def offers(self, task: Task, asked: BeforeModelCall) -> list[str]:
+        """Ids of what other tasks found about the files and symbols of this turn, for the run to resolve and check."""
+        if task.run_id is None:
+            return []
+        with refusals():
+            return self._offers(self.look(task, asked.revision), asked)
+
+    def _offers(self, look: Look, asked: BeforeModelCall) -> list[str]:
+        task = look.task
+        question = Question.of(asked.text, asked.paths, asked.symbols)
+        ranked = []
+        for item in look.ground.items.values():
+            if item.kind != "finding" or item.state != "live" or item.pipeline_id == task.pipeline_id or (
+                    not look.offered(item)):
+                continue
+            fact = look.ground.items.get(look.ground.published.get(item.item_id, ""))
+            if fact is not None and fact.state == "live":
+                continue  # that one is in the context itself
+            found = match(question, paths=item.paths, symbols=item.symbols, words=frozenset())
+            if found is not None:
+                ranked.append((-found.score, -look.ground.details[item.item_id].effective_at, item.item_id))
+        ids: list[str] = []
+        for _, _, item_id in sorted(ranked):
+            if len(ids) == MAX_OFFERS:
+                break
+            item = look.ground.items[item_id]
+            if self._worth_a_look(look, item_id) and task.run_id not in look.runs(item) and look.said(item) is None:
+                ids.append(item_id)
+        return ids
+
+    def still_offered(self, task: Task, revision: str, item_ids: Sequence[str]) -> list[str]:
+        """For a receipt that is shown again: without what is gone since."""
+        if not item_ids:
+            return []
+        with refusals():
+            look = self.look(task, revision)
+            return [item_id for item_id in item_ids if self._worth_a_look(look, item_id)]
+
+    def usable(self, task: Task, item_ids: Iterable[str]) -> set[str]:
+        """Those that this run has accepted and that are current: something may be made from them."""
+        if task.run_id is None:
+            return set()
+        with refusals():
+            look = self.look(task)
+            return {item_id for item_id in item_ids if look.usable(item_id)}
+
+    @staticmethod
+    def _worth_a_look(look: Look, item_id: str) -> bool:
+        item = look.available(item_id)
+        return item is not None and look.standing(item) == "current"
+
+
+def _fits(look: Look, item: Item, told: Verification, checked: Mapping[str, str]) -> bool:
+    """Whether what was checked is the finding as it is now."""
+    sources = look.sources(item)
+    if not set(checked) <= set(sources):
+        return False
+    if told.decision != "accepted":
+        return True
+    return set(checked) == set(sources) and look.state(item).status == "current" and all(
+        look._same(sources[name]["revision"], revision, _paths(sources[name])) is True
+        and look._same(revision, look.revision, _paths(sources[name])) is True for name, revision in checked.items())
+
+
+def _verification(given: Mapping[str, Any]) -> VerificationRecord:
+    try:
+        record = parse_record(given)
+    except RecordError as exc:
+        # The message names fields and never repeats a value.
+        raise LifecycleError(_CODES.get(exc.code, "invalid_request"), f"record: {exc}"[:300]) from None
+    if not isinstance(record, VerificationRecord):
+        raise LifecycleError("unsupported_record")
+    return record
+
+
+def require_details(findings: Sequence[Finding]) -> None:
+    """For a server that does not keep them: refuse them, instead of dropping an expiry in silence."""
+    if any(value is not None for f in findings for value in (f.subject, f.effective_at, f.valid_until)):
+        raise LifecycleError("capability_unavailable", "subject, effective_at and valid_until need verified_findings")
+
+
+def _iso(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")

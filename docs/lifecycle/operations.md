@@ -44,6 +44,9 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 | `degraded`, `outage` | Run `ncp doctor`. If protected reads are paused, see [recovery](../integration/README.md#recovering-a-sidecar). |
 | `mandatory_unavailable` | A mandatory fact applies and cannot be shown. Verify it again or revoke it. Until then such calls are blocked, on purpose. Or memory is out and there is a mandatory fact, or the ledger cannot be read, so nobody knows: see `ncp lifecycle status`. To work without memory in the meantime, set `enabled = false`. |
 | `replay_unavailable` | The server was restarted, or something in the receipt may no longer be shown. Ask with a new `attempt_id`. |
+| `capability_unavailable` for a finding | `[lifecycle] verified_findings` is off, or was turned on after the task was started. `ncp lifecycle status` has the reason under `experience`. |
+| `finding_unavailable` | No such finding for this principal. If there should be one: its pipeline has to be among the `pipelines` of the principal, its task has to have succeeded, and it needs evidence and paths. |
+| `status: unresolved` | Two findings contradict each other, or somebody rejected one. `review publish` what is right, with `--subject` and `--effective-at`, or `review revoke` the wrong one. |
 | A finding has no `candidate_id` | `note` says why: `no_evidence`, `no_paths`, `task_not_successful`, `not_proposed`, `already_published`. |
 | `publish` says that git cannot answer | The project has no checkout with that revision. Fetch it, or `--attest` that you have seen the evidence. |
 | `publish` says that a path is not in the revision | It is misspelled, or was removed. A change to it would never be seen, so the fact is refused, also with `--attest`. |
@@ -56,6 +59,8 @@ Logs have the kind of an error and where it was raised, never a value.
    and harnesses. Nothing else has to change: the SDK raises `lifecycle_disabled`, stdio
    answers with it, the MCP tool is gone.
 2. That is all. No store was migrated, so an older package can use it.
+   To turn off only the exchange of findings, set `verified_findings = false`; to undo a
+   change of the profile, run `ncp lifecycle migrate --rollback`.
 3. To be rid of the ledger as well, delete `.ncp/lifecycle.db`. This cannot be undone: a
    new ledger does not know which facts were verified, so none of them is delivered
    again, and the set-up needs `--replace`. Keep a copy.

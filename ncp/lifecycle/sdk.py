@@ -61,8 +61,10 @@ class RepositoryMemory:
     def send(self, event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self.service.call(event, f"py-{uuid4().hex}", dict(payload), principal=self.principal)[0]
 
-    def task(self, *, repo: str, revision: str, task_id: str, workspace: str | Path | None = None) -> TaskSession:
-        return TaskSession(self, repo, revision, task_id, None if workspace is None else str(workspace))
+    def task(self, *, repo: str, revision: str, task_id: str, workspace: str | Path | None = None,
+             run_id: str | None = None) -> TaskSession:
+        """``run_id`` names this run for findings and verifications; without one it gets a new one."""
+        return TaskSession(self, repo, revision, task_id, None if workspace is None else str(workspace), run_id)
 
     def changed(self, *, repo: str, old_revision: str, new_revision: str, affected_paths: Sequence[str] | None,
                 kind: str = "merge") -> dict[str, Any]:
@@ -75,10 +77,12 @@ class RepositoryMemory:
 class TaskSession:
     """One task. Leaving it closes the task with what was recorded; an exception makes it a failure."""
 
-    def __init__(self, memory: RepositoryMemory, repo: str, revision: str, task_id: str, workspace: str | None) -> None:
+    def __init__(self, memory: RepositoryMemory, repo: str, revision: str, task_id: str, workspace: str | None,
+                 run_id: str | None = None) -> None:
         self._memory = memory
         self._start = {"repository_id": repo, "revision": revision, "task_id": task_id, "workspace": workspace,
-                       "host": {"name": memory.host, "capabilities": {"modify_input": True, "report_delivery": True}}}
+                       "host": {"name": memory.host, "capabilities": {"modify_input": True, "report_delivery": True}},
+                       **({} if run_id is None else {"run_id": run_id})}
         self._findings: list[dict[str, Any]] = []
         # None before the task was entered, and if memory was out then.
         self.started: dict[str, Any] | None = None
@@ -108,17 +112,62 @@ class TaskSession:
 
     def record(self, text: str, *, key: str | None = None, evidence: Iterable[Mapping[str, str]] = (),
                paths: Iterable[str] = (), symbols: Iterable[str] = (), derived_from: Iterable[str] = (),
-               propose: bool = True) -> None:
+               propose: bool = True, subject: str | None = None, effective_at: str | None = None,
+               valid_until: str | None = None) -> None:
         """A finding to keep when the task is done: private to the task, and queued for a reviewer if it has evidence.
 
         ``evidence`` is ``{"kind": "test", "ref": "tests/test_x.py::test_y"}``, at the revision of the task unless
         it has one of its own. ``derived_from`` names items of a receipt that the text was made from: it is
-        withheld when one of them no longer holds.
+        withheld when one of them no longer holds. ``subject`` and the two times (UTC, as
+        ``2026-12-31T10:00:00Z``) are for other tasks: see ``docs/intelligence/findings.md``.
         """
+        more = {"subject": subject, "effective_at": effective_at, "valid_until": valid_until}
         self._findings.append({
             "key": key or f"finding-{len(self._findings) + 1}", "text": text, "paths": list(paths),
             "symbols": list(symbols), "derived_from": list(derived_from), "propose": propose,
-            "evidence": [{"revision": self._start["revision"], **entry} for entry in evidence]})
+            "evidence": [{"revision": self._start["revision"], **entry} for entry in evidence],
+            **{name: value for name, value in more.items() if value is not None}})
+
+    def resolve(self, finding_id: str, *, revision: str | None = None) -> dict[str, Any]:
+        """A finding of another task, as it is for this one now. Only use its claim if ``usable`` is true.
+
+        Ask again right before the claim is used: it may have been withdrawn. ``finding_unavailable`` if there is
+        none for this caller, ``capability_unavailable`` if the project does not share findings.
+        """
+        scope = self._scope()
+        return self._memory.send("resolve_finding", {
+            "task_handle": self._handle(), "finding_id": finding_id, "workspace_id": scope["workspace_id"],
+            "project_id": scope["project_id"], **({} if revision is None else {"revision": revision})})
+
+    def verify(self, finding: Mapping[str, Any], decision: str, *, reason: str, evidence_refs: Iterable[str] = (),
+               checked_at: str | None = None, record_id: str | None = None,
+               revision: str | None = None) -> dict[str, Any]:
+        """Say what this run found when it checked ``finding``, the ``finding`` of :meth:`resolve`, itself.
+
+        ``evidence_refs`` name what was run or read. ``checked_at`` is the commit at which its sources were looked
+        at (default: ``revision``, or that of the task). Pass the ``revision`` that was given to :meth:`resolve`.
+        To send it again after a lost answer, pass the same ``record_id``.
+        """
+        from datetime import datetime, timezone
+
+        scope, started = self._scope(), self.started or {}
+        checked = [{"source_id": source["source_id"], "revision": checked_at or revision or self._start["revision"]}
+                   for source in finding["payload"]["sources"]]
+        return self._memory.send("verify_finding", {
+            "task_handle": self._handle(), **({} if revision is None else {"revision": revision}), "record": {
+            "kind": "verification", "schema_version": 1, "record_id": record_id or f"ver-{uuid4().hex}",
+            "workspace_id": scope["workspace_id"], "project_id": scope["project_id"],
+            "pipeline_id": started["pipeline_id"], "task_id": self._start["task_id"], "run_id": started["run_id"],
+            "occurred_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "payload": {"finding_id": finding["record_id"], "decision": decision, "checked_revisions": checked,
+                        "verifier_run_id": started["run_id"], "evidence_refs": list(evidence_refs), "reason": reason}}})
+
+    def _scope(self) -> dict[str, Any]:
+        self._handle()
+        found = (self.started or {})["capabilities"].get("findings")
+        if found is None:
+            raise LifecycleError("capability_unavailable")
+        return found
 
     def complete(self, outcome: str = "success") -> dict[str, Any]:
         """Close the task now, with this outcome."""
