@@ -57,6 +57,11 @@ class Fixed(NoKnowledge):
 
 
 @pytest.fixture
+def repository(tmp_path: Path) -> Repository:
+    return Repository(tmp_path / "payments")
+
+
+@pytest.fixture
 def fixed(repository: Repository) -> Fixed:
     knowledge = Fixed()
     repository.service = repository.open(knowledge=knowledge)

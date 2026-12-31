@@ -52,6 +52,11 @@ class Provider(BaseAdapter):
 
 
 @pytest.fixture
+def repository(tmp_path: Path) -> Repository:
+    return Repository(tmp_path / "payments")
+
+
+@pytest.fixture
 def memory(repository: Repository) -> RepositoryMemory:
     return RepositoryMemory(repository.service)
 
