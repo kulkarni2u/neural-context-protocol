@@ -1,0 +1,1480 @@
+{
+  "$defs": {
+    "AfterModelCall": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "delivered_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Items that were in the request as it was sent. null: not known. []: none.",
+          "title": "Delivered Ids"
+        },
+        "dispatch": {
+          "enum": [
+            "sent",
+            "not_sent",
+            "unknown"
+          ],
+          "title": "Dispatch",
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "success",
+            "failure",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "receipt_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Receipt Id",
+          "type": "string"
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Kept, redacted, as the turn's private record. Optional.",
+          "title": "Summary"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage",
+          "default": {
+            "cache_read_tokens": 0,
+            "input_tokens": null,
+            "model": null,
+            "output_tokens": null,
+            "source": "unavailable"
+          }
+        },
+        "used_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "null: nobody knows. []: known to be none. Delivery is not use.",
+          "title": "Used Ids"
+        },
+        "verified_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Checked by something other than the model.",
+          "title": "Verified Ids"
+        }
+      },
+      "required": [
+        "task_handle",
+        "receipt_id",
+        "attempt_id",
+        "dispatch",
+        "outcome",
+        "delivered_ids"
+      ],
+      "title": "AfterModelCall",
+      "type": "object"
+    },
+    "AttemptClosed": {
+      "additionalProperties": false,
+      "properties": {
+        "delivered": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Delivered"
+        },
+        "omitted_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "In the receipt, but not in what was sent. null: not known.",
+          "title": "Omitted Ids"
+        },
+        "outcome": {
+          "enum": [
+            "success",
+            "failure",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "receipt_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Receipt Id",
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The NCP turn that was recorded. Only for a success.",
+          "title": "Turn Id"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "outcome",
+        "turn_id",
+        "delivered",
+        "omitted_ids"
+      ],
+      "title": "AttemptClosed",
+      "type": "object"
+    },
+    "BeforeModelCall": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "max_tokens": {
+          "description": "What the host has left for this context.",
+          "maximum": 1000000,
+          "minimum": 1,
+          "title": "Max Tokens",
+          "type": "integer"
+        },
+        "paths": {
+          "description": "Files the task changes or reads.",
+          "items": {
+            "description": "Relative to the root of the repository, with forward slashes, without '..'.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "title": "Paths",
+          "type": "array"
+        },
+        "required_item_ids": {
+          "description": "Must be in the context, whole. Otherwise the call is blocked.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 200,
+          "title": "Required Item Ids",
+          "type": "array"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "description": "A full commit SHA. A branch name does not say which revision it is.",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "If the task has moved on since it was started.",
+          "title": "Revision"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 500,
+          "title": "Symbols",
+          "type": "array"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        },
+        "text": {
+          "description": "What the turn is about. Only a digest of it is kept.",
+          "maxLength": 20000,
+          "title": "Text",
+          "type": "string"
+        },
+        "turn_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Turn Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_handle",
+        "turn_id",
+        "attempt_id",
+        "text",
+        "max_tokens"
+      ],
+      "title": "BeforeModelCall",
+      "type": "object"
+    },
+    "ChangeRecorded": {
+      "additionalProperties": false,
+      "properties": {
+        "invalidated_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Invalidated Ids",
+          "type": "array"
+        },
+        "new_revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "New Revision",
+          "type": "string"
+        },
+        "repository_id": {
+          "description": "Stable and chosen by the operator. Not a folder, a branch or an issue key.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+          "title": "Repository Id",
+          "type": "string"
+        },
+        "revalidation_ids": {
+          "description": "Queued for a reviewer.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Revalidation Ids",
+          "type": "array"
+        },
+        "withheld_ids": {
+          "description": "Summaries that were made from something invalidated.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Withheld Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "repository_id",
+        "new_revision",
+        "invalidated_ids",
+        "revalidation_ids",
+        "withheld_ids"
+      ],
+      "title": "ChangeRecorded",
+      "type": "object"
+    },
+    "EffectiveCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {
+          "enum": [
+            "automatic",
+            "manual"
+          ],
+          "title": "Delivery",
+          "type": "string"
+        },
+        "knowledge": {
+          "title": "Knowledge",
+          "type": "boolean"
+        },
+        "report_delivery": {
+          "title": "Report Delivery",
+          "type": "boolean"
+        },
+        "repository_change": {
+          "title": "Repository Change",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "delivery",
+        "report_delivery",
+        "knowledge",
+        "repository_change"
+      ],
+      "title": "EffectiveCapabilities",
+      "type": "object"
+    },
+    "Error": {
+      "additionalProperties": false,
+      "properties": {
+        "blocks_dispatch": {
+          "type": "boolean"
+        },
+        "code": {
+          "enum": [
+            "unsupported_version",
+            "invalid_request",
+            "unknown_event",
+            "lifecycle_disabled",
+            "capability_unavailable",
+            "repository_unbound",
+            "repository_mismatch",
+            "ambiguous_binding",
+            "access_denied",
+            "unknown_task",
+            "task_closed",
+            "unknown_receipt",
+            "receipt_closed",
+            "attempt_conflict",
+            "idempotency_conflict",
+            "replay_unavailable",
+            "items_outside_receipt",
+            "mandatory_unavailable",
+            "mandatory_over_budget",
+            "memory_unavailable",
+            "internal_error"
+          ]
+        },
+        "data": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable",
+        "blocks_dispatch"
+      ],
+      "type": "object"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "test",
+            "file",
+            "commit"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "ref": {
+          "description": "test: path::name. file: path, or path#anchor. commit: a full SHA.",
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Ref",
+          "type": "string"
+        },
+        "revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "ref",
+        "revision"
+      ],
+      "title": "Evidence",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "test",
+            "file",
+            "commit"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "ref": {
+          "title": "Ref",
+          "type": "string"
+        },
+        "revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "kind",
+        "ref",
+        "revision"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/Evidence"
+          },
+          "maxItems": 10,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "key": {
+          "description": "Names the finding within this task. The same key is the same finding.",
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Key",
+          "type": "string"
+        },
+        "paths": {
+          "description": "What the finding depends on.",
+          "items": {
+            "description": "Relative to the root of the repository, with forward slashes, without '..'.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "title": "Paths",
+          "type": "array"
+        },
+        "propose": {
+          "default": true,
+          "description": "Queue it for a reviewer if it is eligible.",
+          "title": "Propose",
+          "type": "boolean"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 500,
+          "title": "Symbols",
+          "type": "array"
+        },
+        "text": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "Host": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/HostCapabilities",
+          "default": {
+            "modify_input": false,
+            "report_delivery": false
+          }
+        },
+        "name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Host",
+      "type": "object"
+    },
+    "HostCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "modify_input": {
+          "default": false,
+          "description": "The host itself puts the context into the outbound request. Without it the integration is manual, whatever the transport.",
+          "title": "Modify Input",
+          "type": "boolean"
+        },
+        "report_delivery": {
+          "default": false,
+          "description": "The host can tell which items were in the request it sent.",
+          "title": "Report Delivery",
+          "type": "boolean"
+        }
+      },
+      "title": "HostCapabilities",
+      "type": "object"
+    },
+    "Receipt": {
+      "additionalProperties": false,
+      "properties": {
+        "budget_tokens": {
+          "title": "Budget Tokens",
+          "type": "integer"
+        },
+        "context": {
+          "title": "Context",
+          "type": "string"
+        },
+        "context_tokens": {
+          "title": "Context Tokens",
+          "type": "integer"
+        },
+        "delivery": {
+          "enum": [
+            "automatic",
+            "manual"
+          ],
+          "title": "Delivery",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ReceiptItem"
+          },
+          "title": "Items",
+          "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why it is empty or degraded. A code, never a text from memory.",
+          "title": "Reason"
+        },
+        "receipt_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null only if the ledger is down. There is nothing to report then.",
+          "title": "Receipt Id"
+        },
+        "revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "ready",
+            "empty",
+            "degraded"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "withheld": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Relevant items that were left out, counted by reason.",
+          "title": "Withheld",
+          "type": "object"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "status",
+        "reason",
+        "delivery",
+        "revision",
+        "context",
+        "context_tokens",
+        "budget_tokens",
+        "items",
+        "evidence",
+        "withheld"
+      ],
+      "title": "Receipt",
+      "type": "object"
+    },
+    "ReceiptItem": {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "description": "The item as it is in the context. It was delivered if this text was sent whole.",
+          "title": "Entry",
+          "type": "string"
+        },
+        "estimated_tokens": {
+          "title": "Estimated Tokens",
+          "type": "integer"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "item_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "item_revision": {
+          "description": "Changes when the text of the item does.",
+          "title": "Item Revision",
+          "type": "string"
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasons",
+          "type": "array"
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        },
+        "scope": {
+          "enum": [
+            "pipeline",
+            "global"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item_id",
+        "item_revision",
+        "scope",
+        "required",
+        "reasons",
+        "estimated_tokens",
+        "evidence_ids",
+        "entry"
+      ],
+      "title": "ReceiptItem",
+      "type": "object"
+    },
+    "RepositoryChange": {
+      "additionalProperties": false,
+      "properties": {
+        "affected_paths": {
+          "anyOf": [
+            {
+              "items": {
+                "description": "Relative to the root of the repository, with forward slashes, without '..'.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Every path that differs. null: not known, so nothing is assumed to be unchanged.",
+          "title": "Affected Paths"
+        },
+        "kind": {
+          "default": "merge",
+          "enum": [
+            "merge",
+            "revision"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "new_revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "New Revision",
+          "type": "string"
+        },
+        "old_revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Old Revision",
+          "type": "string"
+        },
+        "repository_id": {
+          "description": "Stable and chosen by the operator. Not a folder, a branch or an issue key.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+          "title": "Repository Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository_id",
+        "old_revision",
+        "new_revision",
+        "affected_paths"
+      ],
+      "title": "RepositoryChange",
+      "type": "object"
+    },
+    "Request": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "on_task_start"
+            },
+            "payload": {
+              "$ref": "#/$defs/TaskStart"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "before_model_call"
+            },
+            "payload": {
+              "$ref": "#/$defs/BeforeModelCall"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "after_model_call"
+            },
+            "payload": {
+              "$ref": "#/$defs/AfterModelCall"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "on_task_complete"
+            },
+            "payload": {
+              "$ref": "#/$defs/TaskComplete"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "on_repository_change"
+            },
+            "payload": {
+              "$ref": "#/$defs/RepositoryChange"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "event": {
+          "enum": [
+            "on_task_start",
+            "before_model_call",
+            "after_model_call",
+            "on_task_complete",
+            "on_repository_change"
+          ]
+        },
+        "payload": {
+          "type": "object"
+        },
+        "request_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^1\\.\\d+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "event",
+        "request_id",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "Response": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "replayed": {
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskStarted"
+                },
+                {
+                  "$ref": "#/$defs/Receipt"
+                },
+                {
+                  "$ref": "#/$defs/AttemptClosed"
+                },
+                {
+                  "$ref": "#/$defs/TaskClosed"
+                },
+                {
+                  "$ref": "#/$defs/ChangeRecorded"
+                }
+              ]
+            },
+            "status": {
+              "const": "ok"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "request_id",
+            "status",
+            "result",
+            "replayed"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Error"
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "error"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "request_id",
+            "status",
+            "error"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SavedFinding": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Queued for a reviewer under this id.",
+          "title": "Candidate Id"
+        },
+        "item_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "key": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Key",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "redactions": {
+          "title": "Redactions",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "item_id",
+        "candidate_id",
+        "redactions"
+      ],
+      "title": "SavedFinding",
+      "type": "object"
+    },
+    "TaskClosed": {
+      "additionalProperties": false,
+      "properties": {
+        "abandoned_receipts": {
+          "title": "Abandoned Receipts",
+          "type": "integer"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/SavedFinding"
+          },
+          "title": "Findings",
+          "type": "array"
+        },
+        "outcome": {
+          "enum": [
+            "success",
+            "failure",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_handle",
+        "outcome",
+        "findings",
+        "abandoned_receipts"
+      ],
+      "title": "TaskClosed",
+      "type": "object"
+    },
+    "TaskComplete": {
+      "additionalProperties": false,
+      "properties": {
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "maxItems": 20,
+          "title": "Findings",
+          "type": "array"
+        },
+        "outcome": {
+          "enum": [
+            "success",
+            "failure",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_handle",
+        "outcome"
+      ],
+      "title": "TaskComplete",
+      "type": "object"
+    },
+    "TaskStart": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/Host"
+        },
+        "repository_id": {
+          "description": "Stable and chosen by the operator. Not a folder, a branch or an issue key.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+          "title": "Repository Id",
+          "type": "string"
+        },
+        "revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "task_id": {
+          "description": "The issue key or another name of the task. It selects the pipeline.",
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where the host works. It has to be the bound project.",
+          "title": "Workspace"
+        }
+      },
+      "required": [
+        "repository_id",
+        "revision",
+        "task_id",
+        "host"
+      ],
+      "title": "TaskStart",
+      "type": "object"
+    },
+    "TaskStarted": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/EffectiveCapabilities"
+        },
+        "max_context_tokens": {
+          "title": "Max Context Tokens",
+          "type": "integer"
+        },
+        "pipeline_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Pipeline Id",
+          "type": "string"
+        },
+        "principal": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Principal",
+          "type": "string"
+        },
+        "repository_id": {
+          "description": "Stable and chosen by the operator. Not a folder, a branch or an issue key.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+          "title": "Repository Id",
+          "type": "string"
+        },
+        "revision": {
+          "description": "A full commit SHA. A branch name does not say which revision it is.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "task_handle": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+          "title": "Task Handle",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "title": "Timeout Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_handle",
+        "repository_id",
+        "revision",
+        "pipeline_id",
+        "principal",
+        "capabilities",
+        "max_context_tokens",
+        "timeout_ms"
+      ],
+      "title": "TaskStarted",
+      "type": "object"
+    },
+    "Usage": {
+      "additionalProperties": false,
+      "properties": {
+        "cache_read_tokens": {
+          "default": 0,
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Cache Read Tokens",
+          "type": "integer"
+        },
+        "input_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "source": {
+          "enum": [
+            "measured",
+            "estimated",
+            "unavailable"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "title": "Usage",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Request"
+    },
+    {
+      "$ref": "#/$defs/Response"
+    }
+  ],
+  "title": "NCP lifecycle contract 1.0",
+  "x-error-codes": {
+    "access_denied": {
+      "blocks_dispatch": false,
+      "meaning": "The principal may not do this. There is no fallback to wider access.",
+      "retryable": false
+    },
+    "ambiguous_binding": {
+      "blocks_dispatch": false,
+      "meaning": "Project, store and ledger do not name one and the same repository.",
+      "retryable": false
+    },
+    "attempt_conflict": {
+      "blocks_dispatch": false,
+      "meaning": "That attempt of the turn has a receipt already. A retry needs a new attempt_id.",
+      "retryable": false
+    },
+    "capability_unavailable": {
+      "blocks_dispatch": false,
+      "meaning": "This server or principal does not offer what was asked for.",
+      "retryable": false
+    },
+    "idempotency_conflict": {
+      "blocks_dispatch": false,
+      "meaning": "The request_id was used before with another payload.",
+      "retryable": false
+    },
+    "internal_error": {
+      "blocks_dispatch": false,
+      "meaning": "A defect. The log on stderr has its kind.",
+      "retryable": true
+    },
+    "invalid_request": {
+      "blocks_dispatch": false,
+      "meaning": "The envelope or a field is missing, unknown or wrong. The message names it.",
+      "retryable": false
+    },
+    "items_outside_receipt": {
+      "blocks_dispatch": false,
+      "meaning": "A reported item was not in the receipt, or not among the delivered ones.",
+      "retryable": false
+    },
+    "lifecycle_disabled": {
+      "blocks_dispatch": false,
+      "meaning": "[lifecycle] is not enabled for this project.",
+      "retryable": false
+    },
+    "mandatory_over_budget": {
+      "blocks_dispatch": true,
+      "meaning": "What must be in the context does not fit the budget. Do not send the call.",
+      "retryable": false
+    },
+    "mandatory_unavailable": {
+      "blocks_dispatch": true,
+      "meaning": "Something that must be in the context cannot be shown. Do not send the call.",
+      "retryable": false
+    },
+    "memory_unavailable": {
+      "blocks_dispatch": false,
+      "meaning": "The store or the ledger cannot be used now.",
+      "retryable": true
+    },
+    "receipt_closed": {
+      "blocks_dispatch": false,
+      "meaning": "The attempt was reported already. A retry needs a receipt of its own.",
+      "retryable": false
+    },
+    "replay_unavailable": {
+      "blocks_dispatch": false,
+      "meaning": "The context of this receipt can no longer be shown again. Ask with a new attempt_id.",
+      "retryable": false
+    },
+    "repository_mismatch": {
+      "blocks_dispatch": false,
+      "meaning": "The request is about another repository than the one bound here.",
+      "retryable": false
+    },
+    "repository_unbound": {
+      "blocks_dispatch": false,
+      "meaning": "The project was never bound to a repository. Run the set-up.",
+      "retryable": false
+    },
+    "task_closed": {
+      "blocks_dispatch": false,
+      "meaning": "The task was completed. Start it again to go on.",
+      "retryable": false
+    },
+    "unknown_event": {
+      "blocks_dispatch": false,
+      "meaning": "There is no event of that name in this version.",
+      "retryable": false
+    },
+    "unknown_receipt": {
+      "blocks_dispatch": false,
+      "meaning": "No receipt with that id belongs to this task.",
+      "retryable": false
+    },
+    "unknown_task": {
+      "blocks_dispatch": false,
+      "meaning": "No task with that handle belongs to this principal.",
+      "retryable": false
+    },
+    "unsupported_version": {
+      "blocks_dispatch": false,
+      "meaning": "The major version is not known here. Nothing was read or written.",
+      "retryable": false
+    }
+  }
+}

@@ -1,0 +1,533 @@
+{
+  "exchanges": [
+    {
+      "name": "start a task",
+      "request": {
+        "version": "1.0",
+        "event": "on_task_start",
+        "request_id": "r-1",
+        "payload": {
+          "repository_id": "payments",
+          "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "task_id": "PAY-204",
+          "host": {
+            "name": "harness-b",
+            "version": "3.1",
+            "capabilities": {
+              "modify_input": true,
+              "report_delivery": true
+            }
+          },
+          "workspace": "/srv/payments"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-1",
+        "status": "ok",
+        "result": {
+          "task_handle": "tsk_1",
+          "repository_id": "payments",
+          "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "pipeline_id": "payments:PAY-204",
+          "principal": "harness-b",
+          "capabilities": {
+            "delivery": "automatic",
+            "report_delivery": true,
+            "knowledge": true,
+            "repository_change": false
+          },
+          "max_context_tokens": 840,
+          "timeout_ms": 2000
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "ask for context before a model call",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-2",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-1",
+          "text": "Add a discount before the invoice total is rounded",
+          "paths": [
+            "billing/rounding.py"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-2",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_1",
+          "status": "ready",
+          "reason": null,
+          "delivery": "automatic",
+          "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "context": "[global][verified]Round money with ROUND_HALF_EVEN, once, on the invoice total.\napplies to: billing/rounding.py, round_total\nevidence: ev_5d1c test tests/test_rounding.py::test_half_even @ 1f1f1f1f1f1f",
+          "context_tokens": 58,
+          "budget_tokens": 600,
+          "items": [
+            {
+              "item_id": "fact_7c",
+              "item_revision": "9b1d",
+              "scope": "global",
+              "required": false,
+              "reasons": [
+                "path_match",
+                "symbol_match"
+              ],
+              "estimated_tokens": 58,
+              "evidence_ids": [
+                "ev_5d1c"
+              ],
+              "entry": "[global][verified]Round money with ROUND_HALF_EVEN, once, on the invoice total.\napplies to: billing/rounding.py, round_total\nevidence: ev_5d1c test tests/test_rounding.py::test_half_even @ 1f1f1f1f1f1f"
+            }
+          ],
+          "evidence": [
+            {
+              "evidence_id": "ev_5d1c",
+              "kind": "test",
+              "ref": "tests/test_rounding.py::test_half_even",
+              "revision": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+            }
+          ],
+          "withheld": {
+            "stale": 1
+          }
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "the same request again gets the same receipt",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-2",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-1",
+          "text": "Add a discount before the invoice total is rounded",
+          "paths": [
+            "billing/rounding.py"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-2",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_1",
+          "status": "ready",
+          "reason": null,
+          "delivery": "automatic",
+          "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "context": "[global][verified]Round money with ROUND_HALF_EVEN, once, on the invoice total.\napplies to: billing/rounding.py, round_total\nevidence: ev_5d1c test tests/test_rounding.py::test_half_even @ 1f1f1f1f1f1f",
+          "context_tokens": 58,
+          "budget_tokens": 600,
+          "items": [
+            {
+              "item_id": "fact_7c",
+              "item_revision": "9b1d",
+              "scope": "global",
+              "required": false,
+              "reasons": [
+                "path_match",
+                "symbol_match"
+              ],
+              "estimated_tokens": 58,
+              "evidence_ids": [
+                "ev_5d1c"
+              ],
+              "entry": "[global][verified]Round money with ROUND_HALF_EVEN, once, on the invoice total.\napplies to: billing/rounding.py, round_total\nevidence: ev_5d1c test tests/test_rounding.py::test_half_even @ 1f1f1f1f1f1f"
+            }
+          ],
+          "evidence": [
+            {
+              "evidence_id": "ev_5d1c",
+              "kind": "test",
+              "ref": "tests/test_rounding.py::test_half_even",
+              "revision": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+            }
+          ],
+          "withheld": {
+            "stale": 1
+          }
+        },
+        "replayed": true
+      }
+    },
+    {
+      "name": "report the call; nobody knows what was used",
+      "request": {
+        "version": "1.0",
+        "event": "after_model_call",
+        "request_id": "r-3",
+        "payload": {
+          "task_handle": "tsk_1",
+          "receipt_id": "rcp_1",
+          "attempt_id": "a-1",
+          "dispatch": "sent",
+          "outcome": "success",
+          "delivered_ids": [
+            "fact_7c"
+          ],
+          "used_ids": null,
+          "usage": {
+            "source": "measured",
+            "input_tokens": 812,
+            "output_tokens": 90
+          }
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-3",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_1",
+          "outcome": "success",
+          "turn_id": "trn_a1",
+          "delivered": 1,
+          "omitted_ids": []
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "a retry is a new attempt",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-4",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_2",
+          "attempt_id": "a-2",
+          "text": "Name the release",
+          "paths": [],
+          "symbols": [],
+          "max_tokens": 600
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-4",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_2",
+          "status": "empty",
+          "reason": "nothing_relevant",
+          "delivery": "automatic",
+          "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "context": "",
+          "context_tokens": 0,
+          "budget_tokens": 600,
+          "items": [],
+          "evidence": [],
+          "withheld": {}
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "a cancelled stream",
+      "request": {
+        "version": "1.0",
+        "event": "after_model_call",
+        "request_id": "r-5",
+        "payload": {
+          "task_handle": "tsk_1",
+          "receipt_id": "rcp_2",
+          "attempt_id": "a-2",
+          "dispatch": "sent",
+          "outcome": "cancelled",
+          "delivered_ids": []
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-5",
+        "status": "ok",
+        "result": {
+          "receipt_id": "rcp_2",
+          "outcome": "cancelled",
+          "turn_id": null,
+          "delivered": 0,
+          "omitted_ids": []
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "finish the task with a finding",
+      "request": {
+        "version": "1.0",
+        "event": "on_task_complete",
+        "request_id": "r-6",
+        "payload": {
+          "task_handle": "tsk_1",
+          "outcome": "success",
+          "findings": [
+            {
+              "key": "discount-order",
+              "text": "Discounts are applied before the total is rounded.",
+              "evidence": [
+                {
+                  "kind": "test",
+                  "ref": "tests/test_discount.py::test_before_rounding",
+                  "revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+                }
+              ],
+              "paths": [
+                "billing/discount.py"
+              ],
+              "symbols": [
+                "apply_discount"
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-6",
+        "status": "ok",
+        "result": {
+          "task_handle": "tsk_1",
+          "outcome": "success",
+          "findings": [
+            {
+              "key": "discount-order",
+              "item_id": "find_2a",
+              "candidate_id": "cand_2a",
+              "redactions": 0,
+              "note": null
+            }
+          ],
+          "abandoned_receipts": 0
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "a merge was observed",
+      "request": {
+        "version": "1.0",
+        "event": "on_repository_change",
+        "request_id": "r-7",
+        "payload": {
+          "repository_id": "payments",
+          "old_revision": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+          "new_revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "affected_paths": [
+            "billing/rounding.py"
+          ],
+          "kind": "merge"
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-7",
+        "status": "ok",
+        "result": {
+          "repository_id": "payments",
+          "new_revision": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "invalidated_ids": [
+            "fact_7c"
+          ],
+          "revalidation_ids": [
+            "cand_9f"
+          ],
+          "withheld_ids": []
+        },
+        "replayed": false
+      }
+    },
+    {
+      "name": "mandatory evidence is missing: do not send the call",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-8",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-8",
+          "text": "Add a discount before the invoice total is rounded",
+          "paths": [
+            "billing/rounding.py"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600,
+          "required_item_ids": [
+            "fact_gone"
+          ]
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-8",
+        "status": "error",
+        "error": {
+          "code": "mandatory_unavailable",
+          "message": "Something that must be in the context cannot be shown. Do not send the call.",
+          "retryable": false,
+          "blocks_dispatch": true
+        }
+      }
+    },
+    {
+      "name": "a request id used for something else",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-2",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-1",
+          "text": "Another text",
+          "paths": [
+            "billing/rounding.py"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600
+        }
+      },
+      "response": {
+        "version": "1.0",
+        "request_id": "r-2",
+        "status": "error",
+        "error": {
+          "code": "idempotency_conflict",
+          "message": "The request_id was used before with another payload.",
+          "retryable": false,
+          "blocks_dispatch": false
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "another major version",
+      "code": "unsupported_version",
+      "request": {
+        "version": "2.0",
+        "event": "on_task_start",
+        "request_id": "r-9",
+        "payload": {}
+      }
+    },
+    {
+      "name": "a branch is not a revision",
+      "code": "invalid_request",
+      "request": {
+        "version": "1.0",
+        "event": "on_task_start",
+        "request_id": "r-10",
+        "payload": {
+          "repository_id": "payments",
+          "revision": "main",
+          "task_id": "PAY-204",
+          "host": {
+            "name": "h"
+          }
+        }
+      }
+    },
+    {
+      "name": "an unknown field",
+      "code": "invalid_request",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-11",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-1",
+          "text": "Add a discount before the invoice total is rounded",
+          "paths": [
+            "billing/rounding.py"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600,
+          "required_items": [
+            "fact_7c"
+          ]
+        }
+      }
+    },
+    {
+      "name": "a path outside the repository",
+      "code": "invalid_request",
+      "request": {
+        "version": "1.0",
+        "event": "before_model_call",
+        "request_id": "r-12",
+        "payload": {
+          "task_handle": "tsk_1",
+          "turn_id": "trn_1",
+          "attempt_id": "a-1",
+          "text": "Add a discount before the invoice total is rounded",
+          "paths": [
+            "../secrets"
+          ],
+          "symbols": [
+            "round_total"
+          ],
+          "max_tokens": 600
+        }
+      }
+    },
+    {
+      "name": "delivery must be stated, even if it is not known",
+      "code": "invalid_request",
+      "request": {
+        "version": "1.0",
+        "event": "after_model_call",
+        "request_id": "r-13",
+        "payload": {
+          "task_handle": "tsk_1",
+          "receipt_id": "rcp_1",
+          "attempt_id": "a-1",
+          "dispatch": "sent",
+          "outcome": "success"
+        }
+      }
+    },
+    {
+      "name": "an unknown event",
+      "code": "unknown_event",
+      "request": {
+        "version": "1.0",
+        "event": "on_coffee",
+        "request_id": "r-14",
+        "payload": {}
+      }
+    }
+  ]
+}

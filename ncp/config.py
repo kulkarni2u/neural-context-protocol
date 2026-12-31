@@ -502,6 +502,42 @@ class IntelligenceConfig(BaseModel):
         return self
 
 
+class LifecycleConfig(BaseModel):
+    """``[lifecycle]``: memory that follows a repository across harnesses. Off by default; see ``docs/lifecycle``.
+
+    ``repository_id`` names the repository this project and store belong to;
+    ``ncp lifecycle setup`` binds the three. ``principal`` is who a process
+    without an authenticated connection (SDK, stdio, CLI) acts as.
+    ``principal_scope``, ``access_policy``, ``sidecar`` and ``witness`` mean the
+    same as in ``[knowledge]``, whose values are used instead if that is
+    enabled. ``change_principals`` may report merges, besides reviewers.
+    ``ledger`` is a file of its own, relative to the project: deleting it, or
+    turning this off, changes nothing in the store.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    repository_id: str = Field(default="", max_length=200, pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._/-]*)?$")
+    ledger: str = Field(default=".ncp/lifecycle.db", min_length=1)
+    principal: str | None = None
+    principal_scope: str = Field(default="repository", min_length=1)
+    access_policy: str = Field(default="none", min_length=1)
+    sidecar: str = Field(default=".ncp/consistency.db", min_length=1)
+    witness: str = Field(default="store", min_length=1)
+    change_principals: tuple[str, ...] = ()
+    max_context_tokens: int = Field(default=840, ge=1, le=100_000)
+    max_items: int = Field(default=6, ge=1, le=50)
+    timeout_ms: int = Field(default=2000, ge=10, le=60_000)
+    retention_days: int = Field(default=90, ge=1, le=3650)
+
+    @model_validator(mode="after")
+    def _complete(self) -> LifecycleConfig:
+        if self.enabled and not self.repository_id:
+            raise ValueError("[lifecycle] needs repository_id")
+        return self
+
+
 @dataclass(slots=True)
 class NCPConfig:
     """Normalized NCP configuration."""
@@ -520,6 +556,10 @@ class NCPConfig:
     @property
     def intelligence(self) -> IntelligenceConfig:
         return IntelligenceConfig.model_validate(self.values.get("intelligence", {}))
+
+    @property
+    def lifecycle(self) -> LifecycleConfig:
+        return LifecycleConfig.model_validate(self.values.get("lifecycle", {}))
 
     @property
     def store_type(self) -> str:
@@ -1173,6 +1213,8 @@ def load_config(
         config.knowledge  # A half-configured [knowledge] must not start as if it were off.
     if "intelligence" in values:
         config.intelligence
+    if "lifecycle" in values:
+        config.lifecycle
     return config
 
 

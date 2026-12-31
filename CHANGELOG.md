@@ -49,6 +49,13 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- Experimental, off by default: `[lifecycle]` and `ncp.lifecycle`, a versioned contract
+  between NCP and a harness. Five events (`on_task_start`, `before_model_call`,
+  `after_model_call`, `on_task_complete`, `on_repository_change`) with a published JSON
+  Schema, examples and stable error codes. One project, its store and a ledger are bound
+  to one repository; requests can be repeated; delivered, used and verified items are
+  reported separately, against a receipt. The ledger is a file of its own without any
+  text, so the store has no migration. `docs/lifecycle/README.md` is the contract.
 - Experimental, off by default: `[intelligence]`. `ncp_get_context` with `trace`
   returns a `retrieval.v1` record of the selected chunks (id, revision, reason,
   estimated tokens; never text), keeps `required_ids` whole or answers
