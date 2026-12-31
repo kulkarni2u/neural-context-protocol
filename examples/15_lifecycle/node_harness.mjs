@@ -74,6 +74,8 @@ function sentIds(body, receipt) {
   return receipt.items.filter((item) => texts.some((text) => text.includes(item.entry))).map((item) => item.item_id);
 }
 
+const ENDINGS = { timeout: "TimeoutError", error: "RuntimeError", cancel: "Cancelled" };
+
 class FakeProvider {
   sent = [];
   constructor(ending) {
@@ -81,55 +83,68 @@ class FakeProvider {
   }
   async send(messages, tools) {
     this.sent.push(JSON.stringify({ model: "fake", messages, tools }));
-    if (this.ending === "timeout") throw Object.assign(new Error("late"), { name: "TimeoutError" });
-    if (this.ending === "error") throw Object.assign(new Error("failed"), { name: "RuntimeError" });
+    const name = ENDINGS[this.ending];
+    this.ending = "ok"; // only the first call
+    if (name) throw Object.assign(new Error("the fake provider was told to"), { name });
     return "Done.";
   }
 }
+
+const OUTCOMES = { TimeoutError: "timed_out", Cancelled: "cancelled" };
 
 async function work(memory, job) {
   const provider = new FakeProvider(job.ending ?? "ok");
   const messages = [{ role: "system", content: "You change code." }, { role: "user", content: job.text }];
   const out = { receipt: null, sent: provider.sent, delivered_ids: null, reported: null, completed: null, error: null };
-  let task_handle = null;
-  let outcome = "failure";
+
+  const attempt = async (task_handle) => {
+    const attempt_id = randomUUID();
+    const receipt = await memory.send("before_model_call", {
+      task_handle, turn_id: "turn-1", attempt_id, text: job.text, paths: job.paths ?? [], max_tokens: job.max_tokens,
+    });
+    out.receipt = receipt;
+    // Without a receipt id, memory was out and there is nothing to report.
+    const report = async (dispatch, outcome, delivered_ids) => receipt.receipt_id === null ? null : memory.send(
+      "after_model_call", { task_handle, receipt_id: receipt.receipt_id, attempt_id, dispatch, outcome, delivered_ids });
+    try {
+      await provider.send(attachAsData(messages, receipt), []);
+    } catch (error) {
+      await report("unknown", OUTCOMES[error.name] ?? "failure", null);
+      throw error;
+    }
+    out.delivered_ids = sentIds(provider.sent.at(-1), receipt);
+    out.reported = await report("sent", "success", out.delivered_ids);
+  };
+
+  let task_handle;
   try {
     ({ task_handle } = await memory.send("on_task_start", {
       repository_id: job.repository, revision: job.revision, task_id: job.task_id,
       host: { name: "node-demo", capabilities: { modify_input: true, report_delivery: true } },
     }));
-    const attempt_id = randomUUID();
-    const receipt = await memory.send("before_model_call", {
-      task_handle, turn_id: randomUUID(), attempt_id, text: job.text, paths: job.paths ?? [],
-      max_tokens: job.max_tokens ?? 500,
-    });
-    out.receipt = receipt;
-    const report = (dispatch, ended, delivered_ids) => receipt.receipt_id === null ? null : memory.send(
-      "after_model_call", { task_handle, receipt_id: receipt.receipt_id, attempt_id, dispatch, outcome: ended, delivered_ids });
+  } catch (error) {
+    out.error = error.code;
+    // Without memory the work goes on. Any other refusal is for a person to look at.
+    if (["lifecycle_disabled", "memory_unavailable"].includes(error.code)) await provider.send(messages, []);
+    return out;
+  }
+  let outcome = "success";
+  try {
     try {
-      await provider.send(attachAsData(messages, receipt), []);
+      await attempt(task_handle);
     } catch (error) {
-      outcome = error.name === "TimeoutError" ? "timed_out" : "failure";
-      await report("unknown", outcome, null);
-      throw error;
+      if (!job.retry || error.name !== "TimeoutError") throw error;
+      await attempt(task_handle);
     }
-    out.delivered_ids = sentIds(provider.sent.at(-1), receipt);
-    out.reported = await report("sent", "success", out.delivered_ids);
-    outcome = "success";
   } catch (error) {
     out.error = error.code ?? error.name;
-    // Without memory the work goes on. Any other refusal is for a person to look at.
-    if (task_handle === null && ["lifecycle_disabled", "memory_unavailable"].includes(error.code)) {
-      await provider.send(messages, []);
-    }
+    outcome = OUTCOMES[error.name] ?? "failure";
   }
-  if (task_handle !== null) {
-    const findings = outcome !== "success" ? [] : (job.findings ?? []).map((finding, i) => ({
-      key: `finding-${i + 1}`, ...finding,
-      evidence: (finding.evidence ?? []).map((entry) => ({ revision: job.revision, ...entry })),
-    }));
-    out.completed = await memory.send("on_task_complete", { task_handle, outcome, findings });
-  }
+  const findings = outcome !== "success" ? [] : (job.findings ?? []).map((finding, i) => ({
+    key: `finding-${i + 1}`, ...finding,
+    evidence: (finding.evidence ?? []).map((entry) => ({ revision: job.revision, ...entry })),
+  }));
+  out.completed = await memory.send("on_task_complete", { task_handle, outcome, findings });
   return out;
 }
 

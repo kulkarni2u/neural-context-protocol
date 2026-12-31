@@ -1,9 +1,16 @@
-"""A fake provider: it answers without a model or a network, and says how the call ended if it was told to."""
+"""A fake provider: it answers without a model or a network, and ends a call badly if it was told to."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
+
+
+class Cancelled(KeyboardInterrupt):
+    """The user stopped the call."""
+
+
+ENDINGS = {"timeout": TimeoutError, "error": RuntimeError, "cancel": Cancelled}
 
 
 class FakeProvider:
@@ -14,8 +21,7 @@ class FakeProvider:
 
     def send(self, messages: list[dict[str, Any]], tools: list[Any]) -> str:
         self.sent.append(json.dumps({"model": "fake", "messages": messages, "tools": tools}, ensure_ascii=False))
-        if self.ending == "timeout":
-            raise TimeoutError("the fake provider is late")
-        if self.ending == "error":
-            raise RuntimeError("the fake provider has failed")
+        ending, self.ending = self.ending, "ok"  # only the first call
+        if ending in ENDINGS:
+            raise ENDINGS[ending]("the fake provider was told to")
         return "Done."

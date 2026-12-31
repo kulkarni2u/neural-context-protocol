@@ -66,6 +66,11 @@ All notable changes to Neural Context Protocol will be documented in this file.
   and the MCP tool `ncp_lifecycle` with manual delivery. `ncp lifecycle setup` binds a
   repository, `status` says what is wrong. Quickstart: `docs/lifecycle/quickstart.md`;
   Python and Node.js hosts: `examples/15_lifecycle/`.
+- `python -m ncp.lifecycle.conformance` tests any harness by what it sends to its (fake)
+  provider: recall, unrelated and withdrawn items, copies, delivery reports, endings,
+  retries, and the same tasks with the lifecycle off. The Python and Node.js examples
+  have the same transcripts, on SQLite and on pgvector. Support matrix,
+  troubleshooting and rollback: `docs/lifecycle/operations.md`.
 - `NCPResponse.receipt`: the receipt of such a call, otherwise None.
 - Experimental, off by default: `[intelligence]`. `ncp_get_context` with `trace`
   returns a `retrieval.v1` record of the selected chunks (id, revision, reason,

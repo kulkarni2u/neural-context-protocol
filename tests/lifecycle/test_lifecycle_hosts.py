@@ -186,6 +186,14 @@ def test_run_puts_the_fact_in_the_one_request_and_records_one_turn(
     assert turns(repository) == 1
 
 
+def test_run_with_a_mandatory_fact_hands_out_the_answer(repository: Repository, memory: RepositoryMemory) -> None:
+    fact = repository.publish(mandatory=True)
+    with memory.task(**TASK, task_id="PAY-204") as task:
+        response = task.run(agent=agent(), turn=QUERY, adapter=Provider())
+    assert response.content == "done" and response.evidence is not None
+    assert response.evidence.sources == {fact: "required"}
+
+
 def test_run_gives_the_same_receipt_as_any_host(repository: Repository, memory: RepositoryMemory) -> None:
     repository.publish()
     with memory.task(**TASK, task_id="PAY-204") as task:

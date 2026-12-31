@@ -71,7 +71,7 @@ def main() -> None:
             """An ordinary task, in a process of its own."""
             return json.loads(command(HARNESSES[harness], cwd=root, given={
                 "project": str(root), "principal": harness, "repository": "payments", "revision": revision,
-                "task_id": task_id, "text": text, **more}))
+                "task_id": task_id, "text": text, "max_tokens": 500, **more}))
 
         def review(*arguments: str) -> object:
             return json.loads(command([*NCP, "lifecycle", "review", *arguments], cwd=root, NCP_REVIEWER_TOKEN=reviewer))

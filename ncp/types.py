@@ -963,7 +963,7 @@ class EvidenceAttribution(NCPModel):
 
     presented: bool
     chunk_ids: list[str] = Field(default_factory=list)
-    sources: dict[str, Literal["retrieval", "graph_expansion", "recent_ref", "cold_start"]] = Field(
+    sources: dict[str, Literal["retrieval", "graph_expansion", "recent_ref", "cold_start", "required"]] = Field(
         default_factory=dict
     )
     memo_chunk_ids: list[str] = Field(default_factory=list)

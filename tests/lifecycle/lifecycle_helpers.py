@@ -2,24 +2,62 @@
 
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import os
 import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+import pytest
 
 from ncp.config import load_config
 from ncp.lifecycle import Ledger, LifecycleService
 from ncp.lifecycle.review import Review
 from ncp.lifecycle.setup import set_up
 from ncp.principals import hash_token
-from ncp.stores.sqlite import SQLiteStore
+from ncp.stores.factory import create_store
 
 REV_1, REV_2, REV_3 = "a1" * 20, "b2" * 20, "c3" * 20
 HARNESSES = ("harness-a", "harness-b")
 STATEMENT = "Round money half to even, once, on the invoice total."
 TEST_FILE = "tests/test_rounding.py"
 TEST = {"kind": "test", "ref": f"{TEST_FILE}::test_half_even"}
+
+
+DSN, REDIS_URL = os.getenv("NCP_PGVECTOR_DSN"), os.getenv("NCP_REDIS_URL")
+live = pytest.mark.skipif(
+    os.getenv("NCP_RUN_PGVECTOR_INTEGRATION") != "1" or not DSN or not REDIS_URL
+    or importlib.util.find_spec("psycopg") is None or importlib.util.find_spec("redis") is None,
+    reason="set NCP_RUN_PGVECTOR_INTEGRATION=1, NCP_PGVECTOR_DSN and NCP_REDIS_URL to run live pgvector tests")
+
+
+@contextmanager
+def pgvector() -> Iterator[Callable[[], str]]:
+    """Each call is the configuration of a new, empty pgvector store. All of them are dropped at the end."""
+    import psycopg
+    import redis
+
+    schemas: list[str] = []
+
+    def configuration() -> str:
+        schemas.append(f"ncp_life_{uuid4().hex[:8]}")
+        return (f'[store]\ntype = "pgvector"\n[pgvector]\ndsn = "{DSN}"\nschema = "{schemas[-1]}"\n'
+                f'table_prefix = "t_"\n[redis]\nurl = "{REDIS_URL}"\nstream = "ncp:{schemas[-1]}"\n')
+
+    try:
+        yield configuration
+    finally:
+        client = redis.Redis.from_url(str(REDIS_URL))
+        with psycopg.connect(str(DSN), autocommit=True) as connection:
+            for schema in schemas:
+                connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+                for key in client.scan_iter(f"*{schema}*"):
+                    client.delete(key)
+        client.close()
 
 
 class Repository:
@@ -36,7 +74,7 @@ class Repository:
             + "".join(f'[principals.{name}]\nagent_id = "{name}"\ntoken_sha256 = "{hash_token(name)}"\n{more}\n'
                       for name, more in people.items()))
         self.config = load_config(cwd=root)
-        self.store: Any = SQLiteStore(self.config.store_path)
+        self.store: Any = create_store(self.config)
         self.ledger = Ledger(root / self.config.lifecycle.ledger)
         if bind:
             set_up(self.config, self.store, reviewer="rita")
@@ -45,10 +83,10 @@ class Repository:
 
     def open(self, **kwargs: Any) -> LifecycleService:
         """Another process, as far as memory is concerned."""
-        return LifecycleService(self.config, SQLiteStore(self.config.store_path), **kwargs)
+        return LifecycleService(self.config, create_store(self.config), **kwargs)
 
     def restart(self) -> None:
-        self.store = SQLiteStore(self.config.store_path)
+        self.store = create_store(self.config)
         self.service = self.open()
 
     def send(self, event: str, payload: dict[str, Any], *, request_id: str | None = None,

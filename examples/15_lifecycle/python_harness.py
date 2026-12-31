@@ -1,4 +1,4 @@
-"""A small harness in Python. Memory is the four lines marked with (memory); the rest is any harness.
+"""A small harness in Python. Memory is the lines marked with (memory); the rest is any harness.
 
 Reads one piece of work as JSON on stdin and prints what it sent and what it
 was given. The same as ``node_harness.mjs``.
@@ -10,7 +10,8 @@ import json
 import sys
 
 from ncp.lifecycle import LifecycleError, MessagesAdapter, RepositoryMemory
-from provider import FakeProvider
+from ncp.lifecycle.sdk import TaskSession
+from provider import Cancelled, FakeProvider
 
 
 def work(memory: RepositoryMemory, job: dict) -> dict:
@@ -18,18 +19,28 @@ def work(memory: RepositoryMemory, job: dict) -> dict:
     provider = FakeProvider(job.get("ending", "ok"))
     messages = [{"role": "system", "content": "You change code."}, {"role": "user", "content": job["text"]}]
     out: dict = {"receipt": None, "sent": [], "delivered_ids": None, "reported": None, "completed": None, "error": None}
+    about = {"text": job["text"], "paths": job.get("paths", []), "max_tokens": job["max_tokens"], "turn_id": "turn-1"}
+
+    def attempt(task: TaskSession) -> None:
+        with task.turn(**about) as turn:  # (memory)
+            out["receipt"] = turn.receipt
+            request = adapter.attach_as_data(messages, turn.context)  # (memory)
+            answer = provider.send(request, tools=[])
+            out["delivered_ids"] = adapter.sent_ids(provider.sent[-1])
+            out["reported"] = turn.finish(answer, delivered_ids=out["delivered_ids"])  # (memory)
+
     task = memory.task(repo=job["repository"], revision=job["revision"], task_id=job["task_id"])  # (memory)
     try:
         with task:  # goes on without memory if the store is out
-            with task.turn(text=job["text"], paths=job.get("paths", []), max_tokens=job.get("max_tokens", 500)) as turn:
-                out["receipt"] = turn.receipt
-                request = adapter.attach_as_data(messages, turn.context)  # (memory)
-                answer = provider.send(request, tools=[])
-                out["delivered_ids"] = adapter.sent_ids(provider.sent[-1])
-                out["reported"] = turn.finish(answer, delivered_ids=out["delivered_ids"])  # (memory)
+            try:
+                attempt(task)
+            except TimeoutError:
+                if not job.get("retry"):
+                    raise
+                attempt(task)
             for finding in job.get("findings", []):
                 task.record(**finding)  # (memory)
-    except (LifecycleError, TimeoutError, RuntimeError) as exc:
+    except (LifecycleError, TimeoutError, RuntimeError, Cancelled) as exc:
         out["error"] = getattr(exc, "code", type(exc).__name__)
     return {**out, "sent": provider.sent, "completed": task.result}
 

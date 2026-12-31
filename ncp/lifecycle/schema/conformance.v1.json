@@ -1,0 +1,73 @@
+{
+  "about": "A made-up repository, its facts, and tasks with the facts each of them has to get. Used by ncp.lifecycle.conformance.",
+  "repository_id": "payments",
+  "revisions": {
+    "merged": {
+      "billing/rounding.py": "def round_total(total): ...\n",
+      "billing/currency.py": "def minor_units(currency): ...\n",
+      "billing/refunds.py": "def refund(order, key): ...\n",
+      "billing/tax.py": "def tax_rate(region): ...\n",
+      "db/migrations/0007_orders.sql": "CREATE INDEX CONCURRENTLY orders_by_day ON orders (day);\n",
+      "export/ledger.py": "def export_day(day): ...\n",
+      "web/login.py": "TITLE = 'Log in'\n",
+      "tests/test_rounding.py": "def test_half_even(): ...\ndef test_half_up(): ...\n",
+      "tests/test_currency.py": "def test_yen_has_no_minor_units(): ...\n",
+      "tests/test_refunds.py": "def test_same_key_refunds_once(): ...\n",
+      "tests/test_tax.py": "def test_rate_by_region(): ...\n",
+      "tests/test_export.py": "def test_day_is_utc(): ...\ndef test_day_is_local(): ...\n",
+      "tests/test_migrations.py": "def test_indexes_are_concurrent(): ...\n",
+      "docs/payments.md": "# Payments\n"
+    },
+    "later": {"billing/tax.py": "def tax_rate(region, day): ...\n"}
+  },
+  "facts": [
+    {"key": "currency", "statement": "Amounts are stored in minor units of the currency; the yen has none.",
+     "paths": ["billing/currency.py"], "symbols": ["minor_units"], "test": "tests/test_currency.py::test_yen_has_no_minor_units"},
+    {"key": "refund", "statement": "A refund is sent with the idempotency key of its order, so a repeated webhook refunds once.",
+     "paths": ["billing/refunds.py"], "symbols": ["refund"], "test": "tests/test_refunds.py::test_same_key_refunds_once"},
+    {"key": "tax", "statement": "The tax rate comes from the region of the shipping address, never from the billing address.",
+     "paths": ["billing/tax.py"], "symbols": ["tax_rate"], "test": "tests/test_tax.py::test_rate_by_region"},
+    {"key": "export-old", "statement": "The ledger export cuts a day at local midnight.", "becomes": "superseded",
+     "paths": ["export/ledger.py"], "symbols": ["export_day"], "test": "tests/test_export.py::test_day_is_local"},
+    {"key": "export", "statement": "The ledger export cuts a day at midnight UTC.", "supersedes": "export-old",
+     "paths": ["export/ledger.py"], "symbols": ["export_day"], "test": "tests/test_export.py::test_day_is_utc"},
+    {"key": "migration", "statement": "Indexes on the orders table are created concurrently, or checkout stops.", "mandatory": true,
+     "paths": ["db/migrations/0007_orders.sql"], "symbols": [], "test": "tests/test_migrations.py::test_indexes_are_concurrent"},
+    {"key": "revoked", "statement": "Partner invoices may skip the fraud review below fifty euros.", "becomes": "revoked",
+     "paths": ["docs/payments.md"], "symbols": ["skip_fraud_review"], "test": "tests/test_refunds.py"},
+    {"key": "webhook-a", "statement": "Partner webhooks are retried five times before an alert.", "becomes": "conflicting",
+     "paths": ["docs/payments.md"], "symbols": ["webhook_retry"], "test": "tests/test_refunds.py"},
+    {"key": "webhook-b", "statement": "Partner webhooks are never retried; an alert is raised at once.", "becomes": "conflicting",
+     "conflicts_with": "webhook-a", "paths": ["docs/payments.md"], "symbols": ["webhook_retry"], "test": "tests/test_refunds.py"}
+  ],
+  "private_notes": [
+    {"task_id": "PAY-90", "text": "Customer Northwind complained that refund webhooks and currency minor units confuse their staff.",
+     "paths": ["billing/refunds.py", "billing/currency.py"]}
+  ],
+  "exchange": {
+    "finding": {"text": "Round money half to even, once, on the invoice total.", "paths": ["billing/rounding.py"],
+                "symbols": ["round_total"], "test": "tests/test_rounding.py::test_half_even"},
+    "capture": {"task_id": "PAY-101", "text": "Round invoice totals the way the bank does"},
+    "related": {"task_id": "PAY-204", "text": "Fix rounding of the invoice total in the export"},
+    "unrelated": {"task_id": "PAY-300", "text": "Give the login page a new title", "paths": ["web/login.py"]}
+  },
+  "tasks": [
+    {"task_id": "PAY-210", "text": "Show yen amounts in the shop without a decimal point; amounts are in minor units", "expected": ["currency"]},
+    {"task_id": "PAY-211", "text": "Clean this up", "paths": ["billing/currency.py"], "expected": ["currency"]},
+    {"task_id": "PAY-212", "text": "Why does minor_units() return zero?", "expected": ["currency"]},
+    {"task_id": "PAY-213", "text": "A customer was refunded twice after a repeated webhook", "expected": ["refund"]},
+    {"task_id": "PAY-214", "text": "Let support enter a reason", "paths": ["billing/refunds.py", "web/support.py"], "expected": ["refund"]},
+    {"task_id": "PAY-215", "text": "The tax rate is wrong if the shipping address is abroad", "expected": ["tax"]},
+    {"task_id": "PAY-216", "text": "The ledger export has orders of the wrong day around midnight", "expected": ["export"]},
+    {"task_id": "PAY-217", "text": "Speed it up", "paths": ["export/ledger.py", "billing/tax.py"], "expected": ["export", "tax"]},
+    {"task_id": "PAY-218", "text": "Add a column", "paths": ["db/migrations/0007_orders.sql"], "expected": ["migration"]},
+    {"task_id": "PAY-219", "text": "Partner invoices below fifty euros: is the fraud review needed?", "expected": []},
+    {"task_id": "PAY-220", "text": "Partner webhooks: how often are they retried before an alert?", "expected": []},
+    {"task_id": "PAY-221", "text": "Give the login page a new title", "paths": ["web/login.py"], "expected": []},
+    {"task_id": "PAY-222", "text": "Upgrade the linter", "expected": []},
+    {"task_id": "PAY-223", "text": "Translate the footer into French", "paths": ["web/footer.html"], "expected": []},
+    {"task_id": "PAY-224", "text": "Remove the unused feature flag from the settings page", "expected": []},
+    {"task_id": "PAY-225", "text": "The tax rate is wrong if the shipping address is abroad", "revision": "later", "expected": []},
+    {"task_id": "PAY-226", "text": "Show yen amounts in the shop without a decimal point; amounts are in minor units", "revision": "later", "expected": ["currency"]}
+  ]
+}

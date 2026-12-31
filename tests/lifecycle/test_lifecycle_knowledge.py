@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from lifecycle_helpers import (
-    REV_1, REV_2, REV_3, STATEMENT, TEST, Checkout, Repository, after, before, finding,
+    REV_1, REV_2, REV_3, STATEMENT, TEST, Checkout, Repository, after, before, finding, live, pgvector,
 )
 from ncp.lifecycle import LifecycleError
 from ncp.lifecycle.matching import Question, match, terms
@@ -19,6 +21,18 @@ from ncp.lifecycle.review import ReviewRefused
 from ncp.types import ChunkEdge, SubconsciousChunk
 
 UNRELATED = "Give the login page a new title"
+
+
+@pytest.fixture(params=["sqlite", pytest.param("pgvector", marks=live)])
+def repository(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repository]:
+    """The same cases on both stores."""
+    if request.param == "sqlite":
+        yield Repository(tmp_path / "payments")
+        return
+    with pgvector() as configuration:
+        found = Repository(tmp_path / "payments", extra=configuration())
+        assert type(found.store).__name__ == "PgvectorStore" and not found.config.store_path.exists()
+        yield found
 
 
 def ids(receipt: dict) -> list[str]:
@@ -259,8 +273,9 @@ def test_a_successful_turn_is_recorded_once_with_what_it_rests_on(repository: Re
     told = after(handle, receipt["receipt_id"], delivered_ids=[fact], summary="Rounded the invoice total once.")
     turn = repository.ok("after_model_call", told, request_id="same", principal="harness-b")["turn_id"]
     assert repository.ok("after_model_call", told, request_id="same", principal="harness-b")["turn_id"] == turn
-    with sqlite3.connect(repository.config.store_path) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM cost_log WHERE turn_id=?", (turn,)).fetchone() == (1,)
+    if repository.config.store_type == "sqlite":
+        with sqlite3.connect(repository.config.store_path) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM cost_log WHERE turn_id=?", (turn,)).fetchone() == (1,)
 
 
 def test_a_revoked_fact_is_gone_from_new_and_repeated_contexts(repository: Repository) -> None:
@@ -392,6 +407,24 @@ def test_a_manifest_is_looked_at_before_it_is_loaded(repository: Repository) -> 
 def test_a_statement_with_a_secret_is_not_published(repository: Repository) -> None:
     with pytest.raises(ReviewRefused, match="secret"):
         repository.publish("Rounding needs password=hunter2hunter2 for the total.")
+
+
+# -- at the same time -----------------------------------------------------
+
+
+def test_tasks_at_the_same_time_do_not_mix(repository: Repository) -> None:
+    fact = repository.publish()
+
+    def task(number: int) -> tuple[list[str], str]:
+        name = f"PAY-{number}"
+        [kept] = repository.complete(name, finding(f"Note {number} about the invoice total and its rounding."))
+        return ids(repository.context(name, principal="harness-a")), kept["item_id"]
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(task, range(400, 416)))
+    for shown, own in results:
+        assert set(shown) == {fact, own}
+    assert len({own for _, own in results}) == len(repository.review().waiting()) == 16
 
 
 # -- the ledger -----------------------------------------------------------

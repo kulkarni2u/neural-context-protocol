@@ -7,7 +7,9 @@ that asks for it.
 
 This is off unless a project turns it on with `[lifecycle]`. Switched off, NCP reads
 and writes exactly what it did before. Start with the
-[five-minute quickstart](./quickstart.md).
+[five-minute quickstart](./quickstart.md). [Operations](./operations.md) has what is
+supported, troubleshooting and rollback; [conformance](./conformance.md) is the suite
+for a harness of your own.
 
 ## The contract
 
