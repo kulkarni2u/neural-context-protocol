@@ -36,6 +36,8 @@ def work(job: dict) -> dict:
     try:
         memory = RepositoryMemory.open(job["project"], principal=job["principal"])
     except LifecycleError as refused:
+        if refused.code != "lifecycle_disabled":
+            raise
         config = load_config(cwd=job["project"])
         ncp.run(**call, config=config, store=create_store(config))  # as before there was a lifecycle
         return {**out, "sent": provider.sent, "error": refused.code}

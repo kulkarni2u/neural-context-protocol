@@ -42,7 +42,7 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 | `empty`, `withheld: budget` | `max_tokens` has no room for it. |
 | `degraded`, `timeout` | The store needed longer than `timeout_ms`. With a local embedding model, the first query of a process loads it: raise the limit, or set `[embedding] enabled = false`. Facts are matched without embeddings. |
 | `degraded`, `outage` | Run `ncp doctor`. If protected reads are paused, see [recovery](../integration/README.md#recovering-a-sidecar). |
-| `mandatory_unavailable` | A mandatory fact applies and cannot be shown. Verify it again or revoke it. Until then such calls are blocked, on purpose. |
+| `mandatory_unavailable` | A mandatory fact applies and cannot be shown. Verify it again or revoke it. Until then such calls are blocked, on purpose. Or memory is out and there is a mandatory fact, or the ledger cannot be read, so nobody knows: see `ncp lifecycle status`. To work without memory in the meantime, set `enabled = false`. |
 | `replay_unavailable` | The server was restarted, or something in the receipt may no longer be shown. Ask with a new `attempt_id`. |
 | A finding has no `candidate_id` | `note` says why: `no_evidence`, `no_paths`, `task_not_successful`, `not_proposed`, `already_published`. |
 | `publish` says that git cannot answer | The project has no checkout with that revision. Fetch it, or `--attest` that you have seen the evidence. |

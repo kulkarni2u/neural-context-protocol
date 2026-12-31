@@ -1435,12 +1435,12 @@
     },
     "mandatory_unavailable": {
       "blocks_dispatch": true,
-      "meaning": "Something that must be in the context cannot be shown. Do not send the call.",
+      "meaning": "Something that must be in the context cannot be shown, or nobody can tell whether there is something. Do not send the call.",
       "retryable": false
     },
     "memory_unavailable": {
       "blocks_dispatch": false,
-      "meaning": "The store or the ledger cannot be used now.",
+      "meaning": "The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory.",
       "retryable": true
     },
     "receipt_closed": {

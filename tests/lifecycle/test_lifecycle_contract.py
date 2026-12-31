@@ -393,11 +393,22 @@ def test_an_outage_blocks_when_something_is_mandatory(repository: Repository, fi
     assert repository.code("before_model_call", before(handle)) == "mandatory_unavailable"
 
 
-def test_a_ledger_that_cannot_be_used_degrades_too(repository: Repository) -> None:
+def test_a_ledger_that_can_only_be_read_degrades_too(repository: Repository) -> None:
+    handle = repository.start()["task_handle"]
+    repository.service.ledger._lock_wait = 0.05
+    with sqlite3.connect(repository.ledger.path, isolation_level=None) as other:
+        other.execute("BEGIN IMMEDIATE")
+        receipt = repository.ok("before_model_call", before(handle))
+        other.execute("ROLLBACK")
+    assert (receipt["status"], receipt["receipt_id"], receipt["context"]) == ("degraded", None, "")
+
+
+def test_a_ledger_that_cannot_be_read_blocks(repository: Repository) -> None:
     handle = repository.start()["task_handle"]
     repository.ledger.path.write_bytes(b"not a database, at all" * 100)
-    receipt = repository.ok("before_model_call", before(handle))
-    assert (receipt["status"], receipt["receipt_id"], receipt["context"]) == ("degraded", None, "")
+    response = repository.send("before_model_call", before(handle))
+    assert response["error"]["code"] == "mandatory_unavailable" and response["error"]["blocks_dispatch"] is True
+    assert repository.code("on_task_start", start("PAY-102")) == "mandatory_unavailable"
     assert repository.code("on_task_complete", {"task_handle": handle, "outcome": "success"}) == "memory_unavailable"
 
 

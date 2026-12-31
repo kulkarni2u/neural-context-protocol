@@ -35,10 +35,13 @@ ERROR_CODES: dict[str, ErrorCode] = {
         "The context of this receipt can no longer be shown again. Ask with a new attempt_id."),
     "items_outside_receipt": ErrorCode("A reported item was not in the receipt, or not among the delivered ones."),
     "mandatory_unavailable": ErrorCode(
-        "Something that must be in the context cannot be shown. Do not send the call.", blocks_dispatch=True),
+        "Something that must be in the context cannot be shown, or nobody can tell whether there is something. "
+        "Do not send the call.", blocks_dispatch=True),
     "mandatory_over_budget": ErrorCode(
         "What must be in the context does not fit the budget. Do not send the call.", blocks_dispatch=True),
-    "memory_unavailable": ErrorCode("The store or the ledger cannot be used now.", retryable=True),
+    "memory_unavailable": ErrorCode(
+        "The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory.",
+        retryable=True),
     "internal_error": ErrorCode("A defect. The log on stderr has its kind.", retryable=True),
 }
 

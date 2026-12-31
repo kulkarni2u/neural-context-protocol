@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -193,6 +195,23 @@ def test_the_command_reports_and_measures(
     assert "PASS mine\n" in out and "FAIL mine -> mine\n     arrives: it did not" in out
     timing = json.loads(report.read_text(encoding="utf-8"))["assembly"]
     assert timing["turns"] == 6 and timing["before_model_call_ms"]["p95"] > 0
+
+
+@needs_node
+@pytest.mark.parametrize("command", [None, f"{sys.executable} -c 0"], ids=["no-ledger", "no-server"])
+def test_a_json_host_sends_nothing_if_it_cannot_know(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str | None) -> None:
+    world = World(tmp_path / "payments")
+    if command is None:
+        world.break_ledger()
+        got = NODE.do(world.job(world.data["tasks"][0]))
+        assert got["error"] == "mandatory_unavailable"
+    else:
+        done = subprocess.run(["node", str(EXAMPLES / "node_harness.mjs")], text=True, capture_output=True, timeout=60,
+                              input=json.dumps(world.job(world.data["tasks"][0])), env={**os.environ, "NCP_COMMAND": command})
+        got = json.loads(done.stdout.splitlines()[-1])
+        assert got["error"] == "server_gone"
+    assert got["sent"] == []
 
 
 # -- turning it off -------------------------------------------------------

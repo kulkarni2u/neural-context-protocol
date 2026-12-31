@@ -12,8 +12,9 @@
 
 It sends the same payloads as any other host to the same service. If something
 that must be in the context is missing, entering ``turn`` raises, so the call is
-never made. If memory is out, ``turn.context`` is empty and
-``turn.receipt["status"]`` is ``degraded``.
+never made. If memory is out and nothing is mandatory, ``turn.context`` is empty and
+``turn.receipt["status"]`` is ``degraded``. If nobody can tell whether something is
+mandatory, entering the task or the turn raises as well.
 """
 
 from __future__ import annotations

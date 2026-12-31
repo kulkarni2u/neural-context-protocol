@@ -47,7 +47,8 @@ one JSON object as the last line of stdout. The examples in
 - Revoked, superseded, contradicted and stale facts and private notes are in no
   request, output, log or ledger.
 - Nothing is delivered for another repository or to a principal without access. The
-  request is not sent if a mandatory fact does not fit.
+  request is not sent if a mandatory fact does not fit, or if nobody can tell what is
+  mandatory.
 - A failed, late or cancelled call is recorded as that. A retry is an attempt of its own.
 - With the lifecycle off, the harness sends its request as it always did.
 

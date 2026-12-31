@@ -8,12 +8,13 @@ lost answer or a crash changes nothing twice.
 
 from __future__ import annotations
 
+import copy
 import logging
 import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -62,8 +63,6 @@ class LifecycleService:
         self._reads = threading.BoundedSemaphore(_MAX_READS)
         self._contexts: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
-        # Whether anything here must be in some context, as last seen. For the time of an outage.
-        self._mandatory = False
 
     # -- entry points ----------------------------------------------------
 
@@ -104,9 +103,15 @@ class LifecycleService:
         try:
             return steps[event](told, key, payload_digest)
         except Exception as exc:
-            if isinstance(exc, LifecycleError) or not is_outage(exc):
+            if not isinstance(exc, LifecycleError) and not is_outage(exc):
                 raise
-            raise LifecycleError("memory_unavailable") from exc
+            refused = exc if isinstance(exc, LifecycleError) else LifecycleError("memory_unavailable")
+            if refused.code in _OUTAGES and isinstance(told, (TaskStart, BeforeModelCall)):
+                # A host may go on without memory after this, so it has to be certain that it may.
+                self._require_optional(told.required_item_ids if isinstance(told, BeforeModelCall) else (), exc)
+            if refused is exc:
+                raise
+            raise refused from exc
 
     def _key(self, event: str, request_id: str, principal: str | None) -> RequestKey:
         caller = principal or self.principal
@@ -145,7 +150,6 @@ class LifecycleService:
             require_workspace(self.config, told.workspace)
         pipeline_id = self.knowledge.pipeline(told.task_id)
         self.bounded(lambda: self.knowledge.authorize(key.principal, pipeline_id))
-        self._mandatory = self.knowledge.has_mandatory()
         # The host says what it can do; NCP cannot see whether it does. So it promises no more than that.
         delivery = "automatic" if told.host.capabilities.modify_input else "manual"
 
@@ -204,7 +208,7 @@ class LifecycleService:
         except LifecycleError as exc:
             if exc.code not in _OUTAGES:
                 raise
-            degraded = self._require_optional(told, exc)
+            degraded = self._require_optional(told.required_item_ids, exc)
             chosen = Selected("", 0, budget)
         elapsed = (time.perf_counter() - started) * 1000
         receipt_id = new_id("rcp")
@@ -241,8 +245,10 @@ class LifecycleService:
         return receipt, False
 
     def _keep(self, receipt: dict[str, Any]) -> None:
+        """A copy of its own: what the caller does with the receipt must not change what a repeat is checked against."""
+        kept = copy.deepcopy(receipt)
         with self._lock:
-            self._contexts[receipt["receipt_id"]] = receipt
+            self._contexts[receipt["receipt_id"]] = kept
             while len(self._contexts) > _MAX_CONTEXTS:
                 self._contexts.popitem(last=False)
 
@@ -261,7 +267,7 @@ class LifecycleService:
         if items and not self.bounded(lambda: self.knowledge.still_shown(task, receipt["revision"], items)):
             self._drop(known["receipt_id"])
             raise LifecycleError("replay_unavailable")
-        return receipt
+        return copy.deepcopy(receipt)
 
     def _after(self, told: AfterModelCall, key: RequestKey, payload_digest: str,
                record: Callable[[Task, StoredReceipt, AfterModelCall], str | None] | None = None,
@@ -356,19 +362,27 @@ class LifecycleService:
             raise LifecycleError("task_closed")
         return task
 
-    def _require_optional(self, told: BeforeModelCall, exc: LifecycleError) -> str:
-        """An outage only degrades what was optional. ``timeout`` or ``outage``, for the receipt."""
+    def _require_optional(self, required: Sequence[str], exc: Exception) -> str:
+        """An outage only degrades what was optional. ``timeout`` or ``outage``, for the receipt.
+
+        The ledger is asked now. What this process saw earlier says nothing: another
+        one may have published a mandatory fact since. If the ledger cannot answer,
+        nobody knows, and the call is blocked.
+        """
         try:
-            self._mandatory = self.knowledge.has_mandatory()
-        except LifecycleError:
-            pass  # the ledger is out as well: what was seen last counts
-        if told.required_item_ids or self._mandatory:
+            blocked = bool(required) or self.knowledge.has_mandatory()
+        except Exception as unknown:
+            if not isinstance(unknown, LifecycleError) and not is_outage(unknown):
+                raise
+            raise LifecycleError(
+                "mandatory_unavailable", "memory is out, and nobody can tell whether something is mandatory") from exc
+        if blocked:
             raise LifecycleError("mandatory_unavailable", "memory cannot be used now") from exc
         return "timeout" if isinstance(exc.__cause__, TimeoutError) else "outage"
 
     def _degraded(self, told: BeforeModelCall, exc: LifecycleError) -> dict[str, Any]:
         """The answer without a ledger: empty, visible, and with nothing to report against."""
-        reason = self._require_optional(told, exc)
+        reason = self._require_optional(told.required_item_ids, exc)
         return {
             "receipt_id": None, "status": "degraded", "reason": reason, "delivery": "manual",
             "revision": told.revision or "0" * 40, "context": "", "context_tokens": 0,

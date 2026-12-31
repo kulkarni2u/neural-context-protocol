@@ -127,6 +127,10 @@ class World:
             env={**kept, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
                  "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}).stdout.strip()
 
+    def break_ledger(self) -> None:
+        """From now on nobody can tell what is mandatory in this project."""
+        (self.root / self.config.lifecycle.ledger).write_bytes(b"not a database" * 100)
+
     def publish(self, fact: Mapping[str, Any], **more: Any) -> str:
         return str(self.service.review(REVIEWER).publish(
             fact.get("statement") or fact["text"], evidence=[{"kind": "test", "ref": fact["test"]}], paths=fact["paths"],
@@ -367,6 +371,8 @@ def _refusals(result: Result, harness: Harness, world: World) -> None:
     result.check("a denied principal gets nothing", refused("access_denied", True, principal=OUTSIDER))
     result.check("a mandatory fact that does not fit stops the call", refused(
         "mandatory_over_budget", False, paths=["db/migrations/0007_orders.sql"], max_tokens=20))
+    world.break_ledger()
+    result.check("nothing is sent while nobody knows what is mandatory", refused("mandatory_unavailable", False))
 
 
 def _endings(result: Result, harness: Harness, folder: Path, store: StoreConfig) -> None:

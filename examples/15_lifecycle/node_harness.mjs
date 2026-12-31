@@ -19,7 +19,8 @@ class Memory {
     this.waiting = new Map();
     this.closed = new Promise((resolve) => this.server.on("close", resolve));
     const gone = () => {
-      for (const { reject } of this.waiting.values()) reject(new MemoryError({ code: "memory_unavailable" }));
+      // Not a code of the contract. Nobody has said that nothing is mandatory, so no call may be made after it.
+      for (const { reject } of this.waiting.values()) reject(new MemoryError({ code: "server_gone" }));
       this.waiting.clear();
     };
     this.server.on("error", gone);
@@ -124,7 +125,7 @@ async function work(memory, job) {
     }));
   } catch (error) {
     out.error = error.code;
-    // Without memory the work goes on. Any other refusal is for a person to look at.
+    // These two say that nothing is mandatory, so the work goes on. Any other refusal is for a person to look at.
     if (["lifecycle_disabled", "memory_unavailable"].includes(error.code)) await provider.send(messages, []);
     return out;
   }

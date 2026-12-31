@@ -31,7 +31,7 @@ def work(memory: RepositoryMemory, job: dict) -> dict:
 
     task = memory.task(repo=job["repository"], revision=job["revision"], task_id=job["task_id"])  # (memory)
     try:
-        with task:  # goes on without memory if the store is out
+        with task:  # goes on without memory if it is out and nothing is mandatory
             try:
                 attempt(task)
             except TimeoutError:

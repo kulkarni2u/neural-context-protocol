@@ -389,7 +389,7 @@
         "status": "error",
         "error": {
           "code": "mandatory_unavailable",
-          "message": "Something that must be in the context cannot be shown. Do not send the call.",
+          "message": "Something that must be in the context cannot be shown, or nobody can tell whether there is something. Do not send the call.",
           "retryable": false,
           "blocks_dispatch": true
         }

@@ -258,6 +258,110 @@ def test_run_does_not_call_the_model_without_a_mandatory_fact(repository: Reposi
     assert provider.requests == []
 
 
+# -- nobody knows whether something is mandatory ---------------------------
+
+
+def ledger_is_out(repository: Repository) -> None:
+    repository.ledger.path.write_bytes(b"not a database, at all" * 100)
+
+
+def store_is_out(repository: Repository, memory: RepositoryMemory, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_: Any, **__: Any) -> Any:
+        raise NCPStoreError("down")
+
+    monkeypatch.setattr(memory.service.store, "get_chunks_by_ids", broken)
+
+
+def ask(task: Any, owner: str, provider: Provider) -> None:
+    """One call to the model, by the host or by NCP."""
+    if owner == "ncp":
+        task.run(agent=agent(), turn=QUERY, adapter=provider)
+        return
+    with task.turn(text=QUERY, max_tokens=500) as turn:
+        provider.call(str(turn.context), QUERY)
+        turn.finish(delivered_ids=turn.item_ids)
+
+
+@pytest.mark.parametrize("owner", ["host", "ncp"])
+@pytest.mark.parametrize("mandatory", [True, False])
+def test_a_cold_start_without_the_ledger_calls_no_model(repository: Repository, owner: str, mandatory: bool) -> None:
+    repository.publish(mandatory=mandatory)
+    ledger_is_out(repository)
+    provider = Provider()
+    memory = RepositoryMemory(repository.open())  # it has never seen what is mandatory
+    with pytest.raises(LifecycleError, match="mandatory_unavailable") as refused:
+        with memory.task(**TASK, task_id="PAY-204") as task:
+            ask(task, owner, provider)
+    assert refused.value.blocks_dispatch and provider.requests == []
+
+
+@pytest.mark.parametrize("owner", ["host", "ncp"])
+@pytest.mark.parametrize("out", ["ledger", "store"])
+def test_a_rule_of_another_process_counts_in_an_outage(
+        repository: Repository, memory: RepositoryMemory, monkeypatch: pytest.MonkeyPatch, owner: str, out: str) -> None:
+    provider = Provider()
+    with pytest.raises(LifecycleError, match="mandatory_unavailable"):
+        with memory.task(**TASK, task_id="PAY-204") as task:
+            ask(task, owner, provider)  # nothing is mandatory yet
+            assert len(provider.requests) == 1
+            repository.open().review("rita").publish(
+                STATEMENT, evidence=[{"kind": "test", "ref": "tests/t.py::t"}], paths=["billing/rounding.py"],
+                revision=REV_1, mandatory=True, attest=True)
+            ledger_is_out(repository) if out == "ledger" else store_is_out(repository, memory, monkeypatch)
+            ask(task, owner, provider)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("mandatory", [True, False])
+def test_a_task_that_starts_in_an_outage(repository: Repository, memory: RepositoryMemory, mandatory: bool) -> None:
+    """The ledger can be read but not written, so it can still say whether something is mandatory."""
+    repository.publish(mandatory=mandatory)
+    memory.service.ledger._lock_wait = 0.05
+    provider = Provider()
+    with sqlite3.connect(repository.ledger.path, isolation_level=None) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert repository.code("on_task_start", start("PAY-205")) == (
+            "mandatory_unavailable" if mandatory else "memory_unavailable")
+        if mandatory:
+            with pytest.raises(LifecycleError, match="mandatory_unavailable"):
+                with memory.task(**TASK, task_id="PAY-204") as task:
+                    ask(task, "host", provider)
+        else:
+            with memory.task(**TASK, task_id="PAY-204") as task, task.turn(text=QUERY, max_tokens=500) as turn:
+                assert turn.receipt["status"] == "degraded" and turn.context == ""
+                provider.call("", QUERY)
+        other.execute("ROLLBACK")
+    assert len(provider.requests) == (0 if mandatory else 1)
+
+
+# -- a receipt belongs to whoever got it -----------------------------------
+
+
+def spoil(receipt: dict[str, Any]) -> None:
+    receipt["items"][0]["reasons"].append("edited")
+    receipt["items"][0]["evidence_ids"].clear()
+    receipt["evidence"][0]["ref"] = "edited"
+    receipt["withheld"]["edited"] = 1
+    receipt["items"].clear()
+    receipt["context"] += "edited"
+
+
+def test_an_edited_receipt_does_not_change_the_next_answer(repository: Repository, memory: RepositoryMemory) -> None:
+    fact = repository.publish()
+    handle = repository.start("PAY-204")["task_handle"]
+    first = repository.ok("before_model_call", before(handle), request_id="same")
+    as_sent = json.loads(json.dumps(first))
+    assert [item["item_id"] for item in first["items"]] == [fact]
+    spoil(first)
+    for _ in range(2):
+        again = repository.ok("before_model_call", before(handle), request_id="same")
+        assert again == as_sent
+        spoil(again)
+    repository.review().revoke(fact)
+    response = repository.send("before_model_call", before(handle), request_id="same")
+    assert response["error"]["code"] == "replay_unavailable" and STATEMENT not in json.dumps(response)
+
+
 # -- stdio ----------------------------------------------------------------
 
 

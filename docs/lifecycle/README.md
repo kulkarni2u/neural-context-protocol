@@ -58,10 +58,14 @@ A request is `{"version", "event", "request_id", "payload"}`, a response
 | --- | --- | --- |
 | `ready` | | Put `context` into the request as data. |
 | `empty` | `nothing_relevant`, `withheld`, `budget`, `no_knowledge` | Send the request without it. |
-| `degraded` | `timeout`, `outage` | Send the request without it. Memory could not be asked. |
+| `degraded` | `timeout`, `outage` | Send the request without it. Memory could not be asked, but the ledger says that nothing is mandatory. |
 
 If something that *must* be in the context is missing or does not fit, the answer is
 an error with `"blocks_dispatch": true`. Do not send the call.
+
+A host sends its request only after a receipt, after `lifecycle_disabled`, or after
+`memory_unavailable` from `on_task_start`. After any other error, and if the server is
+gone, nobody has said that nothing is mandatory.
 
 ### Error codes
 
@@ -86,9 +90,9 @@ Codes are stable within a major version. The messages are not.
 | `idempotency_conflict` |  |  | The request_id was used before with another payload. |
 | `replay_unavailable` |  |  | The context of this receipt can no longer be shown again. Ask with a new attempt_id. |
 | `items_outside_receipt` |  |  | A reported item was not in the receipt, or not among the delivered ones. |
-| `mandatory_unavailable` |  | yes | Something that must be in the context cannot be shown. Do not send the call. |
+| `mandatory_unavailable` |  | yes | Something that must be in the context cannot be shown, or nobody can tell whether there is something. Do not send the call. |
 | `mandatory_over_budget` |  | yes | What must be in the context does not fit the budget. Do not send the call. |
-| `memory_unavailable` | yes |  | The store or the ledger cannot be used now. |
+| `memory_unavailable` | yes |  | The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory. |
 | `internal_error` | yes |  | A defect. The log on stderr has its kind. |
 
 ## What a task is shown
@@ -162,6 +166,7 @@ There is no event and no MCP tool for a decision: a model cannot make one.
 | --- | --- |
 | The store fails or needs longer than `timeout_ms` | `degraded`, empty context, the work goes on |
 | The same, while a mandatory fact exists | blocked: nobody can tell whether it applies |
+| The ledger cannot be read | blocked: nobody can tell whether there is a mandatory fact |
 | A mandatory fact that applies is stale, contradicted or does not fit | blocked, with the reason |
 | Access denied, repository unknown or ambiguous | an error; nothing wider is tried |
 
