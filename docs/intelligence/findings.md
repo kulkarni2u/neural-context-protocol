@@ -74,8 +74,8 @@ Do not look at a profile or at a configuration file. Ask, with `on_task_start`:
   `repository_id` of `[lifecycle]`.
 - `result.run_id` is the run of this task: the `run_id` of the request, or a new one.
 - Receipts then have `finding_ids`: up to five findings of other tasks that name a path or
-  symbol of the turn, that this caller may read, that hold, and that this run has not
-  judged yet. They are a hint. If they cannot be had in time, the list is empty and the
+  symbol of the turn, that this caller may read, that hold, that no reviewer has settled,
+  and that this run has not judged yet. One that another claim contradicts can be among them. They are a hint. If they cannot be had in time, the list is empty and the
   receipt is what it would have been.
 
 On a server where it is off none of these fields exists and the tool list is the old one.
@@ -128,7 +128,7 @@ of the reader: those of the author are not told. `occurred_at` is when NCP looke
 | --- | --- |
 | `current` | Holds in this revision, and nothing readable contradicts it. |
 | `unresolved` | Another claim that may hold contradicts it, or a run or reviewer rejected it. Both sides keep their claim. |
-| `superseded` | Replaced by its author under the same `key`, or settled by a reviewer, who may also have replaced the fact that was published from it. |
+| `superseded` | Replaced by its author under the same `key`, or settled by a reviewer: another fact says otherwise, or this finding was published in other words, or the fact that was published from it was replaced. |
 | `stale` | A file it rests on is different in this revision, or something it was made from is over. |
 | `expired` | It, or something it was made from, is past `valid_until`. |
 | `uncertain` | Nobody can tell: git does not know the revisions, the way to its evidence is too long or goes in a circle, it has more than 200 sources, or it is not in effect yet. Or a fact had settled it that does not hold now: `conflicts_with` names that fact. |
@@ -146,8 +146,9 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
   the same about the same revisions under a new id is a `duplicate` as well.
 - It counts for its own run only. It is never an origin, does not raise a trust score, and
   publishes nothing. A `rejected` makes the finding `unresolved` for everybody until its
-  files change or a reviewer decides. A finding that a reviewer has published, and a fact,
-  are not disputed by a `rejected`: it counts for the run that said it.
+  files change or a reviewer decides. A fact, and a finding that a fact in force confirms
+  in the same words and about the same subject, file or symbol, are not disputed by a
+  `rejected`: it counts for the run that said it.
 
 ## How it is decided
 
@@ -168,7 +169,7 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 - **What was settled does not return by itself.** If the fact waits to be verified again,
   has expired, or rests on a file that is different in this revision, the claim it had
   settled is `uncertain`. It ends when a reviewer verifies, replaces or revokes the fact,
-  or publishes the finding. A claim that took effect after the fact is not held back.
+  or publishes the finding as it is. A claim that took effect after the fact is not held back.
 - **Verified again.** A new version of a fact keeps the subject. With the same words it also
   keeps `effective_at` and what it is distinct from, so `review revalidate` settles nothing
   that the fact had not settled before. To say that it is so since a later time, publish it

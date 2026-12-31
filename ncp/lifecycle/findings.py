@@ -344,16 +344,11 @@ class Look:
         self._load_named(rivals)
         competing = {rival.item_id for rival in rivals + self._rivals(item, "fact")
                      if not self._settles(item, rival) and not self._stronger(rival)}
-        confirmed = self._confirmed(item)
-        # A decision that nobody can rely on now has not been taken back either: what it had settled does not return.
-        waiting = {fact.item_id for fact, status in self._contradicting(item, "fact")
-                   if status in ("stale", "expired") and self._settles(fact, item) and not any(
-                       self.ground.details[other.item_id].effective_at >= self.ground.details[fact.item_id].effective_at
-                       for other in confirmed)}
-        rejected = not confirmed and ("rejected" in self.ground.decided.get(item.item_id, ()) or any(
+        waiting = self._waiting(item)
+        rejected = not self._confirmed(item) and ("rejected" in self.ground.decided.get(item.item_id, ()) or any(
             verdict.decision == "rejected" and self.stands(verdict, item)
             for verdict in self.ground.verdicts.get(item.item_id, ())))
-        return State("unresolved" if competing or rejected else "uncertain" if waiting else "current",
+        return State("uncertain" if waiting else "unresolved" if competing or rejected else "current",
                      conflicts=tuple(sorted(competing | waiting)))
 
     def _stronger(self, item: Item) -> list[str]:
@@ -363,12 +358,38 @@ class Look:
         return sorted(fact.item_id for fact in self._rivals(item, "fact")
                       if self._settles(fact, item) and not self._rivals(fact, "fact"))
 
+    def _waiting(self, item: Item) -> set[str]:
+        """The facts that had settled it and that nobody can rely on now.
+
+        That is not a decision for the claim: it does not return by itself.
+        """
+        details = self.ground.details
+        return {fact.item_id for fact, status in self._contradicting(item, "fact")
+                if status in ("stale", "expired") and self._settles(fact, item) and not any(
+                    details[other.item_id].effective_at >= details[fact.item_id].effective_at
+                    for other in self._confirmed(item))}
+
+    def settled(self, item: Item) -> bool:
+        """Whether a reviewer has decided against it, even if the decision cannot be relied on now."""
+        return bool(self._stronger(item) or self._waiting(item))
+
     def _confirmed(self, item: Item) -> list[Item]:
-        """The facts in force with which a reviewer has said the same. No run overrules that for the others."""
+        """The facts in force that say the same about the same. No run overrules a reviewer for the others.
+
+        One that a reviewer published from it in other words is no confirmation of these.
+        """
         return [fact for fact in self.ground.items.values()
-                if fact.kind == "fact" and fact.state == "live" and (
-                    fact.text_sha256 == item.text_sha256 or fact.item_id in self.ground.published.get(item.item_id, ()))
+                if fact.kind == "fact" and fact.state == "live" and fact.text_sha256 == item.text_sha256 and (
+                    fact.item_id in self.ground.published.get(item.item_id, ()) or self._same_matter(item, fact))
                 and self.available(fact.item_id) is not None and self.standing(fact) == "current"]
+
+    def _same_matter(self, item: Item, other: Item) -> bool:
+        return self._same_subject(item, other) or any_touches(item.paths, other.paths) or bool(
+            set(item.symbols) & set(other.symbols))
+
+    def _same_subject(self, item: Item, other: Item) -> bool:
+        subject = self.ground.details[item.item_id].subject
+        return subject is not None and self.ground.details[other.item_id].subject == subject
 
     def _rivals(self, item: Item, kind: str) -> list[Item]:
         """The claims this reader may see that say something else about the same, and are not known to be over.
@@ -383,24 +404,26 @@ class Look:
             return known
         mine, text = self.ground.details[item.item_id], self.text(item)
         assert text is not None
-        about = {}
+        # What a reviewer made of it, in other words, is what it should have said.
+        reworded = {fact for fact in self.ground.published.get(item.item_id, ())
+                    if self.ground.items[fact].text_sha256 != item.text_sha256}
+        about = []
         for other in self.ground.items.values():
-            detail = self.ground.details[other.item_id]
-            same_subject = mine.subject is not None and detail.subject == mine.subject
             in_force = other.state == "live" or (kind == "fact" and other.state == "stale")
             if other.kind == kind and other.item_id != item.item_id and in_force and self.offered(other) and (
-                    same_subject or any_touches(item.paths, other.paths) or set(item.symbols) & set(other.symbols)
-            ) and not (other.item_id in mine.distinct or item.item_id in detail.distinct):
-                about[other.item_id] = (other, same_subject)
+                    other.item_id in reworded or self._same_matter(item, other)) and not (
+                    other.item_id in mine.distinct or item.item_id in self.ground.details[other.item_id].distinct):
+                about.append(other)
         found: list[tuple[Item, Status]] = []
         if about:
             self._load_named([item])
             named = self._named[item.item_id]
-            self.load([other for other, _ in about.values()])
-            for other, same_subject in about.values():
+            self.load(about)
+            for other in about:
                 theirs = self.text(other)
                 if theirs is not None and (
-                        other.item_id in named or contradicts(text, theirs, same_subject=same_subject)) and (
+                        other.item_id in named or other.item_id in reworded
+                        or contradicts(text, theirs, same_subject=self._same_subject(item, other))) and (
                         self.available(other.item_id) is not None
                         and self.ground.details[other.item_id].effective_at <= self.now):
                     found.append((other, self.standing(other)))
@@ -693,7 +716,7 @@ class Findings:
     @staticmethod
     def _worth_a_look(look: Look, item_id: str) -> bool:
         item = look.available(item_id)
-        return item is not None and look.standing(item) == "current"
+        return item is not None and look.standing(item) == "current" and not look.settled(item)
 
 
 def _fits(look: Look, item: Item, told: Verification, checked: Mapping[str, str]) -> bool:

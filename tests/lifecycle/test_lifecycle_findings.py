@@ -601,6 +601,50 @@ def test_a_reviewer_overrules_a_rejection(repository: Repository, story: Story) 
     assert (seen["status"], seen["usable"], seen["verified"]) == ("current", False, "rejected")
 
 
+def test_a_correction_is_no_confirmation(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim("The client keeps session tokens in local storage."))
+    accept(story, item)
+    story.begin("PAY-300", "r10")
+    task = ("PAY-300", "r10")
+    record = story.record(result(ask(story, item, task=task))["finding"], "v2", "rejected", task=task)
+    result(story.verify("say-v2", "", record, task=task))
+    assert look(story, item)["status"] == "unresolved"
+    # Neither the files nor a number says that this is about the same.
+    fact = publish_from(repository, item, "Session tokens live in an HttpOnly cookie on the server domain.")
+    seen = look(story, item)
+    assert (seen["status"], seen["superseded_by"], seen["usable"]) == ("superseded", fact, False)
+    repository.change(REV_1, REV_2, ["ops/consumers.toml"])
+    seen = look(story, item)
+    assert (seen["status"], seen["conflicts_with"], seen["usable"]) == ("uncertain", [fact], False)
+
+
+def test_neither_the_words_nor_the_matter_alone_confirm_a_finding(repository: Repository, story: Story) -> None:
+    words = "Retries stop after 3 attempts."
+    item = story.found("PAY-101", "r1", claim(words, subject="mail.retries", path="mail/send.py"))
+    accept(story, item, decision="rejected")
+    other = repository.publish(words, subject="billing.retries")
+    repository.publish("Mail goes out through one queue.", subject="mail.retries", paths=["mail/send.py"], symbols=[])
+    assert look(story, item)["status"] == "unresolved"
+    repository.publish(words, revision=REV_2, subject="mail.retries", paths=["mail/queue.py"], symbols=[],
+                       evidence=[{"kind": "commit", "ref": REV_2}], distinct_from=[other])
+    repository.change(REV_2, REV_1, ["docs/unrelated.md"])
+    assert look(story, item)["status"] == "current"
+
+
+def test_a_receipt_does_not_name_what_is_settled(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+
+    def named(n: int) -> list[str]:
+        asked = before(story.handles[READER], paths=[TOPICS], turn_id=f"t-{n}")
+        return repository.ok("before_model_call", asked, principal="harness-b", request_id=f"turn-{n}")["finding_ids"]
+
+    assert named(1) == [item]
+    fact_500(repository)
+    assert named(1) == named(2) == []
+    repository.change(REV_1, REV_2, [CAPACITY])
+    assert named(3) == []
+
+
 def test_what_was_turned_down_is_not_there_because_it_is_said_again(repository: Repository, story: Story) -> None:
     item = story.found("PAY-101", "r1", claim())
     review = repository.review()
@@ -750,7 +794,8 @@ def test_a_finding_that_was_published_twice(repository: Repository, story: Story
                                   f"v-{run}-{fact}", task=task)
             told = story.verify(f"say-{run}-{fact}", "", record, task=task, principal="harness-a")
             assert code(told) == "not_independent"
-    assert look(story, item)["status"] == "current"
+    seen = look(story, item)  # a reviewer has put it in other words
+    assert seen["status"] == "superseded" and seen["superseded_by"] in (one, two)
     repository.review().revoke(one)
     assert code(ask(story, item)) == "finding_unavailable"
 
