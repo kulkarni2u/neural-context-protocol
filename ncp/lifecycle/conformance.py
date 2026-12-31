@@ -422,14 +422,20 @@ def measure(folder: Path, *, facts: int = 200, turns: int = 200) -> dict[str, An
     world = World(folder / "payments")
     review = world.service.review(REVIEWER)
     known = list(world.ids.values())
+    (world.root / "src").mkdir(exist_ok=True)
+    for number in range(facts):
+        (world.root / "src" / f"part{number}.py").write_text("", encoding="utf-8")
+    world._git("add", "--", "src")
+    world._git("commit", "-q", "-m", "parts")
+    revision = world._git("rev-parse", "HEAD")
     for number in range(facts):
         known.append(review.publish(
             f"Component number{number} keeps setting{number} below limit{number}.", evidence=[
                 {"kind": "file", "ref": "docs/payments.md"}], paths=[f"src/part{number}.py"],
-            revision=world.revisions["merged"], attest=True)["item_id"])
+            revision=revision)["item_id"])
     tasks = [task for task in world.data["tasks"] if "revision" not in task]
     handle = world.service.call("on_task_start", "measure", {
-        "repository_id": "payments", "revision": world.revisions["merged"], "task_id": "PAY-600",
+        "repository_id": "payments", "revision": revision, "task_id": "PAY-600",
         "host": {"name": "measure", "capabilities": {"modify_input": True, "report_delivery": True}}}, principal=SECOND)[0]
     on, off = [], []
     for number in range(turns):

@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import pytest
 import ncp
 from lifecycle_helpers import live, pgvector
 from ncp.config import load_config
-from ncp.lifecycle import MessagesAdapter
+from ncp.lifecycle import MessagesAdapter, conformance
 from ncp.lifecycle.adapters import Context
 from ncp.lifecycle.conformance import Harness, Job, Observed, Result, World, deliveries, examine, exchange
 from ncp.mcp import server
@@ -175,6 +176,23 @@ def test_a_harness_that_is_wrong_is_found(tmp_path: Path) -> None:
         result = Result("broken")
         deliveries(result, broken(change), on, off)
         assert result.checks[check] is not None, check
+
+
+def test_the_command_reports_and_measures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The command itself. The checks it runs have their own tests, so they are left out here."""
+    asked: list[Harness] = []
+    monkeypatch.setattr(conformance, "examine", lambda harness, folder: asked.append(harness) or Result(harness.name))
+    monkeypatch.setattr(conformance, "exchange", lambda a, b, folder: Result(
+        f"{a.name} -> {b.name}", checks={"arrives": "it did not"}))
+    monkeypatch.setattr(conformance, "measure", partial(conformance.measure, facts=3, turns=6))
+    report = tmp_path / "report.json"
+    assert conformance.main(["--harness", "mine=run me", "--manual", "mine", "--report", str(report)]) == 1
+    assert [(harness.run, harness.delivery, harness.owner) for harness in asked] == [(["run", "me"], "manual", "host")]
+    out = capsys.readouterr().out
+    assert "PASS mine\n" in out and "FAIL mine -> mine\n     arrives: it did not" in out
+    timing = json.loads(report.read_text(encoding="utf-8"))["assembly"]
+    assert timing["turns"] == 6 and timing["before_model_call_ms"]["p95"] > 0
 
 
 # -- turning it off -------------------------------------------------------
