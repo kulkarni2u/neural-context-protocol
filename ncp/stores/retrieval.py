@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, TYPE_CHECKING, TypeVar
 
@@ -193,6 +195,43 @@ def normalize_query_terms(text: str) -> set[str]:
     return {term for term in text.lower().split() if term}
 
 
+_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def lexical_words(text: str) -> list[str]:
+    """The words of ``text`` in order, without case, accents and punctuation.
+
+    These are the words that SQLite's full-text index finds, so that one query
+    matches the same chunks in every store.
+    """
+    if not text.isascii():
+        text = "".join(char for char in unicodedata.normalize("NFKD", text) if not unicodedata.combining(char))
+    return _WORD_RE.findall(text.lower())
+
+
+def lexical_query_terms(text: str) -> set[str]:
+    """What a query looks for: each piece between spaces, as the words in it.
+
+    A piece of several words, such as ``fix_payment_bug`` or ``store.py``, is one
+    phrase: it matches these words in a row. A piece without any word stays as it
+    is and matches nothing, unlike a blank query, which leaves every chunk in.
+    """
+    return {" ".join(lexical_words(piece)) or piece for piece in text.split()}
+
+
+def _with_phrases(words: list[str], phrases: list[list[str]]) -> list[str]:
+    """``words`` and, for each time that a phrase occurs in them, the phrase as one more term."""
+    found: list[str] = []
+    for phrase in phrases:
+        size = len(phrase)
+        found += [
+            " ".join(phrase)
+            for start, word in enumerate(words)
+            if word == phrase[0] and words[start : start + size] == phrase
+        ]
+    return words + found
+
+
 def lexical_signal_for_candidate(
     *,
     query_terms: set[str],
@@ -224,13 +263,16 @@ def normalize_bm25_scores(raw_scores: list[float]) -> list[float]:
 
 def build_lexical_candidates(text: str, documents: list[str]) -> list[LexicalCandidate]:
     """Build normalized lexical candidate signals in the input row order."""
-    query_terms = normalize_query_terms(text)
-    corpus = [document.lower().split() for document in documents]
+    query_terms = lexical_query_terms(text)
+    phrases = [term.split() for term in sorted(query_terms) if " " in term]
+    corpus = [_with_phrases(lexical_words(document), phrases) for document in documents]
     if not corpus:
         return []
-    bm25 = BM25Okapi(corpus)
-    raw_scores = bm25.get_scores(text.split())
-    normalized_scores = normalize_bm25_scores(list(raw_scores))
+    if any(corpus):
+        raw_scores = list(BM25Okapi(corpus).get_scores(sorted(query_terms)))
+    else:  # Nothing but punctuation, which BM25 divides by.
+        raw_scores = [0.0] * len(corpus)
+    normalized_scores = normalize_bm25_scores(raw_scores)
     return [
         LexicalCandidate(
             doc_tokens=doc_tokens,
