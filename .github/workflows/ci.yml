@@ -166,6 +166,7 @@ jobs:
           tests/test_diversity_limit.py
           tests/test_improvement_pgvector.py
           tests/test_is_duplicate_fix.py
+          tests/test_lexical_matching.py
           tests/test_memo_correctness.py
           tests/test_migrations.py
           tests/test_nirnaya_stores_fixes.py

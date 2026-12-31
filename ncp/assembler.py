@@ -22,7 +22,7 @@ from ncp.middleware.base import MiddlewarePipeline
 from ncp.stores.base import BaseStore
 from ncp.stores.graph import may_supersede, parse_supersedes_ids
 from ncp.stores.consolidation import reduce_candidates
-from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_diversity_limit, apply_mmr_selection, build_lexical_candidates, normalize_query_terms
+from ncp.stores.retrieval import DEFAULT_RETRIEVAL_POLICY, apply_diversity_limit, apply_mmr_selection, build_lexical_candidates, lexical_query_terms
 from ncp.tokens import estimate_budget_tokens
 from ncp.types import BudgetContext, ConsciousBlock, NCPResponse, SubconsciousChunk, TurnRecord, Whisper
 
@@ -1326,7 +1326,7 @@ class Assembler:
 
         policy = getattr(self.store, "retrieval_policy", DEFAULT_RETRIEVAL_POLICY)
         lexical_candidates = build_lexical_candidates(query_text or "", [record.result for record in records])
-        query_terms = normalize_query_terms(query_text or "")
+        query_terms = lexical_query_terms(query_text or "")
         now = time.time()
         chunks: list[SubconsciousChunk] = []
         for record, lexical_candidate in zip(records, lexical_candidates, strict=True):
