@@ -49,6 +49,7 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Added
 
+- Python 3.14 is supported, and tested like 3.11, 3.12 and 3.13.
 - Experimental, off by default: `[lifecycle]` and `ncp.lifecycle`, a versioned contract
   between NCP and a harness. Five events (`on_task_start`, `before_model_call`,
   `after_model_call`, `on_task_complete`, `on_repository_change`) with a published JSON

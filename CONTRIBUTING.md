@@ -9,7 +9,7 @@ python -m pip install -e '.[dev]'
 ```
 
 The `dev` extra installs `pytest`, `pytest-asyncio`, `pytest-httpx`,
-`pytest-cov`, `ruff`, `mypy`, `build` and `tiktoken`. CI additionally
+`pytest-cov`, `pytest-xdist`, `ruff`, `mypy`, `build` and `tiktoken`. CI additionally
 installs the `providers` extra for the main job and `pgvector` and `redis`
 for the live-database job (see `.github/workflows/ci.yml`). Optional
 dependencies that are not installed cause the tests that need them to skip or
@@ -20,6 +20,8 @@ fail on import, depending on the test.
 ```bash
 python -m pytest -p no:cacheprovider tests
 ```
+
+Add `-n 4 --dist worksteal` to run four tests at a time, as CI does.
 
 Run one file or test the usual way, for example
 `python -m pytest -p no:cacheprovider tests/test_examples.py`. Some tests read
