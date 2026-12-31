@@ -39,8 +39,9 @@ recent_slot_budget = 2
 # budget pressure -- see ncp/adaptive_budget.py for the formula. An explicit
 # caller max_tokens is always honored as-is; adaptation only fills in when
 # max_tokens is omitted. Set to false to reproduce legacy behavior exactly
-# (static context_token_budget, no "budget_tokens" response field).
-adaptive_budget_enabled = true
+# (static context_token_budget, no "budget_tokens" response field). Left out here,
+# so that the profile of the project decides: see [experience] below.
+# adaptive_budget_enabled = true
 # adaptive_budget_floor_tokens = 300
 # adaptive_budget_ceiling_tokens = 2000
 # By default adaptation may only shrink: the adjusted budget never exceeds
@@ -212,6 +213,17 @@ model = "BAAI/bge-small-en-v1.5"
 # agent_id = "executor"
 # pipelines = ["pipe_payment"]   # omit to allow every pipeline
 # capabilities = []
+
+# [experience]
+# Which defaults the project starts from. Without this table: "legacy", every
+# default as documented in this file. The first `ncp lifecycle setup` of a new
+# repository writes "standard": a fixed token budget, and verified repository
+# memory between registered harnesses. "advanced" is "standard" and lets the
+# experiments run that are named here and switched on in their own table.
+# An existing project changes over with `ncp lifecycle migrate`.
+# See docs/lifecycle/profiles.md.
+# profile = "standard"
+# experiments = ["intelligence.candidate_enabled"]
 
 # [identity]
 # OPT-IN Ed25519 authorship enforcement (CAP-T1, WI-013). When false (default),

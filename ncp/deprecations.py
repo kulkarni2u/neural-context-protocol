@@ -39,7 +39,8 @@ REMOVED: tuple[Deprecation, ...] = ()
 DEPRECATED: tuple[Deprecation, ...] = ()
 
 # Top-level config tables NCP reads that are absent from DEFAULT_CONFIG.
-_EXTRA_READ_SECTIONS = frozenset({"ontology", "context_policies", "skill_cache", "knowledge", "intelligence", "lifecycle"})
+_EXTRA_READ_SECTIONS = frozenset({
+    "ontology", "context_policies", "skill_cache", "knowledge", "intelligence", "lifecycle", "experience"})
 
 # Tables whose keys are user-defined, so their contents are never validated.
 _FREE_FORM_SECTIONS = frozenset({"principals", "decision_schemas", "providers"})

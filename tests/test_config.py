@@ -424,12 +424,15 @@ def test_drift_config_file_and_env_overrides(tmp_path: Path) -> None:
     assert config.drift_use_embeddings is False
 
 
-def test_config_template_active_adaptive_budget_enabled_matches_runtime_default() -> None:
-    template_path = REPO_ROOT / "ncp" / "templates" / "config.toml.example"
+def test_config_template_leaves_adaptive_budget_enabled_to_the_profile(tmp_path: Path) -> None:
+    template = (REPO_ROOT / "ncp" / "templates" / "config.toml.example").read_text()
 
-    parsed = tomllib.loads(template_path.read_text())
-
-    assert parsed["budget"]["adaptive_budget_enabled"] is True
+    assert "adaptive_budget_enabled" not in tomllib.loads(template)["budget"]
+    # What the comment documents is what is in force without a profile.
+    assert "\n# adaptive_budget_enabled = true\n" in template
+    (tmp_path / ".ncp").mkdir()
+    (tmp_path / ".ncp" / "config.toml").write_text(template)
+    assert load_config(cwd=tmp_path, env={}).adaptive_budget_enabled is True
 
 
 def test_drift_window_turns_is_clamped_to_at_least_one(tmp_path: Path) -> None:

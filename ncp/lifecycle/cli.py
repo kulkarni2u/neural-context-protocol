@@ -13,10 +13,12 @@ from typing import Any
 
 import click
 
-from ncp.config import NCPConfig, find_project_root, load_config
+from ncp.config import NCPConfig, config_from_values, find_project_root, load_config
 from ncp.consistency.errors import ConsistencyError
+from ncp.experience import EXPERIMENTS, PROFILES
 from ncp.lifecycle.contract import published
 from ncp.lifecycle.errors import LifecycleError
+from ncp.lifecycle.migrate import MigrationRefused, read_text, write_config
 from ncp.lifecycle.review import Review, ReviewRefused
 from ncp.lifecycle.service import LifecycleService, log_to_stderr
 from ncp.principals import hash_token
@@ -40,7 +42,7 @@ def _run(work: Callable[[], Any]) -> Any:
     """Refusals as JSON with exit status 2. A store error is named by its kind: its text can have a DSN in it."""
     try:
         return work()
-    except (LifecycleError, ReviewRefused, ConsistencyError) as exc:
+    except (LifecycleError, ReviewRefused, MigrationRefused, ConsistencyError) as exc:
         code = getattr(exc, "code", "refused")
         click.echo(json.dumps({"error": code, "message": str(exc)}, indent=2))
     except NCPStoreError as exc:
@@ -79,30 +81,43 @@ def setup_command(cwd: Path | None, repository: str, harnesses: tuple[str, ...],
     """Bind this project, its store and a ledger to one repository. Repeating it changes nothing.
 
     Adds [lifecycle] and, if there are none, [principals] to .ncp/config.toml.
-    New tokens are shown once.
+    New tokens are shown once. A new project also gets the profile "standard";
+    one that has used NCP before stays as it is: see `ncp lifecycle migrate`.
     """
     from ncp.lifecycle.setup import set_up
 
     def work() -> dict[str, Any]:
-        tokens = _configure(cwd or Path.cwd(), repository, harnesses or ("harness",), reviewer)
+        tokens = _configure(cwd or Path.cwd(), repository, harnesses or ("harness",), reviewer, replace)
         config = _config(cwd)
         if config.lifecycle.repository_id != repository:
             raise ReviewRefused(f"[lifecycle] names another repository already: {config.lifecycle.repository_id}")
         wrote = set_up(config, create_store(config), reviewer=reviewer, replace=replace)
         return {"repository_id": repository, "principal": config.lifecycle.principal, "written": wrote,
+                "profile": config.experience.profile,
+                **({} if "experience" in config.values else {
+                    "migrate": "an existing project keeps its settings; `ncp lifecycle migrate` shows what "
+                               "\"standard\" would change"}),
                 **({"tokens": tokens, "note": f"Shown once. The reviewer's goes in {TOKEN_VARIABLE} or a password "
                                               "manager; a harness needs its own only over HTTP."} if tokens else {})}
 
     _echo(_run(work))
 
 
-def _configure(cwd: Path, repository: str, harnesses: tuple[str, ...], reviewer: str) -> dict[str, str]:
+def _configure(cwd: Path, repository: str, harnesses: tuple[str, ...], reviewer: str,
+               replace: bool = False) -> dict[str, str]:
     """Add the missing tables at the end of the project's configuration. Returns new tokens, which are not stored."""
-    path = find_project_root(cwd) / ".ncp" / "config.toml"
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    from ncp.lifecycle.setup import check_first
+    from ncp.principals import load_principals
+
+    root = find_project_root(cwd)
+    path = root / ".ncp" / "config.toml"
+    text = read_text(path) if path.exists() else ""
     present = tomllib.loads(text)
     added, tokens = [], {}
     if "lifecycle" not in present:
+        now = config_from_values(present, project_root=root)
+        if check_first(now, present, create_store(now), repository_id=repository, replace=replace):
+            added.append('[experience]\nprofile = "standard"\n')
         added.append(f"[lifecycle]\nenabled = true\nrepository_id = {json.dumps(repository)}\n"
                      f"principal = {json.dumps(harnesses[0])}\n")
     if not present.get("principals"):
@@ -114,21 +129,33 @@ def _configure(cwd: Path, repository: str, harnesses: tuple[str, ...], reviewer:
     if added:
         merged = "\n".join([text.rstrip("\n"), *added] if text.strip() else added)
         # Checked as a whole before the file is touched.
-        candidate = path.with_name("config.toml.new")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        candidate.write_text(merged, encoding="utf-8")
-        try:
-            read = load_config(candidate, cwd=cwd)
-            read.lifecycle
-            from ncp.principals import load_principals
-
-            load_principals(read.principals_config)
-            if path.exists():
-                candidate.chmod(path.stat().st_mode & 0o777)
-            os.replace(candidate, path)
-        finally:
-            candidate.unlink(missing_ok=True)
+        load_principals(config_from_values(tomllib.loads(merged), project_root=root).principals_config)
+        write_config(root, text, merged)
     return tokens
+
+
+@lifecycle_group.command("migrate")
+@_cwd
+@click.option("--profile", type=click.Choice(PROFILES), default=None, help="Where to (default: standard).")
+@click.option("--experiment", "experiments", multiple=True, type=click.Choice(EXPERIMENTS),
+              help="With --profile advanced: allow this one. It has to be switched on in its own table as well.")
+@click.option("--apply", "applied", is_flag=True, help="Do it. Without this, it is only shown and nothing is written.")
+@click.option("--rollback", is_flag=True, help="Undo the last step that was applied.")
+def migrate_command(cwd: Path | None, profile: str | None, experiments: tuple[str, ...], applied: bool,
+                    rollback: bool) -> None:
+    """Show what another profile would change in this project, and change it with --apply."""
+    from ncp.lifecycle import migrate
+
+    if rollback and (applied or profile or experiments):
+        raise click.UsageError("--rollback goes alone")
+    root = find_project_root(cwd or Path.cwd())
+    if rollback:
+        _echo(_run(lambda: migrate.rollback(root)))
+        return
+    found = _run(lambda: (migrate.apply if applied else migrate.preview)(root, profile or "standard", experiments))
+    _echo(found)
+    if found["problems"]:
+        raise SystemExit(1)
 
 
 # -- running --------------------------------------------------------------

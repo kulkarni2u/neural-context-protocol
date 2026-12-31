@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from typing import Any, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ncp.experience import ExperienceConfig, Setting, apply_profile
 from ncp.ontology.policy import OntologyConfig
 
 try:
@@ -512,12 +514,16 @@ class LifecycleConfig(BaseModel):
     same as in ``[knowledge]``, whose values are used instead if that is
     enabled. ``change_principals`` may report merges, besides reviewers.
     ``ledger`` is a file of its own, relative to the project: deleting it, or
-    turning this off, changes nothing in the store.
+    turning this off, changes nothing in the store. ``verified_findings`` lets
+    the findings of one task be checked and used by another; see
+    ``docs/intelligence/findings.md``. Their scope is that of ``[intelligence]``
+    if it is enabled, else ``principal_scope`` and ``repository_id``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     enabled: bool = False
+    verified_findings: bool = False
     repository_id: str = Field(default="", max_length=200, pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._/-]*)?$")
     ledger: str = Field(default=".ncp/lifecycle.db", min_length=1)
     principal: str | None = None
@@ -544,6 +550,12 @@ class NCPConfig:
 
     values: dict[str, Any]
     project_root: Path
+    # Where the settings of ``ncp.experience`` came from. Empty for a configuration that was not loaded.
+    sources: Mapping[str, Setting] = field(default_factory=dict)
+
+    @property
+    def experience(self) -> ExperienceConfig:
+        return ExperienceConfig.model_validate(self.values.get("experience", {}))
 
     @property
     def ontology(self) -> OntologyConfig:
@@ -1180,14 +1192,24 @@ def load_config(
     current_dir = Path.cwd() if cwd is None else Path(cwd)
     project_root = find_project_root(current_dir)
     config_path = Path(path) if path is not None else project_root / ".ncp" / "config.toml"
-
-    values = _deep_copy(DEFAULT_CONFIG)
+    file_values: dict[str, Any] = {}
     if config_path.exists():
         with config_path.open("rb") as handle:
             file_values = tomllib.load(handle)
-        _deep_merge(values, file_values)
+    return config_from_values(file_values, project_root=project_root, env=runtime_env)
+
+
+def config_from_values(
+    file_values: dict[str, Any], *, project_root: Path, env: Mapping[str, str] | None = None,
+) -> NCPConfig:
+    """The configuration that a file with ``file_values`` would give. Reads and writes no file."""
+
+    runtime_env = dict(os.environ if env is None else env)
+    values = _deep_copy(DEFAULT_CONFIG)
+    _deep_merge(values, _deep_copy(file_values))
 
     _apply_env_overrides(values, runtime_env)
+    sources = apply_profile(values, file_values, runtime_env)
     store_type = str(values["store"]["type"])
     if store_type == "redis":
         raise NotImplementedError(
@@ -1206,7 +1228,7 @@ def load_config(
             for item in ontology_values["pack_paths"]
         ]
 
-    config = NCPConfig(values=values, project_root=project_root)
+    config = NCPConfig(values=values, project_root=project_root, sources=sources)
     if "ontology" in values:
         config.ontology  # Validate an explicitly configured ontology section at startup.
     if "knowledge" in values:

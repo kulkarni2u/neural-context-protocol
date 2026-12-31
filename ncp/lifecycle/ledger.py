@@ -104,12 +104,15 @@ class Ledger:
     """Every call opens the file anew, so several processes and threads can share it."""
 
     def __init__(self, path: Path, *, create: bool = False, lock_wait: float = 5.0,
-                 migrations: Sequence[tuple[int, Sequence[str]]] = MIGRATIONS) -> None:
-        """Only the set-up creates the file. If it went missing later, an empty one would forget what was revoked."""
+                 migrations: Sequence[tuple[int, Sequence[str]]] = MIGRATIONS, look_only: bool = False) -> None:
+        """Only the set-up creates the file. If it went missing later, an empty one would forget what was revoked.
+
+        ``look_only`` is for a preview: an older file is not brought up to date.
+        """
         self.path = path
         self._lock_wait = lock_wait
         self._migrations = tuple(migrations)
-        self._checked = False
+        self._checked = look_only
         if create:
             path.parent.mkdir(parents=True, exist_ok=True)
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600))
