@@ -14,14 +14,17 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
 from ncp.consistency.state import digest
 from ncp.lifecycle import records
-from ncp.lifecycle.contract import Evidence, Paths, RepositoryId, Revision, Symbols, _Shape
+from ncp.intelligence.records import Time, is_a_time
+from ncp.lifecycle.contract import Evidence, Paths, RepositoryId, Revision, Symbols, Token, _Shape
 from ncp.lifecycle.errors import LifecycleError
+from ncp.lifecycle.findings import add_detail, detail_of, has_detail, subject_of, verdicts_about
 from ncp.lifecycle.knowledge import GuardedKnowledge, dependencies, describe, refusals
 from ncp.lifecycle.matching import _last, terms
 from ncp.lifecycle.reading import APPLIES
@@ -44,6 +47,10 @@ class ManifestFact(_Shape):
     paths: Paths = Field(min_length=1)
     symbols: Symbols = Field(default_factory=list)
     mandatory: bool = False
+    subject: Token | None = None
+    effective_at: Time | None = None
+
+    _time = field_validator("effective_at")(is_a_time)
 
 
 class Manifest(_Shape):
@@ -82,7 +89,16 @@ class Review:
             "captured_by": about.created_by, "revision": about.revision, "paths": list(about.paths),
             "symbols": list(about.symbols), "mandatory": about.mandatory,
             "evidence": [{**e, "found": self._found(e, e["revision"])} for e in about.evidence],
+            **self._checked_by_others(about),
         }
+
+    def _checked_by_others(self, about: Item) -> dict[str, Any]:
+        """What it is about, and how many runs have accepted or rejected it. A hint: nobody but the reviewer decides."""
+        if self._knowledge.findings is None:
+            return {}
+        with self._ledger.reading() as connection:
+            return {"subject": subject_of(connection, about.item_id),
+                    "verifications": verdicts_about(connection, about.item_id)}
 
     def facts(self) -> list[dict[str, Any]]:
         with self._ledger.reading() as connection:
@@ -97,24 +113,30 @@ class Review:
         self, statement: str, *, evidence: Sequence[Mapping[str, str]], paths: Sequence[str], revision: str,
         symbols: Sequence[str] = (), candidate_id: str | None = None, mandatory: bool = False,
         supersedes: str | None = None, distinct_from: Sequence[str] = (), valid_days: float | None = None,
-        attest: bool = False,
+        attest: bool = False, subject: str | None = None, effective_at: str | None = None,
     ) -> dict[str, Any]:
         """Publish a statement as a fact of the repository, verified at ``revision``.
 
         The evidence is looked up in git. ``attest`` is for a project that git
         cannot answer for: the reviewer vouches that it is there. A fact that
         seems to be about the same as another one is refused, unless
-        ``supersedes`` or ``distinct_from`` says how they relate.
+        ``supersedes`` or ``distinct_from`` says how they relate. ``subject`` and
+        ``effective_at`` are those of a finding, and need ``verified_findings``.
         """
+        if self._knowledge.findings is None and (subject or effective_at):
+            raise ReviewRefused("subject and effective_at need [lifecycle] verified_findings")
         try:
             entry = ManifestFact(statement=statement.strip(), paths=list(paths), symbols=list(symbols), mandatory=mandatory,
+                                 subject=subject, effective_at=effective_at,
                                  evidence=[Evidence.model_validate({**e, "revision": revision}) for e in evidence])
         except ValidationError as exc:
             raise ReviewRefused(_first(exc)) from None
         if valid_days is not None and valid_days <= 0:
             raise ReviewRefused("valid_days has to be positive")
+        if entry.effective_at is not None and datetime.fromisoformat(entry.effective_at).timestamp() > time.time():
+            raise ReviewRefused("effective_at is in the future: publish it when it is so")
         if redact(entry.statement)[1] or any(looks_secret(v) for v in (
-                *entry.paths, *entry.symbols, *(e.ref for e in entry.evidence))):
+                *entry.paths, *entry.symbols, entry.subject or "", *(e.ref for e in entry.evidence))):
             raise ReviewRefused("the statement, a path or a reference looks like it has a secret in it")
         about = None if candidate_id is None else self._candidate(candidate_id).item
         if about is not None and about.kind == "finding" and about.created_by == self._principal:
@@ -136,6 +158,9 @@ class Review:
     ) -> Item:
         if candidate_id is not None and not records.candidates(connection, candidate_id):
             raise ReviewRefused("somebody else has decided about it")
+        if about is not None and about.kind == "finding" and records.withdrawn_source(
+                connection, about, facts_too=self._knowledge.findings is not None):
+            raise ReviewRefused("something it was made from was withdrawn")
         facts = records.facts(connection)
         old = None
         if supersedes is not None:
@@ -143,6 +168,16 @@ class Review:
             if old is None:
                 raise ReviewRefused("there is no such fact to supersede")
         words, text = terms(entry.statement), records.text_digest(entry.statement)
+        subject = entry.subject
+        effective_at: str | float | None = entry.effective_at
+        # With verified_findings off as well: what was said about the old version is there when it is on again.
+        detailed = self._knowledge.findings is not None or (old is not None and has_detail(connection, old.item_id))
+        if old is not None:
+            known = detail_of(connection, old.item_id)
+            subject = subject or known.subject
+            if old.text_sha256 == text:  # the same fact, looked at again: it is not newer than it was
+                effective_at = effective_at or known.effective_at
+                distinct |= known.distinct
         alike = [f.item_id for f in facts if f.state == "live" and f.item_id not in distinct and f is not old
                  and _alike(entry, words, text, f)]
         if alike:
@@ -171,6 +206,9 @@ class Review:
             records.set_state(connection, [old.item_id], "replaced", replaced_by=item.item_id)
             records.decide(connection, old.item_id, "published", by=self._principal, result_id=item.item_id)
         records.add_item(connection, item)
+        if detailed:
+            add_detail(connection, item.item_id, run_id=None, effective_at=effective_at, subject=subject,
+                       distinct=distinct)
         if about is not None:
             records.decide(connection, about.item_id, "published", by=self._principal, result_id=item.item_id,
                            candidate_id=candidate_id)
@@ -179,7 +217,10 @@ class Review:
     def revalidate(self, item_id: str, *, revision: str, statement: str | None = None,
                    evidence: Sequence[Mapping[str, str]] | None = None, paths: Sequence[str] | None = None,
                    attest: bool = False) -> dict[str, Any]:
-        """Publish a fact again, verified at ``revision``. The old version is superseded."""
+        """Publish a fact again, verified at ``revision``. The old version is superseded.
+
+        What it is about stays. With the same words, so do the time since when it is so and what it is distinct from.
+        """
         fact = self._fact(item_id)
         files = {e["ref"].partition("::" if e["kind"] == "test" else "#")[0] for e in fact.evidence}
         own = [path for path in fact.paths if path not in files] or list(fact.paths)
@@ -196,13 +237,28 @@ class Review:
                                   candidate_id=candidate_id):
                 raise ReviewRefused("somebody else has decided about it")
 
-    def revoke(self, item_id: str) -> None:
-        """The fact is wrong, or must not be shared. It is not shown again, and neither is what was made from it."""
-        self._fact(item_id, revocable=True)
+    def revoke(self, item_id: str) -> list[str]:
+        """The fact is wrong, or must not be shared. It is not shown again, and neither is what was made from it.
+
+        The same goes for a finding that this reviewer may see. Facts that were published after looking at
+        something made from it have evidence of their own, but nobody has asked whether that is enough: they are
+        withheld, and wait to be verified again. Their ids are returned.
+        """
+        with self._ledger.reading() as connection:
+            about = records.item(connection, item_id)
+        if about is None or (about.kind == "finding" and not self._may_see(about)):
+            raise ReviewRefused("there is no such fact")
         with refusals(), self._ledger.writing() as connection:
-            self._knowledge.withdraw(item_id, by=self._principal)
+            self._knowledge.withdraw(
+                item_id, by=self._principal, pipeline_id=about.pipeline_id if about.kind == "finding" else None)
+            # Between facts alone, and with verified_findings off, this is as it always was.
+            resting = records.facts_resting_on(connection, item_id) if (
+                about.kind == "finding" or self._knowledge.findings is not None) else []
             records.set_state(connection, [item_id], "revoked")
             records.decide(connection, item_id, "withdrawn", by=self._principal)
+            in_force = {fact.item_id for fact in records.facts(connection) if fact.state == "live"}
+            self._knowledge.set_aside(connection, [i for i in resting if i in in_force], by=self._principal)
+        return resting
 
     # -- starting with something -------------------------------------------
 
@@ -232,7 +288,8 @@ class Review:
             known = {f.text_sha256 for f in records.facts(connection) if f.state == "live"}
         return [
             self.publish(entry.statement, evidence=[e.model_dump() for e in entry.evidence], paths=entry.paths,
-                         symbols=entry.symbols, revision=read.revision, mandatory=entry.mandatory, attest=attest)
+                         symbols=entry.symbols, revision=read.revision, mandatory=entry.mandatory, attest=attest,
+                         subject=entry.subject, effective_at=entry.effective_at)
             for entry in read.facts if records.text_digest(entry.statement) not in known]
 
     def _manifest(self, manifest: Mapping[str, Any]) -> Manifest:
@@ -285,10 +342,10 @@ class Review:
             raise ReviewRefused("nothing waits under that id")
         return found[0]
 
-    def _fact(self, item_id: str, *, revocable: bool = False) -> Item:
+    def _fact(self, item_id: str) -> Item:
         with self._ledger.reading() as connection:
             found = records.item(connection, item_id)
-        if found is None or found.kind != "fact" or not (revocable or found.state in ("live", "stale")):
+        if found is None or found.kind != "fact" or found.state not in ("live", "stale"):
             raise ReviewRefused("there is no such fact")
         return found
 

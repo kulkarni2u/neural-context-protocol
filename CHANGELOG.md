@@ -73,6 +73,25 @@ All notable changes to Neural Context Protocol will be documented in this file.
   have the same transcripts, on SQLite and on pgvector. Support matrix,
   troubleshooting and rollback: `docs/lifecycle/operations.md`.
 - `NCPResponse.receipt`: the receipt of such a call, otherwise None.
+- `[experience] profile`: which defaults a project starts from. The first
+  `ncp lifecycle setup` of a repository that NCP has kept nothing for writes `standard`:
+  a fixed token budget, and repository memory with verified findings between its
+  registered harnesses. A project without the table is `legacy` and keeps every default,
+  opt-in and opt-out. `advanced` lets experiments run that are named and switched on.
+  `ncp lifecycle migrate` previews, applies and rolls back a change, and
+  `ncp lifecycle status` says what is in force and why. `docs/lifecycle/profiles.md` has
+  an inventory of the controls of phases 1 to 8.
+- Verified findings between agents (`[lifecycle] verified_findings`, on in `standard`,
+  otherwise off): the events `resolve_finding` and `verify_finding` with the records
+  `finding.v1` and `verification.v1`. An agent gets the id of a finding of another task,
+  sees it only as far as it may read that task, and may use it only after it has checked
+  it itself. Every answer is made anew: a withdrawn finding is gone at once, reports of
+  one source count once, and a contradiction stays until a reviewer settles it. The
+  ledger gets four tables of its own when it is turned on; no version changes and no
+  store is migrated. `docs/intelligence/findings.md` is the contract, with fixtures for
+  clients (`tests/fixtures/intelligence_v1`, version 2, F04 and F05).
+- `ncp lifecycle review revoke` also ends a finding that the reviewer may see, and
+  `review publish` takes `--subject` and `--effective-at`.
 - `ncp_get_context` takes `query_text`: what to retrieve for, in plain words, as
   `ncp.get_context` in Python already does. Without it the search is for `task` and
   `slot` as before. These cannot contain spaces and match as exact phrases only, so a

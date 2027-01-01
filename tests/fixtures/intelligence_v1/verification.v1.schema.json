@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "CheckedRevision": {
+      "properties": {
+        "source_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Source Id",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "title": "Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id",
+        "revision"
+      ],
+      "title": "CheckedRevision",
+      "type": "object"
+    },
+    "Verification": {
+      "description": "What one run found when it checked a finding itself. It has no text: ``reason`` is a code.",
+      "properties": {
+        "finding_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "accepted",
+            "rejected",
+            "unresolved"
+          ],
+          "title": "Decision",
+          "type": "string"
+        },
+        "checked_revisions": {
+          "items": {
+            "$ref": "#/$defs/CheckedRevision"
+          },
+          "maxItems": 200,
+          "title": "Checked Revisions",
+          "type": "array"
+        },
+        "verifier_run_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Verifier Run Id",
+          "type": "string"
+        },
+        "evidence_refs": {
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Evidence Refs",
+          "type": "array"
+        },
+        "reason": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_id",
+        "decision",
+        "checked_revisions",
+        "verifier_run_id",
+        "evidence_refs",
+        "reason"
+      ],
+      "title": "Verification",
+      "type": "object"
+    }
+  },
+  "description": "``verification.v1``: what a run found when it checked a finding. Sarathi to NCP.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "record_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Record Id",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Workspace Id",
+      "type": "string"
+    },
+    "project_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "pipeline_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Pipeline Id",
+      "type": "string"
+    },
+    "task_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "run_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "kind": {
+      "const": "verification",
+      "title": "Kind",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/Verification"
+    }
+  },
+  "required": [
+    "schema_version",
+    "record_id",
+    "workspace_id",
+    "project_id",
+    "pipeline_id",
+    "task_id",
+    "run_id",
+    "occurred_at",
+    "kind",
+    "payload"
+  ],
+  "title": "VerificationRecord",
+  "type": "object"
+}

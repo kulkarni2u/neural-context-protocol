@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ncp.config import NCPConfig
+from ncp.experience import effective_settings
 from ncp.lifecycle.binding import require_binding
 from ncp.lifecycle.contract import VERSION
 from ncp.lifecycle.errors import LifecycleError
@@ -22,7 +23,8 @@ _FIXES = {
 
 
 def diagnose(config: NCPConfig, principal: str | None = None) -> dict[str, Any]:
-    report: dict[str, Any] = {"ok": False, "contract": VERSION, "checks": []}
+    report: dict[str, Any] = {"ok": False, "contract": VERSION, "checks": [],
+                              "experience": effective_settings(config)}
 
     def check(name: str, work: Callable[[], Any]) -> Any:
         try:

@@ -1075,7 +1075,12 @@ def tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:
     tools = _tools_for_config(config)
     if config is None or config.tool_profile in ("minimal", "core") or not config.lifecycle.enabled:
         return tools
-    return [*tools, LIFECYCLE_MCP_TOOL]
+    if not config.lifecycle.verified_findings:
+        return [*tools, LIFECYCLE_MCP_TOOL]
+    from ncp.lifecycle.contract import EVENTS
+
+    # With the events for findings of other tasks.
+    return [*tools, _with_arguments(LIFECYCLE_MCP_TOOL, {"event": {"type": "string", "enum": list(EVENTS)}})]
 
 
 def _tools_for_config(config: NCPConfig | None) -> list[dict[str, object]]:

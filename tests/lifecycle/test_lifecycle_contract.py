@@ -89,7 +89,7 @@ def test_the_examples_fit_the_schema_and_the_code() -> None:
         assert valid("Request", request) and valid("Response", response), exchange["name"]
         EVENTS[request["event"]].model_validate(request["payload"])
         if response["status"] == "ok":
-            RESULTS[request["event"]].model_validate(response["result"])
+            RESULTS[request["event"]].model_validate_json(json.dumps(response["result"]))
         else:
             kind = ERROR_CODES[response["error"]["code"]]
             assert (kind.retryable, kind.blocks_dispatch) == (

@@ -544,9 +544,9 @@
     },
     {
       "name": "reserved_kind",
-      "about": "Reserved for phase 8.",
+      "about": "Reserved for phase 9.",
       "record": {
-        "kind": "finding",
+        "kind": "proposal",
         "schema_version": 1,
         "record_id": "o1",
         "workspace_id": "w1",

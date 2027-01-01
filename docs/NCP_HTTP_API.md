@@ -1015,7 +1015,8 @@ With `[lifecycle] enabled = true`, the `standard` and `full` profiles have
 `request_id` and `payload`. The answer has `status` and `result` or `error`. Who the
 caller is comes from the connection. Delivery over MCP is always reported as `manual`.
 See [Repository memory](./lifecycle/README.md). Disabled (the default), the tool does
-not exist.
+not exist. With `[lifecycle] verified_findings = true` as well, `event` may also be
+`resolve_finding` or `verify_finding`: see [Verified findings](./intelligence/findings.md).
 
 ### Ontology-aware context (opt-in)
 

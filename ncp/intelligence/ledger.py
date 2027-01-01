@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ncp.intelligence.records import KINDS, OutcomeRecord, Record, RecordError, RetrievalRecord
+from ncp.intelligence.records import AnyRecord, OutcomeRecord, Record, RecordError, RetrievalRecord
 
 Status = Literal["accepted", "duplicate", "quarantined"]
 
@@ -58,7 +58,7 @@ class Caller:
     workspace_id: str
     project_id: str
 
-    def require(self, record: Record, pipeline_id: str) -> None:
+    def require(self, record: AnyRecord, pipeline_id: str) -> None:
         if (record.workspace_id, record.project_id, record.pipeline_id) != (
                 self.workspace_id, self.project_id, pipeline_id):
             raise RecordError("scope_conflict")
@@ -223,7 +223,9 @@ _NAME = "principal = ? AND workspace_id = ? AND project_id = ? AND pipeline_id =
 
 
 def _read(body: str) -> Record:
-    return KINDS[json.loads(body)["kind"]].model_validate_json(body)
+    kinds: dict[str, type[RetrievalRecord] | type[OutcomeRecord]] = {
+        "retrieval": RetrievalRecord, "outcome": OutcomeRecord}
+    return kinds[json.loads(body)["kind"]].model_validate_json(body)
 
 
 def _room(retrieval: RetrievalRecord, needed: Container[str]) -> int:

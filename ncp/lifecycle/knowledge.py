@@ -11,27 +11,27 @@ import copy
 import re
 import sqlite3
 import time
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from ncp.assembler import Assembler, AssemblyResult, InsufficientBudget, RequiredUnavailable, Selection
 from ncp.config import NCPConfig
 from ncp.consistency.access import PrincipalDirectory, Scope, authorize
 from ncp.consistency.clock import Clock
-from ncp.consistency.errors import AccessDenied, ConsistencyError
+from ncp.consistency.errors import AccessDenied
 from ncp.consistency.state import digest
-from ncp.integration.reads import ReadInterrupted
 from ncp.integration.service import KnowledgeService
-from ncp.integration.visibility import ReadGuard, VisibilityUnavailable
+from ncp.integration.visibility import ReadGuard
 from ncp.lifecycle import records
 from ncp.lifecycle.contract import AfterModelCall, BeforeModelCall, Finding, RepositoryChange, TaskComplete
 from ncp.lifecycle.errors import LifecycleError
+from ncp.lifecycle.findings import Findings, add_detail, forget_run, has_detail, require_details
 from ncp.lifecycle.ledger import Ledger, RequestKey, StoredReceipt, Task
 from ncp.lifecycle.matching import Question, match
 from ncp.lifecycle.reading import (
-    APPLIES, Known, LifecycleGuard, View, conflicting, made_from, read_known, with_view,
+    APPLIES, Known, LifecycleGuard, View, conflicting, made_from, read_known, refusals, with_view,
 )
 from ncp.lifecycle.records import Item
 from ncp.lifecycle.redact import looks_secret, redact
@@ -70,6 +70,16 @@ class GuardedKnowledge:
         self.ledger = ledger
         self.guards = KnowledgeService(self.config, store, directory=directory, clock=clock)
         self.git = Git(config.project_root, timeout=self.settings.timeout_ms / 1000)
+        # The findings of other tasks. None: they are not looked at, offered or taken.
+        self.findings = Findings(self) if self.settings.verified_findings else None
+
+    @property
+    def scope(self) -> tuple[str, str]:
+        """Workspace and project, as the records of :mod:`ncp.intelligence.records` name them."""
+        records_of = self.config.intelligence
+        if records_of.enabled:
+            return records_of.workspace_id, records_of.project_id
+        return self.guards.principal_scope, self.settings.repository_id
 
     @property
     def shared_pipeline(self) -> str:
@@ -261,9 +271,12 @@ class GuardedKnowledge:
             return turn_id
 
     def save(self, task: Task, told: TaskComplete, key: RequestKey) -> Apply:
+        if self.findings is None:
+            require_details(told.findings)
         with self.ledger.reading() as connection:
             received = self.ledger.received(connection, task.handle)
-        if any(not received >= set(finding.derived_from) for finding in told.findings):
+        others = {source for finding in told.findings for source in finding.derived_from} - received
+        if others and (self.findings is None or self.findings.usable(task, others) != others):
             raise LifecycleError("items_outside_receipt")
         with refusals():
             guard = self._guard(task.principal, task.pipeline_id)
@@ -276,7 +289,15 @@ class GuardedKnowledge:
             facts = {fact.text_sha256: fact.item_id for fact in records.facts(connection) if fact.state == "live"}
             for finding, (item, redactions) in zip(told.findings, saved, strict=True):
                 before = earlier.get(item.finding_key)
+                known = records.item(connection, item.item_id) is not None
                 records.add_item(connection, item)
+                if self.findings is not None:
+                    # Recorded before this was on: nobody knows by which run, and this one was not the first.
+                    lost = known and not has_detail(connection, item.item_id)
+                    add_detail(connection, item.item_id, run_id=None if lost else task.run_id, effective_at=finding.effective_at,
+                               subject=finding.subject)
+                if known and task.run_id is None:
+                    forget_run(connection, item.item_id)
                 if before is not None and before.item_id != item.item_id:
                     self.store.supersede(before.item_id, item.item_id)
                     records.set_state(connection, [before.item_id], "replaced", replaced_by=item.item_id)
@@ -291,7 +312,7 @@ class GuardedKnowledge:
 
     def _save(self, guard: ReadGuard, task: Task, finding: Finding) -> tuple[Item, int]:
         """Write one finding to the task's own pipeline. The same finding has the same id, so a repeat is harmless."""
-        named = [finding.key, *finding.paths, *finding.symbols, *(e.ref for e in finding.evidence)]
+        named = [finding.key, finding.subject or "", *finding.paths, *finding.symbols, *(e.ref for e in finding.evidence)]
         if any(looks_secret(value) for value in named):
             raise LifecycleError("invalid_request", "a key, path, symbol or reference looks like a secret")
         text, redactions = redact(finding.text.strip())
@@ -299,12 +320,16 @@ class GuardedKnowledge:
         paths = dependencies(finding.paths, evidence)
         made_from = tuple(dict.fromkeys(finding.derived_from))
         parts = [task.pipeline_id, finding.key, text, task.revision, sorted(paths), sorted(finding.symbols),
-                 [e["evidence_id"] for e in evidence], sorted(made_from)]
+                 [e["evidence_id"] for e in evidence], sorted(made_from),
+                 # Not there, not counted: without them a finding keeps the id it always had.
+                 *([finding.subject, finding.effective_at, finding.valid_until]
+                   if finding.subject or finding.effective_at or finding.valid_until else [])]
         item = Item(
             item_id=f"find_{digest('lifecycle-finding', *map(str, parts))[:24]}", kind="finding", state="live",
             pipeline_id=task.pipeline_id, finding_key=finding.key, text_sha256=records.text_digest(text),
             terms=frozenset(), paths=paths, symbols=tuple(dict.fromkeys(finding.symbols)), evidence=evidence,
-            revision=task.revision, created_by=task.principal, derived_from=made_from)
+            revision=task.revision, created_by=task.principal, derived_from=made_from,
+            valid_until=None if finding.valid_until is None else datetime.fromisoformat(finding.valid_until).timestamp())
         written = bool(self.store.get_chunks_by_ids([item.item_id])) or self.store.write(SubconsciousChunk(
             chunk_id=item.item_id, layer="semantic", content=describe(text, finding.paths, finding.symbols, evidence),
             src="agent_inferred", base_trust=0.6, written_by=guard.agent_id(), pipeline_id=task.pipeline_id,
@@ -333,18 +358,23 @@ class GuardedKnowledge:
                 fact for fact in records.facts(connection) if fact.state == "live" and any_touches(fact.paths, paths)
                 # A report that comes late says nothing about a fact that was verified on the new files.
                 and not unchanged(told.new_revision, fact.revision, fact.paths, git=self.git, edges=edges)]
-            for fact in affected:
-                self.withdraw(fact.item_id, by=principal)
             ids = [fact.item_id for fact in affected]
-            records.set_state(connection, ids, "stale")
+            again = self.set_aside(connection, ids, by=principal)
             derived = records.findings_from(connection, ids)
             return {
                 "invalidated_ids": ids,
-                "revalidation_ids": [records.queue(connection, item_id, "revalidation") for item_id in ids],
+                "revalidation_ids": again,
                 "withheld_ids": self._visible_to(principal, derived | made_from(self.store, [*ids, *derived])),
             }
 
         return apply
+
+    def set_aside(self, connection: sqlite3.Connection, fact_ids: Sequence[str], *, by: str) -> list[str]:
+        """Withhold facts from everybody until a reviewer has verified them again. The candidates that wait for that."""
+        for item_id in fact_ids:
+            self.withdraw(item_id, by=by)
+        records.set_state(connection, fact_ids, "stale")
+        return [records.queue(connection, item_id, "revalidation") for item_id in fact_ids]
 
     def _visible_to(self, principal: str, chunk_ids: set[str]) -> list[str]:
         """Those of ``chunk_ids`` in pipelines this principal may use. The rest are withheld without being named."""
@@ -353,15 +383,17 @@ class GuardedKnowledge:
         return sorted(chunk.chunk_id for chunk in self.store.get_chunks_by_ids(sorted(chunk_ids))
                       if grant.principal.pipeline_allowed(chunk.pipeline_id))
 
-    def withdraw(self, item_id: str, *, by: str) -> None:
+    def withdraw(self, item_id: str, *, by: str, pipeline_id: str | None = None) -> None:
         """End a fact in the store as well, so that readers without the lifecycle do not see it either.
+
+        ``pipeline_id`` is that of a finding.
 
         The chunk stays, superseded by a short marker that is not retrieved.
         """
         marker = f"{item_id}_withdrawn"
         self.store.write(SubconsciousChunk(
             chunk_id=marker, layer="semantic", content="This fact was withdrawn.", src="synthesis", base_trust=0.1,
-            written_by=by, pipeline_id=self.shared_pipeline, scope="pipeline", zone="proven",
+            written_by=by, pipeline_id=pipeline_id or self.shared_pipeline, scope="pipeline", zone="proven",
             expiry=time.time() + _WITHDRAWN_SECONDS), allow_duplicate=True)
         chunks = self.store.get_chunks_by_ids([item_id])
         if chunks and chunks[0].superseded_by is None and not self.store.supersede(
@@ -430,15 +462,3 @@ def _for_assembly(config: NCPConfig) -> NCPConfig:
     values.setdefault("distillation", {})["enabled"] = False
     return replace(config, values=values)
 
-
-@contextmanager
-def refusals() -> Iterator[None]:
-    """NCP's refusals in the terms of the contract. They say nothing about what is protected."""
-    try:
-        yield
-    except AccessDenied as exc:
-        raise LifecycleError("access_denied") from exc
-    except (VisibilityUnavailable, ReadInterrupted) as exc:
-        raise LifecycleError("memory_unavailable") from exc
-    except ConsistencyError as exc:
-        raise LifecycleError("memory_unavailable") from exc

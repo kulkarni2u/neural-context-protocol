@@ -70,6 +70,8 @@ class Task:
     host: str
     delivery: str
     closed: bool
+    # Only with verified_findings.
+    run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,12 +106,18 @@ class Ledger:
     """Every call opens the file anew, so several processes and threads can share it."""
 
     def __init__(self, path: Path, *, create: bool = False, lock_wait: float = 5.0,
-                 migrations: Sequence[tuple[int, Sequence[str]]] = MIGRATIONS) -> None:
-        """Only the set-up creates the file. If it went missing later, an empty one would forget what was revoked."""
+                 migrations: Sequence[tuple[int, Sequence[str]]] = MIGRATIONS, look_only: bool = False,
+                 findings: bool = False) -> None:
+        """Only the set-up creates the file. If it went missing later, an empty one would forget what was revoked.
+
+        ``look_only`` is for a preview: an older file is not brought up to date.
+        ``findings``: with the tables for the findings of other tasks.
+        """
         self.path = path
         self._lock_wait = lock_wait
         self._migrations = tuple(migrations)
-        self._checked = False
+        self._findings = findings
+        self._checked = look_only
         if create:
             path.parent.mkdir(parents=True, exist_ok=True)
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600))
@@ -139,6 +147,8 @@ class Ledger:
                         for statement in statements:
                             connection.execute(statement)
                         connection.execute(f"PRAGMA user_version={int(number)}")
+                for statement in records.FINDING_SCHEMA if self._findings else ():
+                    connection.execute(statement)
                 connection.execute(f"PRAGMA application_id={APPLICATION_ID}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -238,15 +248,19 @@ class Ledger:
             "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,NULL,?,NULL)",
             (task.handle, task.principal, task.task_id, task.pipeline_id, task.revision, task.host, task.delivery,
              time.time()))
+        if task.run_id is not None:
+            connection.execute("INSERT INTO task_runs VALUES (?,?)", (task.handle, task.run_id))
 
     def task(self, handle: str, principal: str) -> Task:
         with self.reading() as connection:
             row = connection.execute(
                 "SELECT * FROM tasks WHERE handle=? AND principal=?", (handle, principal)).fetchone()
+            run = connection.execute(
+                "SELECT run_id FROM task_runs WHERE handle=?", (handle,)).fetchone() if self._findings else None
         if row is None:
             raise LifecycleError("unknown_task")
         return Task(row["handle"], row["principal"], row["task_id"], row["pipeline_id"], row["revision"], row["host"],
-                    row["delivery"], row["closed_at"] is not None)
+                    row["delivery"], row["closed_at"] is not None, None if run is None else run["run_id"])
 
     @staticmethod
     def close_task(connection: sqlite3.Connection, handle: str, outcome: str) -> int:
@@ -350,4 +364,6 @@ class Ledger:
                 ).fetchone()[0]),
                 "assembly_ms_p95": round(latencies[max(0, -(-len(latencies) * 95 // 100) - 1)], 2)
                 if latencies else None,
+                **({"verifications": by("SELECT decision, COUNT(*) FROM verifications GROUP BY 1")}
+                   if self._findings else {}),
             }

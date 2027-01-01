@@ -11,7 +11,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ncp.consistency.state import digest, dumps
@@ -36,6 +36,28 @@ SCHEMA = (
         reported_by TEXT NOT NULL, reported_at REAL NOT NULL, PRIMARY KEY (old_revision, new_revision))""",
 )
 
+# For ``[lifecycle] verified_findings``. Tables of their own and no migration: the version of the file stays what it
+# is, so a package that does not know them goes on using the ledger, and switching this off is all there is to a
+# rollback. They are made when they are first needed, and kept.
+FINDING_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_runs (
+        handle TEXT PRIMARY KEY REFERENCES tasks (handle) ON DELETE CASCADE, run_id TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS finding_details (
+        item_id TEXT PRIMARY KEY REFERENCES items (item_id), run_id TEXT, effective_at REAL NOT NULL, subject TEXT,
+        distinct_json TEXT NOT NULL)""",
+    # Everybody who recorded it. The same words in the same task are one finding, whichever run they are from.
+    """CREATE TABLE IF NOT EXISTS finding_runs (
+        item_id TEXT NOT NULL REFERENCES items (item_id), run_id TEXT NOT NULL, PRIMARY KEY (item_id, run_id))""",
+    # What a run said stays when its task is trimmed. Neither a finding nor its trust is changed by it. It counts for the
+    # task it was said in: ``basis`` is a digest of that task, the finding and what was checked, so the UNIQUE below is
+    # one decision for each task and run, also in a ledger that had this table before.
+    """CREATE TABLE IF NOT EXISTS verifications (
+        principal TEXT NOT NULL, record_id TEXT NOT NULL, digest TEXT NOT NULL, finding_id TEXT NOT NULL,
+        run_id TEXT NOT NULL, task_id TEXT NOT NULL, revision TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL,
+        checked_json TEXT NOT NULL, basis TEXT NOT NULL, evidence_json TEXT NOT NULL, occurred_at TEXT NOT NULL,
+        received_at REAL NOT NULL, PRIMARY KEY (principal, record_id), UNIQUE (principal, run_id, finding_id, basis))""",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Item:
@@ -57,6 +79,7 @@ class Item:
     valid_until: float | None = None
     # Items a finding was made from, facts of the repository among them. The stores have no links across pipelines.
     derived_from: tuple[str, ...] = ()
+    replaced_by: str | None = None
 
     def evidence_given(self) -> list[dict[str, str]]:
         """The evidence without what the ledger added to it."""
@@ -112,7 +135,8 @@ def _item(row: sqlite3.Row) -> Item:
         row["item_id"], row["kind"], row["state"], row["pipeline_id"], row["finding_key"], row["text_sha256"],
         frozenset(json.loads(row["terms_json"])), tuple(json.loads(row["paths_json"])),
         tuple(json.loads(row["symbols_json"])), tuple(json.loads(row["evidence_json"])), row["revision"],
-        row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])))
+        row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])),
+        row["replaced_by"])
 
 
 def facts(connection: sqlite3.Connection) -> list[Item]:
@@ -123,6 +147,110 @@ def facts(connection: sqlite3.Connection) -> list[Item]:
 def findings(connection: sqlite3.Connection, pipeline_id: str) -> list[Item]:
     return [_item(row) for row in connection.execute(
         "SELECT * FROM items WHERE kind='finding' AND pipeline_id=? ORDER BY item_id", (pipeline_id,))]
+
+
+def everything(connection: sqlite3.Connection) -> list[tuple[Item, float]]:
+    """Every item, with the time it was recorded."""
+    return [(_item(row), row["created_at"]) for row in connection.execute("SELECT * FROM items ORDER BY item_id")]
+
+
+def foreign_sources(connection: sqlite3.Connection, own: Iterable[Item]) -> list[Item]:
+    """The findings of other tasks that ``own`` was made from, directly or not."""
+    seen, found = {item.item_id for item in own}, []
+    frontier = {source for item in own for source in item.derived_from} - seen
+    while frontier:
+        seen |= frontier
+        sources = [about for item_id in sorted(frontier) for about in [item(connection, item_id)]
+                   if about is not None and about.kind == "finding"]
+        found += sources
+        frontier = {source for about in sources for source in about.derived_from} - seen
+    return as_decided(connection, found)[0]
+
+
+def as_decided(connection: sqlite3.Connection, items: Sequence[Item],
+               ) -> tuple[list[Item], dict[str, frozenset[str]]]:
+    """``items`` with what a reviewer has done since to the facts that were published from them, and those facts.
+
+    Whoever withdraws the fact withdraws the finding with it, and whoever replaces it by something else replaces
+    the finding. The same statement, verified again, is still the same fact. A finding that was recorded again can
+    have been published more than once: one withdrawal is enough, and it is only replaced if none is left.
+    """
+    published: dict[str, list[str]] = {}
+    for row in connection.execute(
+            "SELECT item_id, result_id FROM candidates"
+            " WHERE kind='finding' AND state='published' AND result_id IS NOT NULL ORDER BY rowid"):
+        published.setdefault(row[0], []).append(row[1])
+    every = {fact.item_id: fact for fact in facts(connection)} if published else {}
+    out: list[Item] = []
+    became: dict[str, frozenset[str]] = {}
+    for about in items:
+        latest = [_latest(every[fact], every, about.text_sha256)
+                  for fact in published.get(about.item_id, ()) if fact in every]
+        if latest:
+            became[about.item_id] = frozenset(fact.item_id for fact in latest)
+            states = {fact.state for fact in latest}
+            if about.state != "revoked" and ("revoked" in states or states == {"replaced"}):
+                about = replace(about, state="revoked" if "revoked" in states else "replaced",
+                                replaced_by=latest[-1].replaced_by)
+        out.append(about)
+    return out, became
+
+
+def _latest(fact: Item, every: Mapping[str, Item], text_sha256: str) -> Item:
+    """What became of a fact: the last version with the words of the finding, or else of its own statement."""
+    found, seen = None, set[str]()
+    version: Item | None = fact
+    while version is not None and version.item_id not in seen:
+        seen.add(version.item_id)
+        found = version if version.text_sha256 == text_sha256 else found
+        version = every.get(version.replaced_by or "") if version.state == "replaced" else None
+    return found or _verified_again(fact, every)
+
+
+def _verified_again(fact: Item, every: Mapping[str, Item]) -> Item:
+    """The latest version of the same statement."""
+    seen = {fact.item_id}
+    while fact.state == "replaced" and (after := every.get(fact.replaced_by or "")) is not None and (
+            after.text_sha256 == fact.text_sha256 and after.item_id not in seen):
+        fact = after
+        seen.add(fact.item_id)
+    return fact
+
+
+def facts_resting_on(connection: sqlite3.Connection, item_id: str) -> list[str]:
+    """The facts that a reviewer published after looking at something made from ``item_id``, directly or not.
+
+    Those in force, and those that wait to be verified again: whoever does that has to know.
+    """
+    every = [about for about, _ in everything(connection)]
+    _, published = as_decided(connection, every)
+    links = [(about.item_id, about.derived_from) for about in every if about.derived_from]
+    links += [(fact, (finding,)) for finding, became in published.items() for fact in became]
+    by_id = {about.item_id: about for about in every if about.kind == "fact"}
+    for fact in by_id.values():  # the versions of one statement
+        latest = _verified_again(fact, by_id).item_id
+        if latest != fact.item_id:
+            links += [(latest, (fact.item_id,)), (fact.item_id, (latest,))]
+    start = {item_id, *(finding for finding, became in published.items() if item_id in became)}
+    resting = spread(start, links)
+    return [about.item_id for about in every
+            if about.kind == "fact" and about.state in ("live", "stale") and about.item_id in resting - {item_id}]
+
+
+def withdrawn_source(connection: sqlite3.Connection, about: Item, *, facts_too: bool) -> bool:
+    """Whether something ``about`` was made from was withdrawn. Without ``facts_too``, only a finding itself counts."""
+    every = [other for other, _ in everything(connection)]
+    if facts_too:
+        every, _ = as_decided(connection, every)
+    by_id = {other.item_id: other for other in every}
+    frontier, seen = set(about.derived_from), set()
+    while frontier:
+        seen |= frontier
+        sources = [by_id[source] for source in frontier if source in by_id]
+        if any(source.state == "revoked" and (facts_too or source.kind == "finding") for source in sources):
+            return True
+        frontier = {name for source in sources for name in source.derived_from} - seen
+    return False
 
 
 def findings_from(connection: sqlite3.Connection, item_ids: Iterable[str]) -> set[str]:

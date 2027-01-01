@@ -42,6 +42,15 @@ ERROR_CODES: dict[str, ErrorCode] = {
     "memory_unavailable": ErrorCode(
         "The store or the ledger cannot be used now. From on_task_start: nothing is mandatory, go on without memory.",
         retryable=True),
+    "finding_unavailable": ErrorCode(
+        "There is no such finding for this caller. It is not said whether there is one for somebody else."),
+    "unsupported_record": ErrorCode("The record is of a kind or a version that is not taken here."),
+    "scope_conflict": ErrorCode("The record names another workspace, project, pipeline, task or run than this task has."),
+    "verification_outdated": ErrorCode(
+        "The finding is not current, or is not what was checked. Resolve it again and check that."),
+    "verification_conflict": ErrorCode(
+        "This record_id, or this run about the same finding, has said something else before."),
+    "not_independent": ErrorCode("The run that found something cannot verify it."),
     "internal_error": ErrorCode("A defect. The log on stderr has its kind.", retryable=True),
 }
 
