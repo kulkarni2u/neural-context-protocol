@@ -234,7 +234,9 @@ when it is turned on again.
 ## Limits
 
 - A run is who its principal says it is. NCP cannot see that two runs are one agent, so
-  register each harness as a principal of its own.
+  register each harness as a principal of its own. Give each agent a `run_id` of its own as
+  well: one that has the `run_id` of the author is taken for the author, whoever it is, and
+  cannot verify the finding.
 - NCP does not open the sources and does not repeat a check. It compares revisions with
   git, and takes the word of the verifier for the rest.
 - One workspace and one project. A finding of another is unknown here.

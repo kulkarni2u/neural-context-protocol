@@ -949,6 +949,8 @@ def test_another_task_with_the_same_run_id_inherits_nothing(repository: Reposito
     record["record_id"] = "v2"
     assert result(story.verify("say", "", record, task=OTHER))["status"] == "accepted"
     assert look(story, item, task=OTHER)["usable"] is look(story, item)["usable"] is True
+    [waiting] = repository.review().waiting()
+    assert repository.review().show(waiting["candidate_id"])["verifications"] == {"accepted": 2}
 
 
 @pytest.mark.parametrize("retained", [False, True])

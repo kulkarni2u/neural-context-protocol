@@ -205,8 +205,10 @@ def subject_of(connection: sqlite3.Connection, item_id: str) -> str | None:
 
 
 def verdicts_about(connection: sqlite3.Connection, item_id: str) -> dict[str, int]:
+    """How many have said what: a run counts once for each task and principal it was in."""
     return {row[0]: row[1] for row in connection.execute(
-        "SELECT decision, COUNT(DISTINCT run_id) FROM verifications WHERE finding_id=? GROUP BY 1", (item_id,))}
+        "SELECT decision, COUNT(*) FROM (SELECT DISTINCT decision, principal, task_id, run_id FROM verifications"
+        " WHERE finding_id=?) GROUP BY 1", (item_id,))}
 
 
 # -- one reader, one moment -----------------------------------------------
