@@ -142,7 +142,11 @@ async def open_deployment(kind: str, folder: Path) -> AsyncIterator[Deployment]:
             finally:
                 await store.close()
         else:
-            yield Deployment(PgvectorStore(DSN, **options), folder)
+            sync = PgvectorStore(DSN, **options)
+            try:
+                yield Deployment(sync, folder)
+            finally:
+                sync.close()  # or its connections stay until the garbage collector runs
     finally:
         with psycopg.connect(DSN, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

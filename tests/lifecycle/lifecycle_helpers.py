@@ -6,10 +6,12 @@ import importlib.util
 import itertools
 import os
 import subprocess
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from uuid import uuid4
 
 import pytest
@@ -37,11 +39,23 @@ live = pytest.mark.skipif(
 
 @contextmanager
 def pgvector() -> Iterator[Callable[[], str]]:
-    """Each call is the configuration of a new, empty pgvector store. All of them are dropped at the end."""
+    """Each call is the configuration of a new, empty pgvector store. All of them are dropped at the end.
+
+    So are the connections of every store that was opened meanwhile, also by the command line. They would stay until
+    the garbage collector runs, and with several workers the server has none left for the next test.
+    """
     import psycopg
     import redis
 
+    from ncp.stores.pgvector import PgvectorStore
+
     schemas: list[str] = []
+    opened: weakref.WeakSet[PgvectorStore] = weakref.WeakSet()
+    init = PgvectorStore.__init__
+
+    def remembered(self: PgvectorStore, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        opened.add(self)
 
     def configuration() -> str:
         schemas.append(f"ncp_life_{uuid4().hex[:8]}")
@@ -49,8 +63,11 @@ def pgvector() -> Iterator[Callable[[], str]]:
                 f'table_prefix = "t_"\n[redis]\nurl = "{REDIS_URL}"\nstream = "ncp:{schemas[-1]}"\n')
 
     try:
-        yield configuration
+        with mock.patch.object(PgvectorStore, "__init__", remembered):
+            yield configuration
     finally:
+        for store in list(opened):
+            store.close()
         client = redis.Redis.from_url(str(REDIS_URL))
         with psycopg.connect(str(DSN), autocommit=True) as connection:
             for schema in schemas:
