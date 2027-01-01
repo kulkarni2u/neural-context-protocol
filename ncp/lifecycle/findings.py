@@ -86,6 +86,8 @@ class Ground:
     """What the ledger said at one moment."""
 
     items: Mapping[str, Item]
+    # The digest of a text -> everything that says it, in whatever task and revision.
+    saying: Mapping[str, tuple[Item, ...]]
     details: Mapping[str, Detail]
     # finding -> every run that has recorded it.
     runs: Mapping[str, frozenset[str]]
@@ -133,13 +135,16 @@ def read_ground(connection: sqlite3.Connection) -> Ground:
         details[row["item_id"]] = Detail(
             row["run_id"], row["effective_at"], row["subject"], frozenset(json.loads(row["distinct_json"])))
     decided: dict[str, set[str]] = {}
-    for row in connection.execute("SELECT item_id, state FROM candidates WHERE kind='finding'"):
+    for row in connection.execute("SELECT item_id, state FROM candidates"):
         decided.setdefault(row["item_id"], set()).add(row["state"])
     verdicts: dict[str, list[Verdict]] = {}
     for row in connection.execute("SELECT * FROM verifications ORDER BY rowid"):
         verdicts.setdefault(row["finding_id"], []).append(Verdict(
             row["principal"], row["run_id"], row["decision"], json.loads(row["checked_json"]), row["revision"]))
-    return Ground({item.item_id: item for item in items}, details, {k: frozenset(v) for k, v in runs.items()},
+    saying: dict[str, list[Item]] = {}
+    for item in items:
+        saying.setdefault(item.text_sha256, []).append(item)
+    return Ground({item.item_id: item for item in items}, {k: tuple(v) for k, v in saying.items()}, details, {k: frozenset(v) for k, v in runs.items()},
                   {k: frozenset(v) for k, v in decided.items()}, published,
                   {k: tuple(v) for k, v in verdicts.items()}, records.changes(connection))
 
@@ -244,10 +249,58 @@ class Look:
         if item.kind == "fact":
             return item.state != "revoked"
         decided = self.ground.decided.get(item.item_id, frozenset())
-        # Saying it once more does not undo that somebody turned it down.
         return self.ground.details[item.item_id].run_id is not None and item.state != "revoked" and (
-            "published" in decided or ("rejected" not in decided and (
-                "queued" in decided or (item.state == "replaced" and "withdrawn" in decided))))
+            bool(decided & {"queued", "published"}) or (item.state == "replaced" and "withdrawn" in decided)) and (
+            not self._turned_down(item) or bool(self._confirmed(item)))
+
+    # -- what a reviewer has said about a statement -------------------------
+    # A decision is about what is said, not about one record of it: saying it again, in another task or at another
+    # commit, does not undo it. What undoes it is a fact in force with the same words.
+
+    def _statement(self, item: Item) -> list[Item]:
+        """The item and every other one that says the same about the same."""
+        published = self.ground.published.get(item.item_id, ())
+        return [item, *(other for other in self.ground.saying[item.text_sha256] if other.item_id != item.item_id and (
+            other.item_id in published or self._same_matter(item, other)))]
+
+    def _turned_down(self, item: Item) -> bool:
+        """Whether it was withdrawn, or rejected, and there is nothing to read instead."""
+        said = self._statement(item)
+        if any(other.state == "revoked" for other in said):
+            return True
+        if corrections := self._corrections(item):  # withdrawing those is no word for what they had replaced
+            return all(self.ground.items[fact].state == "revoked" for fact in corrections)
+        return any("rejected" in self.ground.decided.get(other.item_id, ()) for other in said)
+
+    def _corrections(self, item: Item) -> set[str]:
+        """The facts in other words that a reviewer made of it, or put in its place."""
+        if item.kind == "fact" or self._confirmed(item):
+            return set()
+        found = set()
+        for said in self._statement(item):
+            for fact_id in (said.item_id,) if said.kind == "fact" else self.ground.published.get(said.item_id, ()):
+                fact = self.ground.items[fact_id]
+                seen = {fact_id}
+                while fact.state == "replaced" and (
+                        after := self.ground.items.get(fact.replaced_by or "")) is not None and after.item_id not in seen:
+                    fact = after
+                    seen.add(fact.item_id)
+                if fact.text_sha256 != item.text_sha256:
+                    found.add(fact.item_id)
+        return found
+
+    def _confirmed(self, item: Item) -> list[Item]:
+        """The facts in force that say the same about the same. No run overrules a reviewer for the others."""
+        return [fact for fact in self._statement(item) if fact.kind == "fact" and fact.state == "live"
+                and self.available(fact.item_id) is not None and self.standing(fact) == "current"]
+
+    def _same_matter(self, item: Item, other: Item) -> bool:
+        return self._same_subject(item, other) or any_touches(item.paths, other.paths) or bool(
+            set(item.symbols) & set(other.symbols))
+
+    def _same_subject(self, item: Item, other: Item) -> bool:
+        subject = self.ground.details[item.item_id].subject
+        return subject is not None and self.ground.details[other.item_id].subject == subject
 
     def available(self, item_id: str) -> Item | None:
         """The item, unless it is absent for this reader. Why is not said, here or to anybody."""
@@ -345,7 +398,7 @@ class Look:
         competing = {rival.item_id for rival in rivals + self._rivals(item, "fact")
                      if not self._settles(item, rival) and not self._stronger(rival)}
         waiting = self._waiting(item)
-        rejected = not self._confirmed(item) and ("rejected" in self.ground.decided.get(item.item_id, ()) or any(
+        rejected = not self._confirmed(item) and (self._turned_down(item) or any(
             verdict.decision == "rejected" and self.stands(verdict, item)
             for verdict in self.ground.verdicts.get(item.item_id, ())))
         return State("uncertain" if waiting else "unresolved" if competing or rejected else "current",
@@ -373,24 +426,6 @@ class Look:
         """Whether a reviewer has decided against it, even if the decision cannot be relied on now."""
         return bool(self._stronger(item) or self._waiting(item))
 
-    def _confirmed(self, item: Item) -> list[Item]:
-        """The facts in force that say the same about the same. No run overrules a reviewer for the others.
-
-        One that a reviewer published from it in other words is no confirmation of these.
-        """
-        return [fact for fact in self.ground.items.values()
-                if fact.kind == "fact" and fact.state == "live" and fact.text_sha256 == item.text_sha256 and (
-                    fact.item_id in self.ground.published.get(item.item_id, ()) or self._same_matter(item, fact))
-                and self.available(fact.item_id) is not None and self.standing(fact) == "current"]
-
-    def _same_matter(self, item: Item, other: Item) -> bool:
-        return self._same_subject(item, other) or any_touches(item.paths, other.paths) or bool(
-            set(item.symbols) & set(other.symbols))
-
-    def _same_subject(self, item: Item, other: Item) -> bool:
-        subject = self.ground.details[item.item_id].subject
-        return subject is not None and self.ground.details[other.item_id].subject == subject
-
     def _rivals(self, item: Item, kind: str) -> list[Item]:
         """The claims this reader may see that say something else about the same, and are not known to be over.
 
@@ -402,17 +437,18 @@ class Look:
         """The same with those that do not hold any more, except what a reviewer or its author has ended."""
         if (known := self._against.get((item.item_id, kind))) is not None:
             return known
-        mine, text = self.ground.details[item.item_id], self.text(item)
+        text, details = self.text(item), self.ground.details
         assert text is not None
-        # What a reviewer made of it, in other words, is what it should have said.
-        reworded = {fact for fact in self.ground.published.get(item.item_id, ())
-                    if self.ground.items[fact].text_sha256 != item.text_sha256}
+        # What a reviewer called true beside a fact is true beside a finding with the same words.
+        names = {item.item_id, *(fact.item_id for fact in self._confirmed(item))}
+        distinct = {other for name in names for other in details[name].distinct}
+        reworded = self._corrections(item)
         about = []
         for other in self.ground.items.values():
             in_force = other.state == "live" or (kind == "fact" and other.state == "stale")
             if other.kind == kind and other.item_id != item.item_id and in_force and self.offered(other) and (
                     other.item_id in reworded or self._same_matter(item, other)) and not (
-                    other.item_id in mine.distinct or item.item_id in self.ground.details[other.item_id].distinct):
+                    other.item_id in distinct or names & details[other.item_id].distinct):
                 about.append(other)
         found: list[tuple[Item, Status]] = []
         if about:
@@ -425,7 +461,7 @@ class Look:
                         other.item_id in named or other.item_id in reworded
                         or contradicts(text, theirs, same_subject=self._same_subject(item, other))) and (
                         self.available(other.item_id) is not None
-                        and self.ground.details[other.item_id].effective_at <= self.now):
+                        and details[other.item_id].effective_at <= self.now):
                     found.append((other, self.standing(other)))
         self._against[item.item_id, kind] = found
         return found
@@ -447,7 +483,7 @@ class Look:
         if strong.kind != "fact" or weak.kind != "finding":
             return False
         details = self.ground.details
-        return strong.item_id in self.ground.published.get(weak.item_id, ()) or (
+        return strong.item_id in self._corrections(weak) or (
             details[strong.item_id].effective_at >= details[weak.item_id].effective_at)
 
     # -- who has checked it ------------------------------------------------

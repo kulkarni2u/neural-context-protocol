@@ -38,8 +38,7 @@ with memory.task(repo="payments", revision=sha, task_id="PAY-204", run_id="r9") 
 ```
 
 A finding can be asked for if its task succeeded and it was proposed, which needs
-evidence and paths, and no reviewer has turned it down. Recording the same words again
-does not undo that; a reviewer publishing it does. It stays in the pipeline of its
+evidence and paths, and no reviewer has turned it down. It stays in the pipeline of its
 task. The reader has to be allowed to read **that** pipeline: nothing here widens an
 access rule.
 
@@ -89,7 +88,7 @@ The [table of the lifecycle](../lifecycle/README.md#error-codes) has all codes. 
 
 | Code | Client |
 | --- | --- |
-| `finding_unavailable` | Drop the finding and everything cached about it. It is unknown, withdrawn, turned down, in another workspace or not for this caller; which one is not said. |
+| `finding_unavailable` | Drop the finding and everything cached about it. It is unknown, withdrawn, turned down, the same as one that was, in another workspace or not for this caller; which one is not said. |
 | `memory_unavailable` | Nobody can tell now. Do not use the claim. Try again, or go on without it. |
 | `verification_outdated` | Resolve again. The finding is not `current`, the record names other sources, or the commit it was checked at is not known to have the same files. |
 | `verification_conflict` | The `record_id` has another content, or this run has decided otherwise about the same revisions. Do not retry. |
@@ -166,6 +165,12 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
   Being newer, or said more often, proves nothing. `ncp lifecycle review publish` has
   `--subject` and `--effective-at` for this. A claim that lost this way is no longer in the
   way of one that agrees with the fact.
+- **A reviewer decides about a statement**, not about one record of it. What was rejected,
+  revoked, put in other words or replaced stays so if the same words are recorded again, in
+  any task and at any commit, about the same subject, file or symbol. Upper case and spaces
+  make no difference. It ends when a reviewer publishes these words as a fact. If the files
+  have changed and it is true now, that is the way: the new finding waits as a candidate. A
+  statement in other words is another statement, also if it means the same.
 - **What was settled does not return by itself.** If the fact waits to be verified again,
   has expired, or rests on a file that is different in this revision, the claim it had
   settled is `uncertain`. It ends when a reviewer verifies, replaces or revokes the fact,
@@ -184,7 +189,8 @@ A reviewer who may see a finding ends it with `ncp lifecycle review revoke ID`. 
 on every question about it, and about what was made from it, is `finding_unavailable`,
 also a repeated one and after a restart.
 
-- Revoking a **fact** also ends the finding it was published from.
+- Revoking a **fact** also ends the finding it was published from, and every other finding
+  that says the same. So does rejecting it when it waits to be verified again.
 - A **fact** that was published from the finding, or from something made of it, is withheld
   from everybody and waits as a candidate for `review revalidate`: it has evidence of its
   own, and a reviewer has to say whether that is enough. `revoke` prints these facts.

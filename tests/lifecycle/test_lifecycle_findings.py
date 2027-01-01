@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,7 @@ from ncp.intelligence import parse_record
 from ncp.lifecycle import ERROR_CODES, Ledger, LifecycleError, RepositoryMemory
 from ncp.lifecycle import contract
 from ncp.lifecycle.findings import MAX_OFFERS, MAX_STEPS, contradicts
+from ncp.lifecycle.records import facts as facts_of, text_digest
 from ncp.lifecycle.review import ReviewRefused
 from ncp.mcp import server
 from ncp.stores.factory import create_store
@@ -298,7 +300,8 @@ def test_only_what_this_run_has_accepted_can_be_built_on(repository: Repository,
 
 
 @pytest.mark.parametrize("event, status", [
-    ("revoked", None), ("replaced", "stale"), ("changed", "stale"), ("expired", "expired"), ("disputed", "uncertain")])
+    ("revoked", None), ("replaced", "stale"), ("changed", "stale"), ("expired", "expired"), ("disputed", "uncertain"),
+    ("rejected", "uncertain")])
 def test_what_happens_to_a_source_happens_to_what_was_made_from_it(
         repository: Repository, story: Story, event: str, status: str | None) -> None:
     parent = story.found("PAY-101", "r1", claim(valid_until="2099-01-01T00:00:00Z"))
@@ -320,6 +323,9 @@ def test_what_happens_to_a_source_happens_to_what_was_made_from_it(
     elif event == "expired":
         with sqlite3.connect(repository.ledger.path) as connection:
             connection.execute("UPDATE items SET valid_until=1 WHERE item_id=?", (parent,))
+    elif event == "rejected":
+        [candidate] = [c["candidate_id"] for c in repository.review().waiting() if c["item_id"] == parent]
+        repository.review().reject(candidate)
     else:
         story.found("PAY-103", "r3", claim(CLAIM_500, path=CAPACITY))
     repository.restart()
@@ -329,7 +335,7 @@ def test_what_happens_to_a_source_happens_to_what_was_made_from_it(
     else:
         assert result(answer)["finding"]["payload"]["status"] == status
         assert result(answer)["finding"]["payload"]["claim"] is None
-    if event != "disputed":  # its own task does not get it either, also with the exchange off
+    if event not in ("disputed", "rejected"):  # its own task does not get it either, also with the exchange off
         assert repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"], revision=revision)["items"] == []
         reconfigure(repository, "verified_findings = true", "verified_findings = false")
         assert repository.context("PAY-204", text=PARALLEL, paths=["ops/consumers.toml"], revision=revision)["items"] == []
@@ -616,6 +622,173 @@ def test_a_correction_is_no_confirmation(repository: Repository, story: Story) -
     repository.change(REV_1, REV_2, ["ops/consumers.toml"])
     seen = look(story, item)
     assert (seen["status"], seen["conflicts_with"], seen["usable"]) == ("uncertain", [fact], False)
+
+
+@pytest.mark.parametrize("again", ["new commit", "other task", "spelling"])
+@pytest.mark.parametrize("decision", ["rejected", "corrected", "revoked", "fact revoked", "fact replaced"])
+def test_a_reviewer_decides_about_a_statement_and_not_about_one_record_of_it(
+        repository: Repository, story: Story, decision: str, again: str) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    review = repository.review()
+    others: dict[str, Any] = {"evidence": [{"kind": "file", "ref": "ops/consumers.toml"}], "paths": ["ops/consumers.toml"],
+                              "symbols": []}
+    fact = None
+    if decision == "rejected":
+        review.reject(review.waiting()[0]["candidate_id"])
+    elif decision == "corrected":
+        fact = publish_from(repository, item, "Topics are made on demand.")
+    elif decision == "revoked":
+        review.revoke(item)
+    else:
+        said = publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+        if decision == "fact revoked":
+            review.revoke(said)
+        else:
+            fact = repository.publish("Topics are made on demand.", supersedes=said, **others)
+    if again == "new commit":
+        repeated = claim(evidence=[{"kind": "file", "ref": TOPICS, "revision": REV_2}])
+        handle = repository.ok("on_task_start", start("PAY-101", run_id="r2", revision=REV_2))["task_handle"]
+        second = repository.ok("on_task_complete", {
+            "task_handle": handle, "outcome": "success", "findings": [repeated]})["findings"][0]["item_id"]
+    elif again == "other task":
+        second = story.found("PAY-103", "r3", claim(key="other", path=CAPACITY))
+    else:
+        second = story.found("PAY-103", "r3", claim(CLAIM_250.upper().replace(" ", "  "), key="other"))
+    assert second != item
+    revision = REV_2 if again == "new commit" else REV_1
+    for about in (item, second):
+        answer = ask(story, about, revision=revision if about == second else REV_1)
+        if fact is None:
+            assert code(answer) == "finding_unavailable"
+        else:
+            told = result(answer)
+            assert told["finding"]["payload"]["status"] == "superseded" and told["usable"] is False
+            # Its author has replaced the first one as well, if it was the same task.
+            assert told["finding"]["payload"]["superseded_by"] in ((fact, second) if about == item else (fact,))
+    # Only a reviewer who publishes these words lets it be used again.
+    repository.publish(CLAIM_250, revision=revision, evidence=[{"kind": "file", "ref": TOPICS}], paths=[TOPICS], symbols=[],
+                       subject=SUBJECT)
+    assert look(story, second, revision=revision)["status"] == "current"
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_in_whatever_order_a_no_of_a_reviewer_holds_until_a_yes(tmp_path: Path, seed: int) -> None:
+    """Runs record a statement again and again while a reviewer decides about it, in an order nobody thought of."""
+    chance = random.Random(seed)
+    repository = Repository(tmp_path / "payments", extra=SHARING, principals=LIMITED)
+    story, review = Story(repository), repository.review()
+    story.begin(*READER)
+    words = [CLAIM_250, CLAIM_250.upper(), CLAIM_250.replace(" ", "  ")]
+    correction = {"evidence": [{"kind": "file", "ref": "ops/consumers.toml"}], "paths": ["ops/consumers.toml"],
+                  "symbols": [], "subject": SUBJECT}
+    as_it_is = {**correction, "evidence": [{"kind": "file", "ref": TOPICS}], "paths": [TOPICS]}
+    recorded: list[str] = []
+    done: list[str] = []
+    refused = False  # what this model says about the statement: a reviewer has said no to it at some time
+
+    def facts(*states: str, same: bool) -> list[str]:
+        digests = {text_digest(CLAIM_250)}
+        with repository.ledger.reading() as connection:
+            return [f.item_id for f in facts_of(connection) if f.state in states and (f.text_sha256 in digests) is same]
+
+    for step in range(25):
+        act = chance.choice(["record", "record", "accept", "accept", "reject", "correct", "publish", "revoke finding",
+                             "revoke fact", "replace", "say again", "change", "run rejects"])
+        waiting = [c for c in review.waiting() if c["kind"] == "finding" and c["item_id"] in recorded]
+        again = [c for c in review.waiting() if c["kind"] == "revalidation"]
+        yes, no = facts("live", same=True), facts("live", same=False)
+        try:
+            if act == "record":
+                task = f"PAY-{chance.randrange(400, 404)}"
+                found = story.found(task, f"r{step}", claim(chance.choice(words), key=chance.choice("ab")))
+                recorded += [found] if found not in recorded else []
+            elif act in ("accept", "run rejects") and recorded:
+                accept(story, chance.choice(recorded), f"v{step}", "accepted" if act == "accept" else "rejected")
+            elif act == "reject" and waiting + again:
+                chosen = chance.choice(waiting + again)
+                review.reject(chosen["candidate_id"])
+                refused |= chosen in waiting or chosen["item_id"] in facts("stale", same=True)
+            elif act == "correct" and waiting:
+                repository.publish(f"Topics are made on demand, case {step}.", distinct_from=no + yes, **correction,
+                                   candidate_id=chance.choice(waiting)["candidate_id"])
+                refused = True
+            elif act == "publish" and waiting and not yes:
+                repository.publish(CLAIM_250, distinct_from=no, **as_it_is, candidate_id=chance.choice(waiting)["candidate_id"])
+            elif act == "revoke finding" and recorded:
+                review.revoke(chance.choice(recorded))
+                refused = True
+            elif act == "revoke fact" and yes + no:
+                chosen_fact = chance.choice(yes + no)
+                review.revoke(chosen_fact)
+                refused |= chosen_fact in yes
+            elif act == "replace" and yes:
+                repository.publish(f"Topics are made on demand, case {step}.", supersedes=yes[0], distinct_from=no, **correction)
+                refused = True
+            elif act == "say again" and no and not yes:
+                repository.publish(CLAIM_250, supersedes=no[0], distinct_from=no[1:], **as_it_is)
+            elif act == "change" and no:
+                repository.change(REV_1, f"{step:040x}", ["ops/consumers.toml"])
+            else:
+                continue
+        except (ReviewRefused, AssertionError) as told:  # a refusal, or a verification of something that is over
+            if not isinstance(told, ReviewRefused) and "'status': 'error'" not in str(told):
+                raise
+            continue
+        done.append(act)
+        confirmed = bool(facts("live", same=True))
+        for item in recorded:
+            answer = ask(story, item)
+            status = answer["result"]["finding"]["payload"]["status"] if answer["status"] == "ok" else None
+            if refused and not confirmed:
+                assert status not in ("current", "unresolved") and (
+                    status is None or not answer["result"]["usable"]), (done, item)
+    # And a yes is a yes, whatever came before. With a fact in force the same words are not put forward any more.
+    if not facts("live", same=True):
+        fresh = story.found("PAY-499", "last", claim(key="c"))
+        repository.publish(CLAIM_250, distinct_from=facts("live", same=False), **as_it_is)
+        assert look(story, fresh)["status"] == "current", done
+
+
+def test_withdrawing_a_replacement_does_not_bring_back_what_it_replaced(repository: Repository, story: Story) -> None:
+    given: dict[str, Any] = {"evidence": [{"kind": "file", "ref": TOPICS}], "paths": [TOPICS], "symbols": []}
+    first = repository.publish(CLAIM_250, **given)
+    second = repository.publish("Topics are made on demand.", supersedes=first, **given)
+    item = story.found("PAY-101", "r1", claim())
+    assert look(story, item)["superseded_by"] == second
+    repository.review().revoke(second)
+    assert code(ask(story, item)) == "finding_unavailable"
+
+
+def test_what_is_true_beside_a_fact_is_true_beside_its_finding(repository: Repository, story: Story) -> None:
+    one = fact_500(repository)
+    item = story.found("PAY-101", "r1", claim())
+    assert look(story, item)["superseded_by"] == one
+    publish_from(repository, item, CLAIM_250, paths=[TOPICS], subject=SUBJECT, distinct_from=[one])
+    seen = look(story, item)
+    assert (seen["status"], seen["conflicts_with"]) == ("current", [])
+
+
+def test_what_a_reviewer_says_again_holds_again(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    given: dict[str, Any] = {"evidence": [{"kind": "file", "ref": TOPICS}], "paths": [TOPICS], "symbols": []}
+    first = publish_from(repository, item, CLAIM_250, paths=[TOPICS])
+    second = repository.publish("Topics are made on demand.", supersedes=first, **given)
+    assert look(story, item)["superseded_by"] == second
+    third = repository.publish(CLAIM_250, supersedes=second, **given)
+    assert look(story, item)["status"] == "current"
+    repository.review().revoke(third)
+    assert code(ask(story, item)) == "finding_unavailable"
+
+
+def test_a_fact_that_a_reviewer_does_not_verify_again_takes_its_statement_with_it(
+        repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    fact = publish_from(repository, item, CLAIM_250)
+    repository.change(REV_1, REV_2, ["ops/consumers.toml"])
+    assert look(story, item)["status"] == "current"  # its own file is what it was
+    [waiting] = [c["candidate_id"] for c in repository.review().waiting() if c["item_id"] == fact]
+    repository.review().reject(waiting)
+    assert code(ask(story, item)) == "finding_unavailable"
 
 
 def test_neither_the_words_nor_the_matter_alone_confirm_a_finding(repository: Repository, story: Story) -> None:

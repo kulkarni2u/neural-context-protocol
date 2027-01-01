@@ -182,7 +182,8 @@ def as_decided(connection: sqlite3.Connection, items: Sequence[Item],
     out: list[Item] = []
     became: dict[str, frozenset[str]] = {}
     for about in items:
-        latest = [_verified_again(every[fact], every) for fact in published.get(about.item_id, ()) if fact in every]
+        latest = [_latest(every[fact], every, about.text_sha256)
+                  for fact in published.get(about.item_id, ()) if fact in every]
         if latest:
             became[about.item_id] = frozenset(fact.item_id for fact in latest)
             states = {fact.state for fact in latest}
@@ -191,6 +192,17 @@ def as_decided(connection: sqlite3.Connection, items: Sequence[Item],
                                 replaced_by=latest[-1].replaced_by)
         out.append(about)
     return out, became
+
+
+def _latest(fact: Item, every: Mapping[str, Item], text_sha256: str) -> Item:
+    """What became of a fact: the last version with the words of the finding, or else of its own statement."""
+    found, seen = None, set[str]()
+    version: Item | None = fact
+    while version is not None and version.item_id not in seen:
+        seen.add(version.item_id)
+        found = version if version.text_sha256 == text_sha256 else found
+        version = every.get(version.replaced_by or "") if version.state == "replaced" else None
+    return found or _verified_again(fact, every)
 
 
 def _verified_again(fact: Item, every: Mapping[str, Item]) -> Item:
