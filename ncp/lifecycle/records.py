@@ -345,9 +345,10 @@ def reviewed(connection: sqlite3.Connection, by: str, request_id: str) -> tuple[
 
 def reviews(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     """Every decision, oldest first."""
-    return [dict(row) for row in connection.execute(
-        "SELECT event_id, reviewer, request_id, decision, item_id, replaces, candidate_id, revision, occurred_at, settled"
-        " FROM review_events ORDER BY rowid")] if _has_reviews(connection) else []
+    return [{"valid_until": json.loads(row["answer_json"]).get("valid_until"),
+             **{key: row[key] for key in row.keys() if key != "answer_json"}} for row in connection.execute(
+        "SELECT event_id, reviewer, request_id, decision, item_id, replaces, candidate_id, revision, occurred_at, settled,"
+        " answer_json FROM review_events ORDER BY rowid")] if _has_reviews(connection) else []
 
 
 def settle(connection: sqlite3.Connection, event_ids: Iterable[str]) -> None:

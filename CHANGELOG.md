@@ -172,6 +172,12 @@ All notable changes to Neural Context Protocol will be documented in this file.
   its own. A replaced fact ends in the store only after the decision is durable. Ledgers in
   which this has happened are read safely, and nothing is restored without a reviewer:
   run `ncp lifecycle review audit` once (`docs/lifecycle/operations.md`).
+- A new version of a fact with a time limit keeps the limit. Another reviewer, or a later
+  revision, made it permanent without anybody saying so, and so did verifying it again after
+  its time was over. Only `--valid-days` or the new `--permanent`, which `revalidate` takes as
+  well, changes it (`decision` is `renewed`), and an expired fact needs one of them. Answers,
+  `review facts` and `review log` have `valid_until`. After a crash, ledger and store have
+  the same limit.
 - New: `ncp lifecycle review log` and `audit`, and `--request-id` for `publish` and
   `revalidate`, with which a request that is sent again is one review. The ledger gets the
   table `review_events` at the first review; no version changes.

@@ -37,6 +37,7 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 | `access_denied` on every event | The principal is not in `[principals]`, or its `pipelines` do not have `REPOSITORY:TASK`. The list is exact; leave `pipelines` out for a harness that works on any task. |
 | `empty`, `nothing_relevant` | No fact matches. A turn has to name a path or a symbol of the fact, or share two significant words with it. Pass `paths`. |
 | `empty`, `withheld: stale` | A file the fact rests on, or its test, is different in this revision. `review revalidate` it. |
+| `empty`, `withheld: expired` | The time limit of the fact is over. If it still holds, `review revalidate` it with `--valid-days` or `--permanent`. |
 | `empty`, `withheld: revision_uncertain` | Git does not know one of the revisions, as in a shallow clone. Fetch them, or report the change. |
 | `empty`, `withheld: conflicted` | Two verified facts contradict each other. Revoke one, or publish one with `--supersedes`. |
 | `empty`, `withheld: budget` | `max_tokens` has no room for it. |
@@ -48,6 +49,7 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 | `finding_unavailable` | No such finding for this principal. If there should be one: its pipeline has to be among the `pipelines` of the principal, its task has to have succeeded, and it needs evidence and paths. |
 | `status: unresolved` | Two findings contradict each other, or somebody rejected one. `review publish` what is right, with `--subject` and `--effective-at`, or `review revoke` the wrong one. |
 | A finding has no `candidate_id` | `note` says why: `no_evidence`, `no_paths`, `task_not_successful`, `not_proposed`, `already_published`. |
+| `revalidate` or `publish` says that its time is over | The fact had a time limit. Say how long it holds from now on, with `--valid-days` or `--permanent`. |
 | `publish` says that git cannot answer | The project has no checkout with that revision. Fetch it, or `--attest` that you have seen the evidence. |
 | `publish` says that a path is not in the revision | It is misspelled, or was removed. A change to it would never be seen, so the fact is refused, also with `--attest`. |
 
