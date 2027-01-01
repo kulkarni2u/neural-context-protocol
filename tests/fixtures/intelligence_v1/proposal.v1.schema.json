@@ -52,6 +52,7 @@
       "type": "object"
     },
     "PolicyException": {
+      "description": "Where the rule does not apply. ``evidence_refs`` names the counterexample that shows why.",
       "properties": {
         "exception_id": {
           "maxLength": 64,
@@ -97,8 +98,57 @@
       "title": "PolicyException",
       "type": "object"
     },
+    "PolicyScope": {
+      "description": "Where a policy applies. It repeats workspace and project: the digest covers the payload, not the envelope.",
+      "properties": {
+        "workspace_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Workspace Id",
+          "type": "string"
+        },
+        "project_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "workflow": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Workflow",
+          "type": "string"
+        },
+        "environment": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Environment",
+          "type": "string"
+        },
+        "cohort": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Cohort",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id",
+        "project_id",
+        "workflow",
+        "environment",
+        "cohort"
+      ],
+      "title": "PolicyScope",
+      "type": "object"
+    },
     "Proposal": {
-      "description": "``proposal.v1``. Every field here is covered by the digest, and no field that is not here.",
+      "description": "One version of a proposed policy. :func:`content_digest` covers every field here, and no field that is not.",
       "properties": {
         "proposal_id": {
           "maxLength": 512,
@@ -132,7 +182,7 @@
           "type": "array"
         },
         "scope": {
-          "$ref": "#/$defs/Scope"
+          "$ref": "#/$defs/PolicyScope"
         },
         "incident_ids": {
           "items": {
@@ -199,6 +249,7 @@
       "type": "object"
     },
     "Rule": {
+      "description": "``requires`` names the evidence there has to be where all of ``applies_when`` hold.",
       "properties": {
         "rule_id": {
           "maxLength": 64,
@@ -243,57 +294,9 @@
       ],
       "title": "Rule",
       "type": "object"
-    },
-    "Scope": {
-      "description": "Repeats workspace and project, because the digest covers the payload and not the envelope.",
-      "properties": {
-        "workspace_id": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-          "title": "Workspace Id",
-          "type": "string"
-        },
-        "project_id": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-          "title": "Project Id",
-          "type": "string"
-        },
-        "workflow": {
-          "maxLength": 64,
-          "minLength": 1,
-          "pattern": "^[a-z][a-z0-9_]*$",
-          "title": "Workflow",
-          "type": "string"
-        },
-        "environment": {
-          "maxLength": 64,
-          "minLength": 1,
-          "pattern": "^[a-z][a-z0-9_]*$",
-          "title": "Environment",
-          "type": "string"
-        },
-        "cohort": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-          "title": "Cohort",
-          "type": "string"
-        }
-      },
-      "required": [
-        "workspace_id",
-        "project_id",
-        "workflow",
-        "environment",
-        "cohort"
-      ],
-      "title": "Scope",
-      "type": "object"
     }
   },
+  "description": "``proposal.v1``: one version of a proposed policy. NCP to Sarathi.",
   "properties": {
     "schema_version": {
       "const": 1,

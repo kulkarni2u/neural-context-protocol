@@ -60,6 +60,7 @@ from ncp.stores.graph import (
     resolve_caused_by_fallback,
 )
 from ncp.stores.pgvector_schema import SchemaSetup, next_step
+from ncp.stores.policy_common import POLICY_SCHEMA, PolicyTables
 from ncp.stores.redis_coordination import RedisCoordination
 from ncp.stores.retrieval import (
     PG_CHUNK_COLUMNS,
@@ -508,7 +509,7 @@ CREATE TABLE IF NOT EXISTS {schema}.{prefix}sidecar_witness (
     project TEXT PRIMARY KEY,
     record TEXT NOT NULL
 );
-"""
+""" + POLICY_SCHEMA
 
 
 def _default_pgvector_connect(dsn: str) -> Any:
@@ -5731,6 +5732,27 @@ class PgvectorStore(BaseStore):
                 if row["pipeline_id"] == owner_pipeline:
                     targets.append((row, "raw_ref"))
         return targets
+
+    @contextmanager
+    def policy_transaction(self, workspace_id: str, project_id: str) -> Iterator[PolicyTables]:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+
+            def execute(statement: str, values: tuple[Any, ...]) -> list[dict[str, Any]]:
+                cursor.execute(statement.replace("{t}", self._table_name("")).replace("?", "%s"), values)
+                return self._fetchall(cursor) if cursor.description is not None else []
+
+            try:
+                if getattr(connection, "autocommit", False) is True:  # a caller's connection
+                    cursor.execute("BEGIN")
+                # The server or role default may be off.
+                cursor.execute("SET LOCAL synchronous_commit = on")
+                # A statement after this one sees what the last holder has committed.
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                               (json.dumps(["ncp.policy", self._table_name(""), workspace_id, project_id]),))
+                yield PolicyTables(execute, workspace_id, project_id)
+            finally:
+                self._close_cursor(cursor)
 
     def get_sidecar_witness(self, project: str) -> str | None:
         with self._connect() as connection:

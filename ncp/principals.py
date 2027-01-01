@@ -33,7 +33,12 @@ CAP_VERIFY = "verify"
 CAP_RECORD_OUTCOME = "record_outcome"
 # Register (cache) a user skill over HTTP POST /skills; never an MCP tool.
 CAP_CACHE_SKILL = "cache_skill"
-CAPABILITIES = frozenset({CAP_ADMIN, CAP_VERIFY, CAP_RECORD_OUTCOME, CAP_CACHE_SKILL})
+# A person who owns policies: decides about a proposal. ``admin`` does not include it, nor the next one.
+CAP_DECIDE_POLICY = "decide_policy"
+# The service that runs policies: reports what it activated. Nobody has both.
+CAP_REPORT_POLICY = "report_policy"
+CAPABILITIES = frozenset({
+    CAP_ADMIN, CAP_VERIFY, CAP_RECORD_OUTCOME, CAP_CACHE_SKILL, CAP_DECIDE_POLICY, CAP_REPORT_POLICY})
 
 # Name of the implicit principal the legacy [server].auth_token maps to when
 # principals are also configured.
@@ -219,6 +224,11 @@ def _parse_one(name: str, raw: object, env: Mapping[str, str]) -> tuple[Principa
     if bad:
         raise PrincipalConfigError(
             f"[principals.{name}].capabilities has unknown values {bad}; expected a subset of {sorted(CAPABILITIES)}"
+        )
+    if {CAP_DECIDE_POLICY, CAP_REPORT_POLICY} <= capabilities:
+        raise PrincipalConfigError(
+            f"[principals.{name}] has both {CAP_DECIDE_POLICY!r} and {CAP_REPORT_POLICY!r}; "
+            "the person who decides and the service that reports are two principals"
         )
     tools: frozenset[str] | None = None
     if "tools" in raw:

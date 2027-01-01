@@ -127,7 +127,7 @@ def examples(repository: Repository) -> dict[str, Any]:
     answer = result(story.resolve("authorized", "Current, and this run has not checked it yet.", current, "verify"))
     record = story.record(answer["finding"], "v1")
     story.verify("wrong_scope", "The record names another workspace.", {**record, "workspace_id": "w2"})
-    story.verify("reserved_kind", "Not a verification.", {**record, "kind": "proposal"})
+    story.verify("reserved_kind", "Not a verification.", {**record, "kind": "not_a_kind"})
     story.verify("wrong_revision", "Checked at a commit of which nobody knows how it relates to this one.", {
         **record, "payload": {**record["payload"], "checked_revisions": [
             {**checked, "revision": REV_2} for checked in record["payload"]["checked_revisions"]]}})
@@ -228,26 +228,31 @@ def _dump(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
-def write() -> None:
+def write_manifest(kinds: tuple[str, ...], scenarios: dict[str, str]) -> None:
+    """The schemas of ``kinds``, and the manifest with these scenarios and what the files are now."""
     from ncp.intelligence import KINDS, RESERVED_KINDS
 
-    for name, tell in SCENARIOS.items():
-        with tempfile.TemporaryDirectory() as folder:
-            told = tell(Repository(Path(folder) / "payments", extra=SHARING, principals=LIMITED))
-        (FIXTURES / name).write_text(_dump(told))
     manifest = json.loads((FIXTURES / "manifest.json").read_text())
-    for kind in ("finding", "verification"):
+    for kind in kinds:
         schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", **KINDS[kind].model_json_schema()}
         (FIXTURES / f"{kind}.v1.schema.json").write_text(_dump(schema))
         manifest["kinds"][kind] = {"schema_version": 1, "schema": f"{kind}.v1.schema.json"}
-    manifest["fixture_version"] = 2
+    manifest["fixture_version"] = 3
     manifest["reserved_kinds"] = list(RESERVED_KINDS)
-    manifest["scenarios"] |= {"F04": "f04_conflict.json", "F05": "f05_revocation.json"}
-    manifest["reserved_scenarios"] = {"F06": "policy change (phase 9)"}
+    manifest["scenarios"] |= scenarios
+    manifest["reserved_scenarios"] = {}
     manifest["sha256"] = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(FIXTURES.glob("*.json")) if path.name != "manifest.json"}
     (FIXTURES / "manifest.json").write_text(_dump(manifest))
+
+
+def write() -> None:
+    for name, tell in SCENARIOS.items():
+        with tempfile.TemporaryDirectory() as folder:
+            told = tell(Repository(Path(folder) / "payments", extra=SHARING, principals=LIMITED))
+        (FIXTURES / name).write_text(_dump(told))
+    write_manifest(("finding", "verification"), {"F04": "f04_conflict.json", "F05": "f05_revocation.json"})
 
 
 if __name__ == "__main__":

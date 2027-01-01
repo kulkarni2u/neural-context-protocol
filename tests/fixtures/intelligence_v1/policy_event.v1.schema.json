@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "PolicyEvent": {
-      "description": "``policy_event.v1``: what Sarathi did with an approved version. NCP mirrors it.",
+      "description": "What Sarathi did with an approved version, or found to be in force. NCP mirrors it.",
       "properties": {
         "proposal_id": {
           "maxLength": 512,
@@ -23,30 +23,45 @@
           "type": "string"
         },
         "scope": {
-          "$ref": "#/$defs/Scope"
+          "$ref": "#/$defs/PolicyScope"
         },
         "event": {
           "enum": [
             "activated",
             "rolled_back",
-            "retired"
+            "retired",
+            "observed"
           ],
           "title": "Event",
           "type": "string"
         },
         "decision_record_id": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-          "title": "Decision Record Id",
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Record Id"
         },
         "actor": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-          "title": "Actor",
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Actor"
         },
         "event_time": {
           "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
@@ -83,8 +98,8 @@
       "title": "PolicyEvent",
       "type": "object"
     },
-    "Scope": {
-      "description": "Repeats workspace and project, because the digest covers the payload and not the envelope.",
+    "PolicyScope": {
+      "description": "Where a policy applies. It repeats workspace and project: the digest covers the payload, not the envelope.",
       "properties": {
         "workspace_id": {
           "maxLength": 512,
@@ -129,10 +144,11 @@
         "environment",
         "cohort"
       ],
-      "title": "Scope",
+      "title": "PolicyScope",
       "type": "object"
     }
   },
+  "description": "``policy_event.v1``: what became of it. Sarathi to NCP, with the token of the service.",
   "properties": {
     "schema_version": {
       "const": 1,

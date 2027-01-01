@@ -149,6 +149,7 @@ jobs:
           tests/insights/test_review_findings.py
           tests/integration
           tests/lifecycle
+          tests/policy
           tests/test_async_auto_embed_retrieval.py
           tests/test_async_calibrate.py
           tests/test_async_consolidate.py
@@ -198,3 +199,4 @@ jobs:
           tests/insights/test_review_findings.py:sync_and_async
           tests/integration:sqlite,pgvector-sync,pgvector-async
           tests/lifecycle:sqlite,pgvector
+          tests/policy:sqlite,pgvector
