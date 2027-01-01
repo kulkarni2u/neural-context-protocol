@@ -623,7 +623,7 @@ def test_neither_the_words_nor_the_matter_alone_confirm_a_finding(repository: Re
     item = story.found("PAY-101", "r1", claim(words, subject="mail.retries", path="mail/send.py"))
     accept(story, item, decision="rejected")
     other = repository.publish(words, subject="billing.retries")
-    repository.publish("Mail goes out through one queue.", subject="mail.retries", paths=["mail/send.py"], symbols=[])
+    repository.publish("Mail goes out through one queue.", subject="mail.queue", paths=["mail/send.py"], symbols=[])
     assert look(story, item)["status"] == "unresolved"
     repository.publish(words, revision=REV_2, subject="mail.retries", paths=["mail/queue.py"], symbols=[],
                        evidence=[{"kind": "commit", "ref": REV_2}], distinct_from=[other])
