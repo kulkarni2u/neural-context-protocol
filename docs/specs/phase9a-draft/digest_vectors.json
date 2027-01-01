@@ -1,0 +1,139 @@
+{
+  "status": "draft",
+  "domain": "ncp-policy-proposal/1",
+  "about": "canonical is ASCII. Hash its bytes.",
+  "vectors": [
+    {
+      "name": "f06_version_1",
+      "payload": {
+        "proposal_id": "prop_1",
+        "version": 1,
+        "base_policy_version": "pol_7",
+        "rule": {
+          "rule_id": "require_migration_evidence",
+          "text": "A staging schema change needs migration evidence before it is deployed.",
+          "applies_when": [
+            {
+              "field": "environment",
+              "equals": "staging"
+            },
+            {
+              "field": "change_kind",
+              "equals": "schema_change"
+            }
+          ],
+          "requires": [
+            "migration_evidence"
+          ]
+        },
+        "exceptions": [
+          {
+            "exception_id": "documentation_only",
+            "text": "A change to documentation alone needs none.",
+            "applies_when": [
+              {
+                "field": "change_kind",
+                "equals": "documentation_only"
+              }
+            ],
+            "evidence_refs": [
+              "ev_doc1"
+            ]
+          }
+        ],
+        "expires_at": "2027-02-01T00:00:00.000000Z",
+        "expected_impact": {
+          "metric": "deployments_without_migration_evidence",
+          "direction": "decrease"
+        },
+        "scope": {
+          "workspace_id": "w1",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "environment": "staging",
+          "cohort": "synthetic-a"
+        },
+        "incident_ids": [
+          "inc_r1",
+          "inc_r2",
+          "inc_r3"
+        ],
+        "evidence_refs": [
+          "ev_inc_r1",
+          "ev_inc_r2",
+          "ev_inc_r3"
+        ],
+        "owner": "olivia",
+        "rollback_version": "pol_7"
+      },
+      "canonical": "[\"ncp-policy-proposal/1\",{\"base_policy_version\":\"pol_7\",\"evidence_refs\":[\"ev_inc_r1\",\"ev_inc_r2\",\"ev_inc_r3\"],\"exceptions\":[{\"applies_when\":[{\"equals\":\"documentation_only\",\"field\":\"change_kind\"}],\"evidence_refs\":[\"ev_doc1\"],\"exception_id\":\"documentation_only\",\"text\":\"A change to documentation alone needs none.\"}],\"expected_impact\":{\"direction\":\"decrease\",\"metric\":\"deployments_without_migration_evidence\"},\"expires_at\":\"2027-02-01T00:00:00.000000Z\",\"incident_ids\":[\"inc_r1\",\"inc_r2\",\"inc_r3\"],\"owner\":\"olivia\",\"proposal_id\":\"prop_1\",\"rollback_version\":\"pol_7\",\"rule\":{\"applies_when\":[{\"equals\":\"staging\",\"field\":\"environment\"},{\"equals\":\"schema_change\",\"field\":\"change_kind\"}],\"requires\":[\"migration_evidence\"],\"rule_id\":\"require_migration_evidence\",\"text\":\"A staging schema change needs migration evidence before it is deployed.\"},\"scope\":{\"cohort\":\"synthetic-a\",\"environment\":\"staging\",\"project_id\":\"demo\",\"workflow\":\"deploy\",\"workspace_id\":\"w1\"},\"version\":1}]",
+      "sha256": "fdf8d7aa25d021daed10f1ef9809bde2b6669adab8e3994e1517a876365ef377"
+    },
+    {
+      "name": "escapes_and_unicode",
+      "payload": {
+        "proposal_id": "prop_1",
+        "version": 1,
+        "base_policy_version": "pol_7",
+        "rule": {
+          "rule_id": "require_migration_evidence",
+          "text": "Évidence \"required\" \\ 10 MB 🚧 é \tend",
+          "applies_when": [
+            {
+              "field": "environment",
+              "equals": "staging"
+            },
+            {
+              "field": "change_kind",
+              "equals": "schema_change"
+            }
+          ],
+          "requires": [
+            "migration_evidence"
+          ]
+        },
+        "exceptions": [
+          {
+            "exception_id": "documentation_only",
+            "text": "A change to documentation alone needs none.",
+            "applies_when": [
+              {
+                "field": "change_kind",
+                "equals": "documentation_only"
+              }
+            ],
+            "evidence_refs": [
+              "ev_doc1"
+            ]
+          }
+        ],
+        "expires_at": "2027-02-01T00:00:00.000000Z",
+        "expected_impact": {
+          "metric": "deployments_without_migration_evidence",
+          "direction": "decrease"
+        },
+        "scope": {
+          "workspace_id": "w1",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "environment": "staging",
+          "cohort": "synthetic-a"
+        },
+        "incident_ids": [
+          "inc_r1",
+          "inc_r2",
+          "inc_r3"
+        ],
+        "evidence_refs": [
+          "ev_inc_r1",
+          "ev_inc_r2",
+          "ev_inc_r3"
+        ],
+        "owner": "olivia",
+        "rollback_version": "pol_7"
+      },
+      "canonical": "[\"ncp-policy-proposal/1\",{\"base_policy_version\":\"pol_7\",\"evidence_refs\":[\"ev_inc_r1\",\"ev_inc_r2\",\"ev_inc_r3\"],\"exceptions\":[{\"applies_when\":[{\"equals\":\"documentation_only\",\"field\":\"change_kind\"}],\"evidence_refs\":[\"ev_doc1\"],\"exception_id\":\"documentation_only\",\"text\":\"A change to documentation alone needs none.\"}],\"expected_impact\":{\"direction\":\"decrease\",\"metric\":\"deployments_without_migration_evidence\"},\"expires_at\":\"2027-02-01T00:00:00.000000Z\",\"incident_ids\":[\"inc_r1\",\"inc_r2\",\"inc_r3\"],\"owner\":\"olivia\",\"proposal_id\":\"prop_1\",\"rollback_version\":\"pol_7\",\"rule\":{\"applies_when\":[{\"equals\":\"staging\",\"field\":\"environment\"},{\"equals\":\"schema_change\",\"field\":\"change_kind\"}],\"requires\":[\"migration_evidence\"],\"rule_id\":\"require_migration_evidence\",\"text\":\"\\u00c9vidence \\\"required\\\" \\\\ 10\\u202fMB \\ud83d\\udea7 \\u00e9\\u2028\\tend\"},\"scope\":{\"cohort\":\"synthetic-a\",\"environment\":\"staging\",\"project_id\":\"demo\",\"workflow\":\"deploy\",\"workspace_id\":\"w1\"},\"version\":1}]",
+      "sha256": "21bf5ae0fa2a13d78462c29e0eac8bd642f109e97f68c25b74d8dcc474f9cbb4"
+    }
+  ]
+}
