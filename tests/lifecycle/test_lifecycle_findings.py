@@ -693,7 +693,7 @@ def test_in_whatever_order_a_no_of_a_reviewer_holds_until_a_yes(tmp_path: Path, 
 
     for step in range(25):
         act = chance.choice(["record", "record", "accept", "accept", "reject", "correct", "publish", "revoke finding",
-                             "revoke fact", "replace", "say again", "change", "run rejects"])
+                             "revoke fact", "replace", "say again", "change", "change", "verify again", "run rejects"])
         waiting = [c for c in review.waiting() if c["kind"] == "finding" and c["item_id"] in recorded]
         again = [c for c in review.waiting() if c["kind"] == "revalidation"]
         yes, no = facts("live", same=True), facts("live", same=False)
@@ -726,8 +726,10 @@ def test_in_whatever_order_a_no_of_a_reviewer_holds_until_a_yes(tmp_path: Path, 
                 refused = True
             elif act == "say again" and no and not yes:
                 repository.publish(CLAIM_250, supersedes=no[0], distinct_from=no[1:], **as_it_is)
-            elif act == "change" and no:
-                repository.change(REV_1, f"{step:040x}", ["ops/consumers.toml"])
+            elif act == "change" and yes + no:
+                repository.change(REV_1, f"{step:040x}", [chance.choice([TOPICS, "ops/consumers.toml"])])
+            elif act == "verify again" and (stale := facts("stale", same=True) + facts("stale", same=False)):
+                review.revalidate(chance.choice(stale), revision=REV_1, attest=True)
             else:
                 continue
         except (ReviewRefused, AssertionError) as told:  # a refusal, or a verification of something that is over
@@ -757,6 +759,18 @@ def test_withdrawing_a_replacement_does_not_bring_back_what_it_replaced(reposito
     assert look(story, item)["superseded_by"] == second
     repository.review().revoke(second)
     assert code(ask(story, item)) == "finding_unavailable"
+
+
+def test_a_no_counts_again_while_the_yes_waits(repository: Repository, story: Story) -> None:
+    given: dict[str, Any] = {"evidence": [{"kind": "file", "ref": TOPICS}], "paths": [TOPICS], "symbols": []}
+    item = story.found("PAY-101", "r1", claim())
+    corrected = publish_from(repository, item, "Topics are made on demand.")
+    back = repository.publish(CLAIM_250, supersedes=corrected, **given)
+    assert look(story, item)["status"] == "current"
+    repository.change(REV_1, REV_2, [TOPICS])
+    assert code(ask(story, item)) == "finding_unavailable"
+    repository.review().revalidate(back, revision=REV_1, attest=True)
+    assert look(story, item)["status"] == "current"
 
 
 def test_what_is_true_beside_a_fact_is_true_beside_its_finding(repository: Repository, story: Story) -> None:

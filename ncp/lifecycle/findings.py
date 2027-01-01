@@ -97,6 +97,8 @@ class Ground:
     decided: Mapping[str, frozenset[str]]
     # finding -> the facts that were published after looking at it, each in its latest version.
     published: Mapping[str, frozenset[str]]
+    # The same facts as they were published, whatever has replaced them since.
+    first_published: Mapping[str, frozenset[str]]
     verdicts: Mapping[str, tuple[Verdict, ...]]
     edges: Edges
 
@@ -137,8 +139,11 @@ def read_ground(connection: sqlite3.Connection) -> Ground:
         details[row["item_id"]] = Detail(
             row["run_id"], row["effective_at"], row["subject"], frozenset(json.loads(row["distinct_json"])))
     decided: dict[str, set[str]] = {}
-    for row in connection.execute("SELECT item_id, state FROM candidates"):
+    first: dict[str, set[str]] = {}
+    for row in connection.execute("SELECT item_id, kind, state, result_id FROM candidates"):
         decided.setdefault(row["item_id"], set()).add(row["state"])
+        if row["kind"] == "finding" and row["state"] == "published" and row["result_id"] is not None:
+            first.setdefault(row["item_id"], set()).add(row["result_id"])
     verdicts: dict[str, list[Verdict]] = {}
     for row in connection.execute("SELECT * FROM verifications ORDER BY rowid"):
         verdicts.setdefault(row["finding_id"], []).append(Verdict(
@@ -147,9 +152,11 @@ def read_ground(connection: sqlite3.Connection) -> Ground:
     saying: dict[str, list[Item]] = {}
     for item in items:
         saying.setdefault(item.text_sha256, []).append(item)
-    return Ground({item.item_id: item for item in items}, {k: tuple(v) for k, v in saying.items()}, details, {k: frozenset(v) for k, v in runs.items()},
-                  {k: frozenset(v) for k, v in decided.items()}, published,
-                  {k: tuple(v) for k, v in verdicts.items()}, records.changes(connection))
+    return Ground(
+        items={item.item_id: item for item in items}, saying={k: tuple(v) for k, v in saying.items()}, details=details,
+        runs={k: frozenset(v) for k, v in runs.items()}, decided={k: frozenset(v) for k, v in decided.items()},
+        published=published, first_published={k: frozenset(v) for k, v in first.items()},
+        verdicts={k: tuple(v) for k, v in verdicts.items()}, edges=records.changes(connection))
 
 
 def add_detail(connection: sqlite3.Connection, item_id: str, *, run_id: str | None, effective_at: str | float | None,
@@ -272,24 +279,28 @@ class Look:
         if any(other.state == "revoked" for other in said):
             return True
         if corrections := self._corrections(item):  # withdrawing those is no word for what they had replaced
-            return all(self.ground.items[fact].state == "revoked" for fact in corrections)
+            return all(self.ground.items[fact].state in ("revoked", "replaced") for fact in corrections)
         return any("rejected" in self.ground.decided.get(other.item_id, ()) for other in said)
 
     def _corrections(self, item: Item) -> set[str]:
-        """The facts in other words that a reviewer made of it, or put in its place."""
+        """The facts in other words that a reviewer made of it, or put in its place, each in its latest version.
+
+        Also if the reviewer went back to these words since: that is no fact in force, or this would be empty.
+        """
         if item.kind == "fact" or self._confirmed(item):
             return set()
         found = set()
         for said in self._statement(item):
-            for fact_id in (said.item_id,) if said.kind == "fact" else self.ground.published.get(said.item_id, ()):
+            for fact_id in (said.item_id,) if said.kind == "fact" else self.ground.first_published.get(said.item_id, ()):
                 fact = self.ground.items[fact_id]
-                seen = {fact_id}
+                seen, other = {fact_id}, None if fact.text_sha256 == item.text_sha256 else fact_id
                 while fact.state == "replaced" and (
                         after := self.ground.items.get(fact.replaced_by or "")) is not None and after.item_id not in seen:
                     fact = after
                     seen.add(fact.item_id)
-                if fact.text_sha256 != item.text_sha256:
-                    found.add(fact.item_id)
+                    other = other if fact.text_sha256 == item.text_sha256 else fact.item_id
+                if other is not None:
+                    found.add(other)
         return found
 
     def _confirmed(self, item: Item) -> list[Item]:

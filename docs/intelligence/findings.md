@@ -172,9 +172,12 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
 - **A reviewer decides about a statement**, not about one record of it. What was rejected,
   revoked, put in other words or replaced stays so if the same words are recorded again, in
   any task and at any commit, about the same subject, file or symbol. Upper case and spaces
-  make no difference. It ends when a reviewer publishes these words as a fact. If the files
+  make no difference. It ends while a fact with these words is in force for the reader: if
+  that fact waits to be verified again, the "no" counts again until it is. If the files
   have changed and it is true now, that is the way: the new finding waits as a candidate. A
-  statement in other words is another statement, also if it means the same.
+  statement in other words is another statement, also if it means the same. A decision
+  counts for a reader who may not see the task it was made in: their finding with the same
+  words is `finding_unavailable`, and it is not said why.
 - **What was settled does not return by itself.** If the fact waits to be verified again,
   has expired, or rests on a file that is different in this revision, the claim it had
   settled is `uncertain`. It ends when a reviewer verifies, replaces or revokes the fact,
@@ -199,6 +202,12 @@ also a repeated one and after a restart.
   from everybody and waits as a candidate for `review revalidate`: it has evidence of its
   own, and a reviewer has to say whether that is enough. `revoke` prints these facts.
 - A finding made from something withdrawn cannot be published.
+
+This is about the exchange between tasks. A task keeps its own notes: what it has recorded
+itself can still be in its own context after a reviewer has rejected it, or revoked the fact
+that was published from it or another finding with the same words. Revoke the finding itself
+to end that as well. A finding of another task that was made from a turned-down one is
+`uncertain`.
 
 A client that has the text has to ask again
 before it uses it: NCP cannot take back what it has given out.
