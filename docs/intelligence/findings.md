@@ -54,8 +54,8 @@ take these records.
 | `verify_finding` | `task_handle`, `record` (a `verification.v1` record), optional `revision` | `finding_id`, `record_id`, `status`: `accepted` or `duplicate` |
 
 - **`usable`** is the only field to act on. It is true if the finding is `current` and
-  this run has accepted it with the sources as they are now. `verified` is what this run
-  has said. `status` of `verify_finding` says whether the record is new, not what it
+  this run has accepted it in this task, with the sources as they are now. `verified` is
+  what this run has said in this task. `status` of `verify_finding` says whether the record is new, not what it
   decided.
 - **`resolve_finding` is never answered from a store of answers**, not even for the same
   `request_id`. It keeps nothing.
@@ -143,7 +143,11 @@ envelope), `evidence_refs` (opaque names, which NCP keeps and does not follow) a
   at the origin and at the reader, and at least one `evidence_ref`.
 - To send it again, keep the `record_id` and the content, `occurred_at` included: `duplicate`. The same run saying
   the same about the same revisions under a new id is a `duplicate` as well.
-- It counts for its own run only. It is never an origin, does not raise a trust score, and
+- It counts for its own run in its own task only, by the same principal. A `run_id` is what
+  the caller says: another task that uses the same one gets `verified: null` and has to
+  check for itself, and may decide otherwise. The same task, started again with the same
+  `run_id`, keeps its decision. A `record_id` names one record of a principal in all tasks.
+  It is never an origin, does not raise a trust score, and
   publishes nothing. A `rejected` makes the finding `unresolved` for everybody until its
   files change or a reviewer decides. A fact, and a finding that a fact in force confirms
   in the same words and about the same subject, file or symbol, are not disputed by a

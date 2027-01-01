@@ -910,6 +910,89 @@ def test_it_counts_for_the_run_that_checked_and_no_other(repository: Repository,
     assert look(story, item)["usable"] is True
 
 
+OTHER = ("PAY-300", "r9")  # the same principal and the same run id, for another task
+
+
+def test_another_task_with_the_same_run_id_inherits_nothing(repository: Repository, story: Story) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item)
+    story.begin(*OTHER)
+    for turn in ("t-1", "t-2"):
+        seen = look(story, item, task=OTHER)
+        assert (seen["status"], seen["usable"], seen["verified"]) == ("current", False, None)
+        made = {"task_handle": story.handles[OTHER], "outcome": "success", "findings": [finding(derived_from=[item])]}
+        assert repository.code("on_task_complete", made, principal="harness-b") == "items_outside_receipt"
+        receipt = repository.ok("before_model_call", before(story.handles[OTHER], paths=[TOPICS], turn_id=turn),
+                                principal="harness-b")
+        assert receipt["finding_ids"] == [item]  # it is told that there is something to check
+        repository.restart()
+    # The record of the first task is no answer either, under its own name or as it was.
+    record = story.record(result(ask(story, item, task=OTHER))["finding"], "v1", task=OTHER)
+    assert code(story.verify("say", "", record, task=OTHER)) == "verification_conflict"
+    assert code(story.verify("say", "", {**record, "task_id": READER[0]}, task=OTHER)) == "scope_conflict"
+    assert look(story, item, task=OTHER)["verified"] is None
+    # It has to check for itself.
+    record["record_id"] = "v2"
+    assert result(story.verify("say", "", record, task=OTHER))["status"] == "accepted"
+    assert look(story, item, task=OTHER)["usable"] is look(story, item)["usable"] is True
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_each_task_keeps_its_own_decision(repository: Repository, story: Story, retained: bool) -> None:
+    item = story.found("PAY-101", "r1", claim())
+    assert accept(story, item) == "accepted"
+    if retained:  # a ledger from before the task was a part of the key
+        [(source, checked)] = json.loads(rows(repository, "SELECT checked_json FROM verifications")[0][0]).items()
+        with sqlite3.connect(repository.ledger.path) as connection:
+            connection.execute("UPDATE verifications SET basis=?",
+                               (digest("verification-basis", item, [(source, checked)]),))
+    repository.restart()
+    story.begin(*OTHER)
+    assert look(story, item, task=OTHER)["verified"] is None
+    finding_record = result(ask(story, item, task=OTHER))["finding"]
+
+    requests = iter(range(100))
+
+    def say(record_id: str, decision: str, task: tuple[str, str]) -> dict[str, Any]:
+        """The same request twice: the second one is answered with what the first one was."""
+        record, request_id = story.record(finding_record, record_id, decision, task=task), f"say-{next(requests)}"
+        one, two = (story.verify("say", "", record, task=task, request_id=request_id) for _ in range(2))
+        assert one.get("result") == two.get("result") and one.get("error") == two.get("error")
+        return one
+
+    assert result(say("v2", "rejected", OTHER))["status"] == "accepted"
+    repository.restart()
+    for task, decision, other, record_id in ((READER, "accepted", "rejected", "v1"), (OTHER, "rejected", "accepted", "v2")):
+        story.begin(*task)  # the same task again, after a crash of the harness
+        assert look(story, item, task=task)["verified"] == decision
+        assert result(say(record_id, decision, task))["status"] == "duplicate"  # delivered twice
+        assert result(say(f"{record_id}-again", decision, task))["status"] == "duplicate"  # said twice
+        assert code(say(f"{record_id}-other", other, task)) == "verification_conflict"
+    assert look(story, item)["usable"] is False  # a rejection disputes it for everybody
+    assert sorted(rows(repository, "SELECT task_id, run_id, decision FROM verifications")) == [
+        ("PAY-204", "r9", "accepted"), ("PAY-300", "r9", "rejected")]
+
+
+def test_neither_a_run_id_nor_a_decision_opens_a_scope(repository: Repository, story: Story) -> None:
+    """Who may not read the task of the finding learns nothing: not with the run id of a reader, nor with a decision."""
+    item = story.found("PAY-101", "r1", claim())
+    accept(story, item)
+    seen = result(ask(story, item))["finding"]
+
+    def nothing(task: tuple[str, str], **who: Any) -> None:
+        unknown = ask(story, "find_none", task=task, **who)
+        assert code(unknown) == "finding_unavailable"
+        assert ask(story, item, task=task, **who) == unknown
+        for record_id in ("v1", "v2"):
+            assert story.verify("ask", "", story.record(seen, record_id, task=task), task=task, **who) == unknown
+
+    story.begin("PAY-900", READER[1], "limited")
+    nothing(("PAY-900", READER[1]), principal="limited")
+    # The same principal, task and run that accepted it, without the right to read its task.
+    reconfigure(repository, 'agent_id = "harness-b"', 'agent_id = "harness-b"\npipelines = ["payments:PAY-204"]')
+    nothing(READER)
+
+
 def test_a_rejection_disputes_it_for_everybody(repository: Repository, story: Story) -> None:
     item = story.found("PAY-101", "r1", claim())
     story.begin("PAY-300", "r10")

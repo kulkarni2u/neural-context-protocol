@@ -73,6 +73,8 @@ class Detail:
 @dataclass(frozen=True, slots=True)
 class Verdict:
     principal: str
+    # A run id is what the caller says. Another task can have the same, and has not checked anything by that.
+    task_id: str
     run_id: str
     decision: str
     # source_id -> the commit it was checked at.
@@ -140,7 +142,8 @@ def read_ground(connection: sqlite3.Connection) -> Ground:
     verdicts: dict[str, list[Verdict]] = {}
     for row in connection.execute("SELECT * FROM verifications ORDER BY rowid"):
         verdicts.setdefault(row["finding_id"], []).append(Verdict(
-            row["principal"], row["run_id"], row["decision"], json.loads(row["checked_json"]), row["revision"]))
+            row["principal"], row["task_id"], row["run_id"], row["decision"], json.loads(row["checked_json"]),
+            row["revision"]))
     saying: dict[str, list[Item]] = {}
     for item in items:
         saying.setdefault(item.text_sha256, []).append(item)
@@ -498,9 +501,10 @@ class Look:
             for source_id, checked in verdict.checked.items())
 
     def said(self, item: Item) -> str | None:
-        """What this run has said about the item as it is now."""
+        """What this run has said, in this task, about the item as it is now."""
+        reader = (self.task.principal, self.task.task_id, self.task.run_id)
         mine = [verdict for verdict in self.ground.verdicts.get(item.item_id, ())
-                if (verdict.principal, verdict.run_id) == (self.task.principal, self.task.run_id)]
+                if (verdict.principal, verdict.task_id, verdict.run_id) == reader]
         return next((verdict.decision for verdict in reversed(mine) if self.stands(verdict, item)), None)
 
     def usable(self, item_id: str) -> bool:
@@ -664,7 +668,9 @@ class Findings:
         if task.run_id in look.runs(item):
             raise LifecycleError("not_independent")
         checked = {entry.source_id: entry.revision for entry in told.checked_revisions}
-        basis = digest("verification-basis", item.item_id, sorted(checked.items()))
+        basis = digest("verification-basis", task.task_id, item.item_id, sorted(checked.items()))
+        # Before the task was a part of it. Such a row still counts, for the task that it names.
+        earlier_basis = digest("verification-basis", item.item_id, sorted(checked.items()))
 
         def work() -> Callable[[sqlite3.Connection], dict[str, Any]]:
             with refusals():
@@ -686,8 +692,9 @@ class Findings:
                         raise LifecycleError("verification_conflict")
                     return {**answer, "status": "duplicate"}
                 same = connection.execute(
-                    "SELECT decision FROM verifications WHERE principal=? AND run_id=? AND finding_id=? AND basis=?",
-                    (task.principal, task.run_id, item.item_id, basis)).fetchone()
+                    "SELECT decision FROM verifications"
+                    " WHERE principal=? AND task_id=? AND run_id=? AND finding_id=? AND basis IN (?,?)",
+                    (task.principal, task.task_id, task.run_id, item.item_id, basis, earlier_basis)).fetchone()
                 if same is not None:
                     if same["decision"] != told.decision:
                         raise LifecycleError("verification_conflict")

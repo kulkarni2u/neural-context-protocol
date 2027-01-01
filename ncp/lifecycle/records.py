@@ -48,7 +48,9 @@ FINDING_SCHEMA = (
     # Everybody who recorded it. The same words in the same task are one finding, whichever run they are from.
     """CREATE TABLE IF NOT EXISTS finding_runs (
         item_id TEXT NOT NULL REFERENCES items (item_id), run_id TEXT NOT NULL, PRIMARY KEY (item_id, run_id))""",
-    # What a run said stays when its task is trimmed. Neither a finding nor its trust is changed by it.
+    # What a run said stays when its task is trimmed. Neither a finding nor its trust is changed by it. It counts for the
+    # task it was said in: ``basis`` is a digest of that task, the finding and what was checked, so the UNIQUE below is
+    # one decision for each task and run, also in a ledger that had this table before.
     """CREATE TABLE IF NOT EXISTS verifications (
         principal TEXT NOT NULL, record_id TEXT NOT NULL, digest TEXT NOT NULL, finding_id TEXT NOT NULL,
         run_id TEXT NOT NULL, task_id TEXT NOT NULL, revision TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL,
