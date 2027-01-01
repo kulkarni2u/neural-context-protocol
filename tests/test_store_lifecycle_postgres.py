@@ -193,12 +193,20 @@ def test_retention_cap_keeps_user_verified(schema: tuple[Any, str]) -> None:
     assert len(remaining) == 3
 
 
-def _active_connections() -> int:
+def _labelled_dsn() -> tuple[str, str]:
+    """A DSN whose connections can be told from those of other tests and workers on the same server."""
+    from psycopg.conninfo import make_conninfo
+
+    label = f"ncp_lc_{uuid4().hex[:8]}"
+    return make_conninfo(LIVE_DSN, application_name=label), label
+
+
+def _active_connections(label: str) -> int:
     import psycopg
 
     with psycopg.connect(LIVE_DSN, autocommit=True) as conn:
         row = conn.execute(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = %s", (label,)
         ).fetchone()
     return int(row[0])
 
@@ -216,20 +224,20 @@ def test_pool_connections_released_on_close_and_on_garbage_collection() -> None:
     """Stores must not pin their pools: close() and plain GC both release them."""
     import gc
 
-    baseline = _active_connections()
+    dsn, label = _labelled_dsn()
 
-    closed = PgvectorStore(LIVE_DSN, schema=f"ncp_lc_{uuid4().hex[:8]}")
+    closed = PgvectorStore(dsn, schema=f"ncp_lc_{uuid4().hex[:8]}")
     closed.write(_chunk("pool-close-probe"))
-    assert _active_connections() > baseline
+    assert _active_connections(label) > 0
     closed.close()
-    assert _wait_for(lambda: _active_connections() <= baseline)
+    assert _wait_for(lambda: _active_connections(label) == 0)
 
-    dropped = PgvectorStore(LIVE_DSN, schema=f"ncp_lc_{uuid4().hex[:8]}")
+    dropped = PgvectorStore(dsn, schema=f"ncp_lc_{uuid4().hex[:8]}")
     dropped.write(_chunk("pool-gc-probe"))
-    assert _active_connections() > baseline
+    assert _active_connections(label) > 0
     del dropped
     gc.collect()
-    assert _wait_for(lambda: _active_connections() <= baseline)
+    assert _wait_for(lambda: _active_connections(label) == 0)
 
 
 def test_inherited_ontology_store_keeps_parent_pool_alive() -> None:
@@ -240,22 +248,22 @@ def test_inherited_ontology_store_keeps_parent_pool_alive() -> None:
     from ncp.ontology.registry import SchemaRegistry
     from ncp.ontology.stores.postgres import PostgresOntologyStore
 
-    baseline = _active_connections()
+    dsn, label = _labelled_dsn()
     registry = SchemaRegistry.builtin()
     schema = f"ncp_lc_{uuid4().hex[:8]}"
 
-    ontology = PostgresOntologyStore.inherit(PgvectorStore(LIVE_DSN, schema=schema), registry)
+    ontology = PostgresOntologyStore.inherit(PgvectorStore(dsn, schema=schema), registry)
     gc.collect()
     ontology._migrate()  # real operation on the inherited pool; fails if it was closed
     assert PostgresOntologyStore.initialized(ontology._parent)
-    assert _active_connections() > baseline
+    assert _active_connections(label) > 0
 
     ontology.close()  # must not close the parent's pool
     ontology._migrate()
     ontology._parent.close()
     del ontology
     gc.collect()
-    assert _wait_for(lambda: _active_connections() <= baseline)
+    assert _wait_for(lambda: _active_connections(label) == 0)
 
 
 _OPEN = """

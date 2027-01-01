@@ -1305,6 +1305,8 @@ class SQLiteStore(BaseStore):
         only proves authorship of the *new* chunk's content, not any
         relationship to the chunk it's replacing.
         """
+        if old_chunk_id == new_chunk_id:  # it would end, with nothing in its place
+            return False
         resolved_valid_to = time.time() if valid_to is None else valid_to
         with self._connect() as connection:
             old_row = connection.execute(
