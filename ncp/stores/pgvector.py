@@ -1329,6 +1329,8 @@ class PgvectorStore(BaseStore):
         applies when both chunks share the same pipeline scope -- see the
         matching fix/comment in ``ncp/stores/sqlite.py``.
         """
+        if old_chunk_id == new_chunk_id:  # it would end, with nothing in its place
+            return False
         resolved_valid_to = time.time() if valid_to is None else valid_to
         with self._connect() as connection:
             cursor = connection.cursor()

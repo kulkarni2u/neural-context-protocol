@@ -53,6 +53,26 @@ its receipt: `turn.receipt["status"]`, `reason`, `withheld` and the `reasons` of
 
 Logs have the kind of an error and where it was raised, never a value.
 
+## Facts that ended with nothing in their place
+
+Up to 1.9.7, verifying a fact again at the revision it was verified at made it replace
+itself: it was not delivered any more, and a finding that it had settled was `current`
+again. Look for that once after you upgrade:
+
+```bash
+ncp lifecycle review audit
+```
+
+| `problem` | What it means | What to do |
+|---|---|---|
+| `replaces_itself` | the above | decide: `review revalidate ID --revision SHA`, with `--statement` if its text cannot be read, or `review revoke ID` |
+| `no_successor` | it was replaced by something that is not in the ledger | publish the statement anew if it still holds |
+| `not_in_store` | it is in force, and the store does not show it | `review revalidate ID --revision SHA --statement TEXT` |
+| `store_not_told` | a review was interrupted after the decision | `review audit --reconcile`; the next review does it as well |
+
+Nothing is restored without a reviewer. Until one has decided, a fact that replaces itself
+counts as `stale`, and what it had settled is `uncertain` and not `current`.
+
 ## Roll back
 
 1. Set `enabled = false` in `[lifecycle]`, or remove the section. Restart the servers

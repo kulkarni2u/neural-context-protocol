@@ -58,6 +58,17 @@ FINDING_SCHEMA = (
         received_at REAL NOT NULL, PRIMARY KEY (principal, record_id), UNIQUE (principal, run_id, finding_id, basis))""",
 )
 
+# What reviewers said about facts, one row for each time. A table of its own and no migration, for the reasons above.
+# ``settled`` is 0 until the store has been told that ``replaces`` is over: that comes after the decision is durable.
+REVIEW_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS review_events (
+        event_id TEXT PRIMARY KEY, reviewer TEXT NOT NULL, request_id TEXT, digest TEXT, decision TEXT NOT NULL,
+        item_id TEXT NOT NULL REFERENCES items (item_id), replaces TEXT, candidate_id TEXT, revision TEXT NOT NULL,
+        answer_json TEXT NOT NULL, occurred_at REAL NOT NULL, settled INTEGER NOT NULL)""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS review_requests ON review_events (reviewer, request_id)"
+    " WHERE request_id IS NOT NULL",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Item:
@@ -131,12 +142,15 @@ def set_state(connection: sqlite3.Connection, item_ids: Iterable[str], state: St
 
 
 def _item(row: sqlite3.Row) -> Item:
+    # Verifying a fact again at the same revision once made it replace itself. Nobody has withdrawn or replaced it, and
+    # nobody can rely on it: it waits for a reviewer, and what it had settled does not return meanwhile.
+    itself = row["kind"] == "fact" and row["state"] == "replaced" and row["replaced_by"] == row["item_id"]
     return Item(
-        row["item_id"], row["kind"], row["state"], row["pipeline_id"], row["finding_key"], row["text_sha256"],
+        row["item_id"], row["kind"], "stale" if itself else row["state"], row["pipeline_id"], row["finding_key"], row["text_sha256"],
         frozenset(json.loads(row["terms_json"])), tuple(json.loads(row["paths_json"])),
         tuple(json.loads(row["symbols_json"])), tuple(json.loads(row["evidence_json"])), row["revision"],
         row["created_by"], bool(row["mandatory"]), row["valid_until"], tuple(json.loads(row["derived_json"])),
-        row["replaced_by"])
+        None if itself else row["replaced_by"])
 
 
 def facts(connection: sqlite3.Connection) -> list[Item]:
@@ -305,6 +319,52 @@ def decide(connection: sqlite3.Connection, item_id: str, state: str, *, by: str,
         "UPDATE candidates SET state=?, decided_at=?, decided_by=?, result_id=?"
         " WHERE state='queued' AND item_id=? AND (? IS NULL OR candidate_id=?)",
         (state, time.time(), by, result_id, item_id, candidate_id, candidate_id)).rowcount
+
+
+def _has_reviews(connection: sqlite3.Connection) -> bool:
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE name='review_events'").fetchone() is not None
+
+
+def add_review(connection: sqlite3.Connection, *, event_id: str, by: str, request_id: str | None, asked: str | None,
+               candidate_id: str | None, answer: Mapping[str, Any]) -> None:
+    """Remember one decision of a reviewer, with what was answered, in the transaction that makes it."""
+    for statement in REVIEW_SCHEMA:
+        connection.execute(statement)
+    connection.execute(
+        "INSERT INTO review_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (event_id, by, request_id, asked, answer["decision"], answer["item_id"], answer["supersedes"], candidate_id,
+         answer["revision"], dumps(dict(answer)), time.time(), int(answer["supersedes"] is None)))
+
+
+def reviewed(connection: sqlite3.Connection, by: str, request_id: str) -> tuple[str, dict[str, Any]] | None:
+    """What a request asked for, as a digest, and what it was answered. None if it is new."""
+    row = connection.execute("SELECT digest, answer_json FROM review_events WHERE reviewer=? AND request_id=?",
+                             (by, request_id)).fetchone() if _has_reviews(connection) else None
+    return None if row is None else (row["digest"], json.loads(row["answer_json"]))
+
+
+def reviews(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every decision, oldest first."""
+    return [dict(row) for row in connection.execute(
+        "SELECT event_id, reviewer, request_id, decision, item_id, replaces, candidate_id, revision, occurred_at, settled"
+        " FROM review_events ORDER BY rowid")] if _has_reviews(connection) else []
+
+
+def settle(connection: sqlite3.Connection, event_ids: Iterable[str]) -> None:
+    connection.executemany("UPDATE review_events SET settled=1 WHERE event_id=?", [(i,) for i in event_ids])
+
+
+def without_successor(connection: sqlite3.Connection) -> dict[str, str]:
+    """``{fact: why}`` for facts that are over although nothing took their place. Nothing is changed."""
+    rows = {row["item_id"]: row for row in connection.execute(
+        "SELECT item_id, state, replaced_by FROM items WHERE kind='fact'")}
+    found = {}
+    for item_id, row in rows.items():
+        if row["state"] == "replaced" and row["replaced_by"] == item_id:
+            found[item_id] = "replaces_itself"
+        elif row["state"] == "replaced" and row["replaced_by"] not in rows:
+            found[item_id] = "no_successor"
+    return found
 
 
 def add_change(connection: sqlite3.Connection, old: str, new: str, paths: Sequence[str] | None, *, kind: str,

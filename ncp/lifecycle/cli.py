@@ -234,6 +234,10 @@ def review_group() -> None:
     """Decide what becomes a fact of the repository. Needs a reviewer's token."""
 
 
+_request = click.option("--request-id", default=None, metavar="ID", help="A name for this request. Sent again under the "
+                                                                    "same one, it is the same review.")
+
+
 def _reviewer(service: LifecycleService) -> str:
     """The principal whose token this is. It comes from the environment or a hidden prompt, not from an argument."""
     from ncp.principals import load_principals
@@ -287,10 +291,11 @@ def review_facts_command(cwd: Path | None) -> None:
 @click.option("--subject", default=None, help="What it is about (default: the subject of the finding, if it has one).")
 @click.option("--effective-at", default=None, metavar="TIME", help="Since when it is so, as 2026-12-31T10:00:00Z "
                                                                    "(default: now). It settles only what is older.")
+@_request
 def review_publish_command(
     cwd: Path | None, candidate_id: str, revision: str, statement: str | None, as_written: bool, mandatory: bool,
     supersedes: str | None, distinct_from: tuple[str, ...], valid_days: float | None, attest: bool,
-    subject: str | None, effective_at: str | None,
+    subject: str | None, effective_at: str | None, request_id: str | None,
 ) -> None:
     """Publish a statement as a verified fact of the repository. The private finding stays private."""
     if (statement is None) != as_written:
@@ -305,7 +310,7 @@ def review_publish_command(
             evidence=[{"kind": e["kind"], "ref": e["ref"]} for e in shown["evidence"]],
             paths=[p for p in shown["paths"] if p not in files] or shown["paths"], mandatory=mandatory,
             supersedes=supersedes, distinct_from=distinct_from, valid_days=valid_days, attest=attest,
-            subject=subject or shown.get("subject"), effective_at=effective_at)
+            subject=subject or shown.get("subject"), effective_at=effective_at, request_id=request_id)
 
     _echo(_run(work))
 
@@ -334,10 +339,34 @@ def review_revoke_command(cwd: Path | None, fact_id: str) -> None:
 @click.option("--revision", required=True, help="The revision its evidence was checked against, as a full SHA.")
 @click.option("--statement", default=None, help="The new wording, if it changed.")
 @click.option("--attest", is_flag=True, help="Vouch for the evidence yourself where git cannot answer.")
+@_request
 def review_revalidate_command(cwd: Path | None, fact_id: str, revision: str, statement: str | None,
-                              attest: bool) -> None:
-    """Publish a fact again after what it rests on has changed."""
-    _echo(_run(lambda: _review(cwd).revalidate(fact_id, revision=revision, statement=statement, attest=attest)))
+                              attest: bool, request_id: str | None) -> None:
+    """Publish a fact again after what it rests on has changed. If nothing has, it is confirmed and stays as it is."""
+    _echo(_run(lambda: _review(cwd).revalidate(
+        fact_id, revision=revision, statement=statement, attest=attest, request_id=request_id)))
+
+
+@review_group.command("log")
+@_cwd
+@click.argument("fact_id", required=False)
+def review_log_command(cwd: Path | None, fact_id: str | None) -> None:
+    """Each time a fact was published or confirmed, and by whom."""
+    _echo(_run(lambda: _review(cwd).log(fact_id)))
+
+
+@review_group.command("audit")
+@_cwd
+@click.option("--reconcile", is_flag=True, help="First finish what an interruption left half done. Decides nothing.")
+def review_audit_command(cwd: Path | None, reconcile: bool) -> None:
+    """Facts that ended with nothing in their place, and where the store differs. A reviewer has to decide about them."""
+    def work() -> list[dict[str, Any]]:
+        review = _review(cwd)
+        if reconcile:
+            review.reconcile()
+        return review.audit()
+
+    _echo(_run(work))
 
 
 @review_group.command("load")

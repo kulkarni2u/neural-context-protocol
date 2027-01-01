@@ -26,6 +26,7 @@ from ncp.lifecycle.contract import Evidence, Paths, RepositoryId, Revision, Symb
 from ncp.lifecycle.errors import LifecycleError
 from ncp.lifecycle.findings import add_detail, detail_of, has_detail, subject_of, verdicts_about
 from ncp.lifecycle.knowledge import GuardedKnowledge, dependencies, describe, refusals
+from ncp.lifecycle.ledger import new_id
 from ncp.lifecycle.matching import _last, terms
 from ncp.lifecycle.reading import APPLIES
 from ncp.lifecycle.records import Item
@@ -114,6 +115,7 @@ class Review:
         symbols: Sequence[str] = (), candidate_id: str | None = None, mandatory: bool = False,
         supersedes: str | None = None, distinct_from: Sequence[str] = (), valid_days: float | None = None,
         attest: bool = False, subject: str | None = None, effective_at: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         """Publish a statement as a fact of the repository, verified at ``revision``.
 
@@ -122,7 +124,27 @@ class Review:
         seems to be about the same as another one is refused, unless
         ``supersedes`` or ``distinct_from`` says how they relate. ``subject`` and
         ``effective_at`` are those of a finding, and need ``verified_findings``.
+
+        If ``supersedes`` already says exactly this, it stays the fact it is, with its time and its limit, and only
+        the review is recorded: ``decision`` is then ``confirmed`` and not ``published``. Any difference makes a
+        version of its own. With a ``request_id``, sending the same request again is the same review.
         """
+        asked = None if request_id is None else digest("lifecycle-publish", {
+            "statement": statement, "evidence": [dict(e) for e in evidence], "paths": list(paths), "revision": revision,
+            "symbols": list(symbols), "candidate_id": candidate_id, "mandatory": mandatory, "supersedes": supersedes,
+            "distinct_from": sorted(distinct_from), "valid_days": valid_days, "attest": attest, "subject": subject,
+            "effective_at": effective_at})
+        if (known := self._answered(request_id, asked)) is not None:
+            return known
+        return self._decide(statement, evidence, paths, revision, symbols, candidate_id, mandatory, supersedes,
+                            distinct_from, valid_days, attest, subject, effective_at, request_id, asked)
+
+    def _decide(
+        self, statement: str, evidence: Sequence[Mapping[str, str]], paths: Sequence[str], revision: str,
+        symbols: Sequence[str], candidate_id: str | None, mandatory: bool, supersedes: str | None,
+        distinct_from: Sequence[str], valid_days: float | None, attest: bool, subject: str | None,
+        effective_at: str | None, request_id: str | None, asked: str | None,
+    ) -> dict[str, Any]:
         if self._knowledge.findings is None and (subject or effective_at):
             raise ReviewRefused("subject and effective_at need [lifecycle] verified_findings")
         try:
@@ -144,12 +166,41 @@ class Review:
         if about is not None and about.kind == "fact":
             supersedes = supersedes or about.item_id
         checked = self._checked(entry, revision, attest)
+        self.reconcile()
         with refusals(), self._ledger.writing() as connection:
             # Everything is looked at again while no other decision can be made.
+            if (known := self._answered(request_id, asked, connection)) is not None:
+                return known
             item = self._publish(connection, entry, checked, revision, about, candidate_id, supersedes,
                                  frozenset(distinct_from), valid_days)
-        return {"item_id": item.item_id, "evidence_ids": [e["evidence_id"] for e in item.evidence],
-                "revision": revision, "supersedes": supersedes}
+            same = item.item_id == supersedes
+            answer = {"item_id": item.item_id, "evidence_ids": [e["evidence_id"] for e in item.evidence],
+                      "revision": revision, "supersedes": None if same else supersedes,
+                      "decision": "confirmed" if same else "published"}
+            records.add_review(connection, event_id=new_id("review"), by=self._principal, request_id=request_id,
+                               asked=asked, candidate_id=candidate_id, answer=answer)
+        # Only now: the store forgets the old version when the new one cannot be lost any more.
+        if answer["supersedes"] is not None and not self._told_store():
+            return {**answer, "pending": ["store"]}
+        return answer
+
+    def _answered(self, request_id: str | None, asked: str | None,
+                  connection: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        """What this request was answered before. A request that is sent again decides nothing."""
+        if request_id is None:
+            return None
+        if connection is None:
+            with self._ledger.reading() as connection:
+                return self._answered(request_id, asked, connection)
+        known = records.reviewed(connection, self._principal, request_id)
+        if known is None:
+            return None
+        if known[0] != asked:
+            raise ReviewRefused("this request_id was used for another decision")
+        fact = records.item(connection, known[1]["item_id"])
+        if fact is None or fact.state == "revoked":
+            raise ReviewRefused("this request was carried out, and the fact was withdrawn since")
+        return known[1]
 
     def _publish(
         self, connection: sqlite3.Connection, entry: ManifestFact, evidence: tuple[dict[str, str], ...], revision: str,
@@ -183,8 +234,14 @@ class Review:
         if alike:
             raise ReviewRefused(
                 f"it may contradict or repeat {', '.join(alike)}; name them in supersedes or distinct_from")
-        # The same decision, made again after a crash, has the same id. One made after a withdrawal has not.
-        before = sum(1 for f in facts if f.text_sha256 == text and f.state != "live")
+        if old is not None and self._same(connection, old, entry, evidence, revision, subject, effective_at, distinct,
+                                          valid_days, detailed):
+            if about is not None:
+                records.decide(connection, about.item_id, "published", by=self._principal, result_id=old.item_id,
+                               candidate_id=candidate_id)
+            return old
+        # The same decision, made again after a crash, has the same id. Any other version of the statement has not.
+        before = sum(1 for f in facts if f.text_sha256 == text)
         item = Item(
             item_id="fact_" + digest(
                 "lifecycle-fact", self._knowledge.settings.repository_id, text, revision, before, entry.mandatory,
@@ -193,6 +250,8 @@ class Review:
             terms=words, paths=dependencies(entry.paths, evidence), symbols=tuple(dict.fromkeys(entry.symbols)),
             evidence=evidence, revision=revision, created_by=self._principal, mandatory=entry.mandatory,
             valid_until=None if valid_days is None else time.time() + valid_days * 86400.0)
+        if any(f.item_id == item.item_id for f in facts):  # it would take the place of itself, or of something that is over
+            raise ReviewRefused("this version is already there")
         ids = [e["evidence_id"] for e in evidence]
         store = self._knowledge.store
         if not store.write(SubconsciousChunk(
@@ -201,11 +260,10 @@ class Review:
                 base_trust=0.95, written_by=self._principal, pipeline_id=item.pipeline_id, scope="global",
                 valid_to=item.valid_until, evidence_id=ids[0], source_refs=ids), allow_duplicate=True):
             raise ReviewRefused("the store did not keep it")
+        records.add_item(connection, item)
         if old is not None:
-            store.supersede(old.item_id, item.item_id, override_verified=True)
             records.set_state(connection, [old.item_id], "replaced", replaced_by=item.item_id)
             records.decide(connection, old.item_id, "published", by=self._principal, result_id=item.item_id)
-        records.add_item(connection, item)
         if detailed:
             add_detail(connection, item.item_id, run_id=None, effective_at=effective_at, subject=subject,
                        distinct=distinct)
@@ -214,20 +272,56 @@ class Review:
                            candidate_id=candidate_id)
         return item
 
+    def _same(
+        self, connection: sqlite3.Connection, old: Item, entry: ManifestFact, evidence: tuple[dict[str, str], ...],
+        revision: str, subject: str | None, effective_at: str | float | None, distinct: frozenset[str],
+        valid_days: float | None, detailed: bool,
+    ) -> bool:
+        """Whether ``old`` is in force and this decision says nothing that it does not say already.
+
+        The same revision or the same id is not enough. Another reviewer, or git instead of a reviewer's word, is
+        another authority. A time limit that was given starts now, so it is a new one.
+        """
+        if old.state != "live" or valid_days is not None or (old.valid_until is not None and old.valid_until <= time.time()):
+            return False
+        if (old.revision, old.created_by, old.mandatory, old.pipeline_id, old.text_sha256) != (
+                revision, self._principal, entry.mandatory, self._knowledge.shared_pipeline,
+                records.text_digest(entry.statement)):
+            return False
+        if set(old.paths) != set(dependencies(entry.paths, evidence)) or set(old.symbols) != set(entry.symbols) or (
+                {tuple(sorted(e.items())) for e in old.evidence} != {tuple(sorted(e.items())) for e in evidence}):
+            return False
+        if detailed:
+            known = detail_of(connection, old.item_id)
+            since = datetime.fromisoformat(effective_at).timestamp() if isinstance(effective_at, str) else effective_at
+            if (known.subject, known.effective_at) != (subject, since) or not distinct <= known.distinct:
+                return False
+        # The ledger does not know how it is written, or whether an older package has ended it in the store.
+        kept = self._knowledge.store.get_chunks_by_ids([old.item_id])
+        return bool(kept) and kept[0].superseded_by is None and kept[0].content == describe(
+            entry.statement, entry.paths, entry.symbols, evidence)
+
     def revalidate(self, item_id: str, *, revision: str, statement: str | None = None,
                    evidence: Sequence[Mapping[str, str]] | None = None, paths: Sequence[str] | None = None,
-                   attest: bool = False) -> dict[str, Any]:
+                   attest: bool = False, request_id: str | None = None) -> dict[str, Any]:
         """Publish a fact again, verified at ``revision``. The old version is superseded.
 
         What it is about stays. With the same words, so do the time since when it is so and what it is distinct from.
+        Where nothing has changed since it was verified, the fact stays as it is: see :meth:`publish`.
         """
+        asked = None if request_id is None else digest("lifecycle-revalidate", {
+            "item_id": item_id, "revision": revision, "statement": statement, "attest": attest,
+            "evidence": None if evidence is None else [dict(e) for e in evidence],
+            "paths": None if paths is None else list(paths)})
+        if (known := self._answered(request_id, asked)) is not None:
+            return known
         fact = self._fact(item_id)
         files = {e["ref"].partition("::" if e["kind"] == "test" else "#")[0] for e in fact.evidence}
         own = [path for path in fact.paths if path not in files] or list(fact.paths)
-        return self.publish(
-            statement or self._text(fact), evidence=fact.evidence_given() if evidence is None else evidence,
-            paths=own if paths is None else paths, symbols=fact.symbols, revision=revision, mandatory=fact.mandatory,
-            supersedes=item_id, attest=attest)
+        return self._decide(
+            statement or self._text(fact), fact.evidence_given() if evidence is None else evidence,
+            own if paths is None else paths, revision, fact.symbols, None, fact.mandatory, item_id, (), None, attest,
+            None, None, request_id, asked)
 
     def reject(self, candidate_id: str) -> None:
         """Nothing is published. For a fact that waits to be verified again, it stays withdrawn."""
@@ -248,6 +342,7 @@ class Review:
             about = records.item(connection, item_id)
         if about is None or (about.kind == "finding" and not self._may_see(about)):
             raise ReviewRefused("there is no such fact")
+        self.reconcile()  # or the store would go back to a version that this one has replaced
         with refusals(), self._ledger.writing() as connection:
             self._knowledge.withdraw(
                 item_id, by=self._principal, pipeline_id=about.pipeline_id if about.kind == "finding" else None)
@@ -259,6 +354,51 @@ class Review:
             in_force = {fact.item_id for fact in records.facts(connection) if fact.state == "live"}
             self._knowledge.set_aside(connection, [i for i in resting if i in in_force], by=self._principal)
         return resting
+
+    # -- what was decided, and what an interruption left behind --------------
+
+    def log(self, item_id: str | None = None) -> list[dict[str, Any]]:
+        """Each time a fact was published or confirmed, oldest first. Facts from before this was kept have no entry."""
+        with self._ledger.reading() as connection:
+            found = records.reviews(connection)
+        return [{key: value for key, value in event.items() if key != "settled"}
+                for event in found if item_id is None or event["item_id"] == item_id]
+
+    def audit(self) -> list[dict[str, Any]]:
+        """Facts that are over although nothing took their place, and where ledger and store differ. Changes nothing.
+
+        ``replaces_itself`` and ``no_successor`` need a decision: whether the fact still holds is not in the ledger.
+        ``not_in_store`` is a fact in force that nobody is shown. Verify any of these again, or publish it anew.
+        ``store_not_told`` is left over from an interruption, and :meth:`reconcile` finishes it.
+        """
+        with self._ledger.reading() as connection:
+            found = records.without_successor(connection)
+            live = [fact.item_id for fact in records.facts(connection) if fact.state == "live"]
+            waiting = {event["replaces"]: "store_not_told" for event in records.reviews(connection) if not event["settled"]}
+        kept = {chunk.chunk_id for chunk in self._knowledge.store.get_chunks_by_ids(live)}
+        found |= {item_id: "not_in_store" for item_id in live if item_id not in kept}
+        return [{"item_id": item_id, "problem": problem} for item_id, problem in sorted({**waiting, **found}.items())]
+
+    def reconcile(self) -> int:
+        """Tell the store about replacements it was not told of. How many. No decision is made or undone by it."""
+        with self._ledger.reading() as connection:
+            waiting = [event for event in records.reviews(connection) if not event["settled"]]
+        for event in waiting:
+            store, old = self._knowledge.store, event["replaces"]
+            if not store.supersede(old, event["item_id"], override_verified=True) and store.get_chunks_by_ids([old]):
+                raise LifecycleError("memory_unavailable", "the store did not replace a fact")
+        if waiting:
+            with self._ledger.writing() as connection:
+                records.settle(connection, [event["event_id"] for event in waiting])
+        return len(waiting)
+
+    def _told_store(self) -> bool:
+        """The decision is made either way. If the store cannot be reached, the next review tells it."""
+        try:
+            self.reconcile()
+        except Exception:
+            return False
+        return True
 
     # -- starting with something -------------------------------------------
 

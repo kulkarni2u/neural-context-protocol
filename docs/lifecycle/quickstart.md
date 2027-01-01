@@ -91,6 +91,12 @@ ncp lifecycle change --from "$OLD_SHA" --to "$NEW_SHA" --principal ci
 ncp lifecycle review revalidate fact_... --revision "$NEW_SHA"
 ```
 
+If nothing has changed since the fact was verified, it stays the fact it is, with its id,
+its time and its limit, and the answer says `"decision": "confirmed"`. Any difference, in
+the evidence, the subject, the time limit or the reviewer for example, makes a new version
+that replaces it. `ncp lifecycle review log` lists every review. A script that may send
+the same command twice gives `--request-id`: that counts as one review.
+
 `ci` has to be in `[lifecycle] change_principals`. Without `--principal`, the
 reviewer's token is used.
 

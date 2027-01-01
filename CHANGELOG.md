@@ -165,6 +165,16 @@ All notable changes to Neural Context Protocol will be documented in this file.
 
 ### Fixed
 
+- Verifying a fact again, or publishing it again, at the revision it was verified at made it
+  replace itself: no fact was left, and a finding that it had settled was `current` again
+  and offered to other tasks. The same decision now keeps the fact, its time and its limit,
+  and only records the review (`decision` is `confirmed`); any difference makes a version of
+  its own. A replaced fact ends in the store only after the decision is durable. Ledgers in
+  which this has happened are read safely, and nothing is restored without a reviewer:
+  run `ncp lifecycle review audit` once (`docs/lifecycle/operations.md`).
+- New: `ncp lifecycle review log` and `audit`, and `--request-id` for `publish` and
+  `revalidate`, with which a request that is sent again is one review. The ledger gets the
+  table `review_events` at the first review; no version changes.
 - pgvector, and SQLite when the query has an embedding, match the same words as
   SQLite's full-text index: without regard to case, punctuation and the accents of
   Latin letters. `content` finds `content,`, and `Skill` ranks like `skill`. A name
