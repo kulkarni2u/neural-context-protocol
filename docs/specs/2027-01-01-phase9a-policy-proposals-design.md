@@ -16,6 +16,20 @@ Read against NCP `97e1623` and Sarathi `8504ff9`.
 | 2 to 6 of the open decisions | `policy_event` is a kind of its own; three fresh runs after a rejection; the threshold is 3 and at least 2; the owner revises, others suggest |
 | How a human is proven | The owner has a token with `decide_policy`, Sarathi one with `report_policy`, and nobody has both |
 
+## What the review of the code changed
+
+Round 1 on `9f0708f`. Each of these has a test on both stores.
+
+| `9f0708f` | Now |
+|---|---|
+| An activation had to fit the policy in force, but not the one it was approved for | Approved base, draft, report and policy in force have to be the same. Another policy in force voids the approval |
+| A second activation cleared the freeze that a refused one had caused | Only `observed` or the rollback of what runs does |
+| A late activation was judged by the time it gave itself | NCP's clock counts as well when a report first arrives |
+| An edit took in the runs of a rejected draft again | An incident keeps which proposal spent it. Draft, edit, approval and recheck all leave it out, and a version of the old proposal that still runs keeps it |
+
+Found while fixing these: a refused activation that was sent again after the scope was reconciled would have
+been taken as new. It now gets its first answer for good.
+
 **To agree with 9B:** the event `observed` is new. Without it Sarathi could not tell NCP what it has
 found after a refused report, and the scope would stay frozen.
 

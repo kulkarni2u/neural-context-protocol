@@ -236,7 +236,7 @@ class PolicySession:
             standing = self._standing(tables)
             if not standing.asked:
                 raise PolicyRefused("evidence_unavailable")
-            origins = standing.origins(_key(group), fresh=True)
+            origins = standing.origins(_key(group))
             if len(origins) < settings.threshold:
                 return {"created": False, "proposal_id": None}
             self._cohort(cohort)
@@ -420,6 +420,10 @@ class PolicySession:
         known = tables.one("records", kind=told.kind, record_id=told.record_id)
         if known is not None and known["record_digest"] == told.digest():
             return {"status": "duplicate", "prior": json.loads(known["answer"])}
+        if isinstance(about, PolicyEvent) and about.event == "activated" and (
+                earlier := tables.find("violations", "seq", kind=told.kind, record_digest=told.digest())):
+            # It was refused, and what came of it may be settled by now. If it is sent again, that is no news of today.
+            return _refusal(earlier[0]["code"])
         try:
             if known is not None:
                 raise PolicyRefused("record_conflict")
@@ -432,7 +436,7 @@ class PolicySession:
                 self._event(tables, about, proposal, told.record_id, who)
         except PolicyRefused as exc:
             self._violation(tables, told, who, exc.code, proposal, now)
-            return {"status": "quarantined" if exc.code == "record_conflict" else "rejected", "error": exc.code}
+            return _refusal(exc.code)
         answer = {"status": "accepted", "version": about.version}
         tables.add("records", kind=told.kind, record_id=told.record_id, seq=tables.next("records"),
                    record_digest=told.digest(), sender=who.name, proposal_id=about.proposal_id, version=about.version,
@@ -487,21 +491,26 @@ class PolicySession:
         key = _key(told.scope.model_dump())
         if told.event == "activated":
             draft = self._exact(tables, told, proposal["latest_version"])
-            approval = tables.one("records", kind="decision", record_id=told.decision_record_id)
-            if proposal["status"] != "approved" or approval is None or (
-                    approval["proposal_id"], approval["content_digest"]) != (told.proposal_id, told.content_digest) or (
-                    json.loads(approval["record"])["payload"]["decision"] != "approve") or (
+            before = self._scope(tables, draft.scope, draft.base_policy_version)
+            # What was replayed and approved is this content on top of that policy, and on no other.
+            if not told.prior_version == draft.base_policy_version == before["policy_version"]:
+                raise PolicyRefused("stale_policy_version")
+            decisions = tables.find("records", "seq", kind="decision", proposal_id=told.proposal_id)
+            # Only the last decision counts, and "approved" says that it was to approve the latest version.
+            if proposal["status"] != "approved" or decisions[-1]["record_id"] != told.decision_record_id or (
+                    decisions[-1]["content_digest"] != told.content_digest) or (
+                    json.loads(decisions[-1]["record"])["payload"]["prior_version"] != told.prior_version) or (
                     tables.one("activations", decision_record_id=told.decision_record_id) is not None):
                 raise PolicyRefused("approval_missing")
-            if _at(told.event_time) >= _at(draft.expires_at):
+            # A report that comes late is not taken for its own time.
+            if max(_at(told.event_time), self._service.clock()) >= _at(draft.expires_at):
                 raise PolicyRefused("proposal_expired")
             if not self._eligible(self._standing(tables), proposal, draft):
                 raise PolicyRefused("evidence_ineligible")
-            before = self._scope(tables, draft.scope, draft.base_policy_version)
-            if told.prior_version != before["policy_version"]:
-                raise PolicyRefused("stale_policy_version")
             if told.policy_version in (told.prior_version, draft.rollback_version):
                 raise PolicyRefused("target_mismatch")
+            if before["reported_version"] is not None:  # one activation does not explain another
+                raise PolicyRefused("not_reconciled")
             if before["activation_id"] is not None:
                 tables.change("activations", {"activation_id": before["activation_id"]}, state="replaced")
             tables.add("activations", activation_id=record_id, scope_key=key, proposal_id=told.proposal_id,
@@ -524,6 +533,9 @@ class PolicySession:
         back = told.event == "rolled_back"
         if (told.policy_version != active["prior_version"]) if back else (told.policy_version == told.prior_version):
             raise PolicyRefused("target_mismatch")
+        if not back and runs["reported_version"] is not None:
+            # Going back is checked against what was there before. This goes to a policy that nobody has seen.
+            raise PolicyRefused("not_reconciled")
         tables.change("activations", {"activation_id": active["activation_id"]}, state=told.event)
         if active["replaced_id"] is not None:
             tables.change("activations", {"activation_id": active["replaced_id"]}, state="active")
@@ -543,6 +555,7 @@ class PolicySession:
         elif runs["activation_id"] is None and runs["reported_version"] is None:
             # Nothing of NCP runs here, and nobody has claimed so: somebody has changed the policy without a proposal.
             tables.change("scopes", {"scope_key": key}, policy_version=told.policy_version)
+            self._void(tables, key, told.policy_version)
         else:
             if runs["reported_version"] != told.policy_version:
                 self._notify(tables, "owner", "unknown_policy_in_force", told.proposal_id, told.version,
@@ -553,11 +566,28 @@ class PolicySession:
         # Whether the evidence of what runs now still counts is looked at right after this.
         tables.change("scopes", {"scope_key": key}, policy_version=policy_version, activation_id=activation_id,
                       evidence_lost=0, reported_version=None)
+        self._void(tables, key, policy_version)
+
+    def _void(self, tables: PolicyTables, key: str, policy_version: str | None = None) -> None:
+        """Take back the approvals in a scope that were for another policy underneath than ``policy_version``.
+
+        They do not come back with that policy: the owner decides again. One that was used is history.
+        """
+        for row in tables.find("proposals", "seq", status="approved", is_open=1):
+            draft = self._version(tables, row["proposal_id"], row["latest_version"])
+            if _key(draft.scope.model_dump()) != key or draft.base_policy_version == policy_version or (
+                    tables.one("activations", proposal_id=draft.proposal_id, version=draft.version) is not None):
+                continue
+            tables.change("proposals", {"proposal_id": draft.proposal_id}, status="draft")
+            for audience in ("owner", "service"):
+                self._notify(tables, audience, "approval_void", draft.proposal_id, draft.version, policy_version)
 
     def _close(self, tables: PolicyTables, proposal: dict[str, Any]) -> None:
         """The same incidents do not lead to another draft. That takes new ones."""
         tables.change("proposals", {"proposal_id": proposal["proposal_id"]}, is_open=0)
-        tables.change("incidents", {"group_key": proposal["group_key"]}, spent=1)
+        for row in tables.find("incidents", group_key=proposal["group_key"]):
+            if row["spent_seq"] is None:
+                tables.change("incidents", {"incident_id": row["incident_id"]}, spent_seq=proposal["seq"])
 
     def _violation(self, tables: PolicyTables, told: DecisionRecord | PolicyEventRecord, who: Principal, code: str,
                    proposal: dict[str, Any] | None, now: float) -> None:
@@ -583,6 +613,9 @@ class PolicySession:
             tables.change("scopes", {"scope_key": key}, reported_version=event.policy_version)
         for audience in ("owner", "service"):
             self._notify(tables, audience, "report_refused", known, about.version, code)
+        if event.event == "activated" and code == "stale_policy_version":
+            # Sarathi put it, or wanted to put it, on top of a policy that it was not replayed on.
+            self._void(tables, key)
 
     def _kept(self, tables: PolicyTables, kind: str, record: str, code: str, who: Principal, now: float,
               **about: Any) -> bool:
@@ -659,7 +692,7 @@ class PolicySession:
                                 for one in tables.find("suggestions", "seq", proposal_id=proposal_id)],
                 "incidents": [{"incident_id": one["incident_id"], "origin_run_id": one["origin_run_id"],
                                "state": one["state"], "conflicts_with": one["conflicts_with"],
-                               "not_counted": standing.why_not(one)}
+                               "not_counted": standing.why_not(one, row["seq"])}
                               for one in standing.rows.values() if one["group_key"] == row["group_key"]],
             }
 
@@ -723,7 +756,7 @@ class PolicySession:
 
     def _eligible(self, standing: _Standing, proposal: dict[str, Any], draft: Proposal) -> bool:
         origins = {standing.rows[i]["origin_run_id"] for i in draft.incident_ids
-                   if standing.why_not(standing.rows[i]) is None}
+                   if standing.why_not(standing.rows[i], proposal["seq"]) is None}
         return len(origins) >= proposal["threshold"]
 
     def _recheck(self, tables: PolicyTables) -> bool:
@@ -804,13 +837,27 @@ class _Standing:
         self.asked = asked
         self._states = states
         self._now = now
+        # (group, origin run) -> the first proposal that is over and had it. Another id for the run does not help.
+        self._spent: dict[tuple[str, str], int] = {}
+        for row in rows.values():
+            if row["spent_seq"] is not None:
+                run = (row["group_key"], row["origin_run_id"])
+                self._spent[run] = min(row["spent_seq"], self._spent.get(run, row["spent_seq"]))
 
-    def why_not(self, row: dict[str, Any]) -> str | None:
+    def why_not(self, row: dict[str, Any], proposal_seq: int | None = None) -> str | None:
+        """None if it counts for this proposal, or else for the next one.
+
+        A proposal does not count what an earlier one of its group had. What it had itself goes on to count for it when
+        it is over, because it may still run.
+        """
         told = _incident(row)
         if told.mirror_of is not None:  # whatever became of the other one
             return "mirror"
         if told.rule_state != "missing":
             return told.rule_state
+        spent = self._spent.get((row["group_key"], row["origin_run_id"]))
+        if spent is not None and (proposal_seq is None or spent < proposal_seq):
+            return "spent"
         return self._not_good(row)
 
     def _not_good(self, row: dict[str, Any]) -> str | None:
@@ -821,13 +868,11 @@ class _Standing:
         return next((f"evidence_{state}" for ref in _incident(row).evidence_refs
                      if (state := self._states.get(ref, "current")) != "current"), None)
 
-    def origins(self, group: str, *, fresh: bool = False) -> dict[str, str]:
-        """origin run -> the first incident that stands for it. ``fresh``: without those of a draft that is over."""
-        mine = [row for row in self.rows.values() if row["group_key"] == group]
-        spent = {row["origin_run_id"] for row in mine if row["spent"]} if fresh else set()
+    def origins(self, group: str) -> dict[str, str]:
+        """origin run -> the first incident that stands for it, for the open proposal of a group or else the next one."""
         found: dict[str, str] = {}
-        for row in mine:
-            if row["origin_run_id"] not in spent and self.why_not(row) is None:
+        for row in self.rows.values():
+            if row["group_key"] == group and self.why_not(row) is None:
                 found.setdefault(row["origin_run_id"], row["incident_id"])
         return found
 
@@ -876,6 +921,10 @@ def _plain(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {key: _plain(one) for key, one in value.items()}
     return [_plain(one) for one in value] if isinstance(value, (list, tuple)) else value
+
+
+def _refusal(code: str) -> dict[str, Any]:
+    return {"status": "quarantined" if code == "record_conflict" else "rejected", "error": code}
 
 
 def _additional(given: Mapping[str, Any], told: BaseModel) -> str | None:

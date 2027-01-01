@@ -67,7 +67,9 @@ stay visible in `history`, with the reason.
 
 Two workers that race get one draft and the same id: every call is one transaction, and the
 store allows one open proposal for a group. After a rejection or retirement the same runs
-never count again: another draft needs the full threshold of new ones.
+never count again in that group, under any id: not for another draft, nor for an edit or approval
+of it (`spent` in `history`). That needs the full threshold of new ones. They go on to count for
+a version of the old proposal that still runs.
 
 `flags` say what the owner should look at: `corrections_differ`, `evidence_in_conflict`,
 `evidence_shared`, `no_counterexample`, `exception_covers_rule`, `overlap`, `contradiction`.
@@ -105,10 +107,18 @@ this order:
 |---|---|
 | `approve` | the latest version, a draft, not expired (by either clock), its evidence counts now, `prior_version` is in force, and `replay_id` was used for no other content |
 | `reject`, `request_revision` | the latest version; not one that runs |
-| `activated` | the approval named by `decision_record_id`, used once; `actor` is the owner and not the sender; `prior_version` is in force; evidence and expiry again |
+| `activated` | the approval named by `decision_record_id`, the last decision, used once; `actor` is the owner and not the sender; `prior_version`, the base that was approved, and the policy in force are the same; evidence again; not expired, by either clock, when it first arrives; the scope is reconciled |
 | `rolled_back` | **what runs in that scope**, which need not be the latest version: its version, digest, approval, and the policy it goes back to |
-| `retired` | the same, and `policy_version` is the one after it |
+| `retired` | the same, and `policy_version` is the one after it; the scope is reconciled |
 | `observed` | Sarathi has looked, and `policy_version` is in force. `decision_record_id` and `actor` are null |
+
+**An approval is for one base.** When another policy comes into force in its scope, or Sarathi
+reports an activation on top of another one, the approval is void (notice `approval_void`), also if
+the old policy comes back. The owner decides again; if the base is another one now, that takes an edit.
+
+**A refused activation stays refused.** Sent again, it gets its first answer, whatever has
+happened since. An activation after that is a new event with a new `record_id`. A refused rollback can be
+sent again. Send events in the order they happened.
 
 So an edit does not take away the rollback of the version that runs. Rolling back works
 once, also after a restart, and leaves the newer draft unapproved.
@@ -124,7 +134,8 @@ accepted, and is never changed by a freeze.
   not start anything.
 - **`not_reconciled`**: NCP has refused a report of Sarathi, or could not read it. It may have
   happened all the same. Look at what is in force and send `observed`; if it is what NCP knew,
-  the scope is free again. If it is not, put the right policy back first. (A refused
+  the scope is free again. If it is not, put the right policy back first. Only `observed` or the
+  rollback of what runs ends this: no activation or retirement is taken before that. (A refused
   `rolled_back` or `retired` that names the policy already in force freezes nothing.)
 
   After a refused activation that did happen: roll back in Sarathi, then send `observed` with
@@ -150,7 +161,7 @@ do not read them. Rolling back migration 026 drops them, and the history with th
 `access_denied`, `scope_conflict`, `actor_mismatch`, `proposal_unavailable` (also: of another
 owner), `record_conflict`, `stale_version`, `digest_mismatch`, `invalid_transition`,
 `proposal_expired`, `evidence_ineligible`, `evidence_unavailable`, `stale_policy_version`,
-`replay_mismatch`, `approval_missing`, `target_mismatch`, `scope_unknown`, `cohort_not_allowed`,
+`replay_mismatch`, `approval_missing`, `target_mismatch`, `not_reconciled`, `scope_unknown`, `cohort_not_allowed`,
 `generation_disabled`, `policy_disabled`, `incident_unavailable`, `invalid_request`, and those
 of every record: `invalid_record`, `unknown_kind`, `unsupported_major_version`.
 
@@ -167,6 +178,8 @@ a link, put the `attempt_id` or `problem_id` in the `evidence_refs` of an incide
 - NCP knows a token, not a person. Whoever has the owner's token is the owner. Do not give it to Sarathi.
 - NCP knows of a deployment what Sarathi reports. If a report never arrives, it does not know.
 - The first `base_policy_version` of a scope is what the first worker says. Send `observed`
-  before the first draft to make sure.
+  before the owner approves the first draft to make sure.
+- Runs are spent within a group. The same runs reported for another evidence revision are
+  another group, and count there.
 - Whether two incidents are independent is the reporter's `origin_run_id` and the reviewer's word.
 - The evidence of every incident of a project is looked up on every call. That is meant for a pilot.

@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS {schema}.{prefix}policy_incidents (
     state TEXT NOT NULL,
     conflicts_with TEXT,
     valid_until DOUBLE PRECISION,
-    spent INTEGER NOT NULL DEFAULT 0,
+    spent_seq BIGINT,
     reported_by TEXT NOT NULL,
     reviewed_by TEXT,
     created_at DOUBLE PRECISION NOT NULL,

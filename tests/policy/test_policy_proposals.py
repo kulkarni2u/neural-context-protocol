@@ -331,6 +331,58 @@ def test_after_a_rejection_only_new_incidents_count(world: World) -> None:
     assert refused(world.olivia.revise, draft["proposal_id"], 1, {"cohort": B}) == "invalid_transition"
 
 
+def reject_and_start_again(world: World) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What was rejected, and the draft from three new runs."""
+    old = world.drafted()
+    assert accepted(world.olivia.receive(world.decision("d0", old, "reject")))
+    world.confirmed("r105", "r106", "r107")
+    return old, world.payload(world.generate()["proposal_id"])
+
+
+def test_an_edit_does_not_bring_back_what_was_spent(world: World) -> None:
+    _, draft = reject_and_start_again(world)
+    name = draft["proposal_id"]
+    # Retries and mirrors of the old runs, reported before and after the edit.
+    world.confirmed("again", origin_run_id="r1")
+    world.confirmed("chat", mirror_of="inc_r1")
+    told = world.worker_1.report_incident(incident("inc_r2_again", "r2"))
+    assert told["independent"] == 3
+    world.olivia.revise(name, 1, {"cohort": B})
+    world.rita.review_incident("inc_r2_again", "confirm")
+    fresh = ["inc_r105", "inc_r106", "inc_r107"]
+    assert world.payload(name)["incident_ids"] == fresh
+    shown = {one["incident_id"]: one["not_counted"] for one in world.olivia.history(name)["incidents"]}
+    assert shown == {**dict.fromkeys(("inc_r1", "inc_r2", "inc_r3", "inc_again", "inc_r2_again"), "spent"),
+                     **dict.fromkeys(fresh), "inc_chat": "mirror", "inc_doc1": "not_needed"}
+    world.rita.review_incident("inc_r105", "revoke")
+    assert not world.olivia.proposal(name)["eligible"]
+    world.olivia.revise(name, 2, {"cohort": A})
+    draft = world.payload(name)
+    assert draft["incident_ids"] == fresh[1:] and not world.olivia.proposal(name)["eligible"]
+    assert error(world.olivia.receive(world.decision("d1", draft))) == "evidence_ineligible"
+    world.confirmed("r108")
+    world.olivia.revise(name, 3, {"cohort": B})
+    assert accepted(world.olivia.receive(world.decision("d2", world.payload(name))))
+
+
+def test_spending_does_not_take_the_evidence_from_what_runs(world: World) -> None:
+    v1 = world.active()
+    name = v1["proposal_id"]
+    world.olivia.revise(name, 1, {"cohort": B})
+    # The newer draft is rejected, which ends the proposal. Its first version runs on.
+    assert accepted(world.olivia.receive(world.decision("d2", world.payload(name), "reject")))
+    world.confirmed("r105", "r106", "r107")
+    second = world.generate(base="pol_8")["proposal_id"]
+    assert runs(world) == ("pol_8", 1, [])
+    assert {one["not_counted"] for one in world.olivia.history(name)["incidents"] if one["incident_id"] in v1["incident_ids"]
+            } == {None}
+    assert accepted(world.olivia.receive(world.decision("d3", world.payload(second), "reject")))
+    assert runs(world) == ("pol_8", 1, [])
+    world.rita.review_incident("inc_r1", "revoke")
+    assert runs(world) == ("pol_8", 1, ["evidence_lost"])
+    assert accepted(world.sarathi.receive(world.undo("e2", v1)))
+
+
 # -- edits ----------------------------------------------------------------
 
 
@@ -416,6 +468,61 @@ def test_what_is_retired_is_over(world: World) -> None:
     assert not shown["open"] and world.generate() == {"created": False, "proposal_id": None}
 
 
+# -- an approval is for one base ------------------------------------------
+
+
+def test_an_approval_ends_when_another_policy_is_in_force(world: World) -> None:
+    draft = world.drafted()
+    name = draft["proposal_id"]
+    assert accepted(world.olivia.receive(world.decision("d1", draft)))
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_9")))
+    assert world.olivia.proposal(name)["status"] == "draft"
+    assert [n["kind"] for n in world.sarathi.notices()] == ["approval_void"]
+    moved = world.event("e1", draft, prior_version="pol_9", policy_version="pol_10")
+    assert error(world.sarathi.receive(moved)) == "stale_policy_version"
+    assert runs(world) == ("pol_9", None, ["not_reconciled"])
+    assert world.olivia.history(name)["violations"][0]["code"] == "stale_policy_version"
+    assert accepted(world.sarathi.receive(world.observed("o2", draft, "pol_9")))
+    # Even with the old policy back, the old approval does not count.
+    assert accepted(world.sarathi.receive(world.observed("o3", draft, "pol_7")))
+    assert error(world.sarathi.receive(world.event("e2", draft))) == "approval_missing"
+    assert accepted(world.sarathi.receive(world.observed("o4", draft, "pol_7")))
+    assert accepted(world.olivia.receive(world.decision("d2", draft)))
+    assert error(world.sarathi.receive(world.event("e3", draft))) == "approval_missing"  # by d1
+    assert accepted(world.sarathi.receive(world.observed("o5", draft, "pol_7")))
+    assert accepted(world.sarathi.receive(world.event("e4", draft, decision_record_id="d2")))
+
+
+def test_an_activation_on_another_policy_ends_the_approval(world: World) -> None:
+    draft = world.drafted()
+    world.olivia.receive(world.decision("d1", draft))
+    assert error(world.sarathi.receive(world.event("e1", draft, prior_version="pol_6"))) == "stale_policy_version"
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_7")))
+    assert world.olivia.proposal(draft["proposal_id"])["status"] == "draft"
+    assert error(world.sarathi.receive(world.event("e2", draft))) == "approval_missing"
+
+
+def test_a_report_that_comes_after_expiry_is_kept_and_not_taken(world: World) -> None:
+    draft = world.drafted()
+    world.olivia.receive(world.decision("d1", draft))
+    late = world.event("e1", draft)
+    world.now += 31 * 86400
+    assert error(world.sarathi.receive(late)) == "proposal_expired"
+    assert runs(world) == ("pol_7", None, ["not_reconciled"])
+    assert [one["code"] for one in world.olivia.history(draft["proposal_id"])["violations"]] == ["proposal_expired"]
+
+
+def test_a_report_that_was_taken_in_time_is_still_known_after_expiry(world: World) -> None:
+    draft = world.active()
+    world.now += 31 * 86400
+    world.restart()
+    assert world.sarathi.receive(world.decision("x", draft))["error"] == "access_denied"
+    told = world.olivia.history(draft["proposal_id"])["records"][1]["record"]
+    assert world.sarathi.receive(told) == {"status": "duplicate", "prior": {"status": "accepted", "version": 1}}
+    assert runs(world) == ("pol_8", 1, [])
+    assert accepted(world.sarathi.receive(world.undo("e2", draft)))
+
+
 # -- evidence, and reports that are refused -------------------------------
 
 
@@ -466,6 +573,28 @@ def test_a_refused_report_freezes_until_sarathi_has_looked(world: World) -> None
     assert runs(world) == ("pol_7", None, [])
     # A late repeat of the old report does not freeze it again.
     world.sarathi.receive(claimed)
+    assert runs(world) == ("pol_7", None, [])
+
+
+def test_only_looking_or_going_back_ends_a_freeze(world: World) -> None:
+    draft = world.drafted()
+    world.olivia.receive(world.decision("d1", draft))
+    assert error(world.sarathi.receive(world.event("e0", draft, decision_record_id="d9"))) == "approval_missing"
+    good = world.event("e1", draft)
+    assert error(world.sarathi.receive(good)) == "not_reconciled"
+    world.restart()
+    assert runs(world) == ("pol_7", None, ["not_reconciled"])
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_7")))
+    # Sarathi has looked since. That report is of before, and does not become true now.
+    assert error(world.sarathi.receive(good)) == "not_reconciled"
+    assert runs(world) == ("pol_7", None, [])
+    assert accepted(world.sarathi.receive(world.event("e2", draft)))
+    assert error(world.sarathi.receive(world.event(
+        "e3", draft, decision_record_id="d9", prior_version="pol_8", policy_version="pol_9"))) == "stale_policy_version"
+    retired = world.event("e4", draft, "retired", prior_version="pol_8", policy_version="pol_10")
+    assert error(world.sarathi.receive(retired)) == "not_reconciled"
+    assert runs(world) == ("pol_8", 1, ["not_reconciled"])
+    assert accepted(world.sarathi.receive(world.undo("e5", draft)))
     assert runs(world) == ("pol_7", None, [])
 
 

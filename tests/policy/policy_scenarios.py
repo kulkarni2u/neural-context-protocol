@@ -281,6 +281,15 @@ def _both(*steps: Callable[[World, dict[str, Any]], Any]) -> Callable[[World, di
     return lambda world, draft: [step(world, draft) for step in steps]
 
 
+def _drift(world: World, draft: dict[str, Any]) -> None:
+    assert world.sarathi.receive(world.observed("o1", draft, "pol_9"))["status"] == "accepted"
+
+
+def _refused(world: World, draft: dict[str, Any]) -> None:
+    told = world.sarathi.receive(world.event("e0", draft, decision_record_id="d9"))
+    assert told == {"status": "rejected", "error": "approval_missing"}
+
+
 DRAFT, APPROVED, RUNS = "a draft", "version 1 is approved by d1", "version 1 is approved by d1 and activated by e1 as pol_8"
 CASES: dict[str, Case] = {
     "another_workspace": (DRAFT, _nothing, "olivia", lambda w, d: w.decision("d1", d, workspace_id="w2")),
@@ -314,6 +323,22 @@ CASES: dict[str, Case] = {
     "activate_over_another_policy": (APPROVED, _approve, "sarathi", lambda w, d: w.event("e1", d, prior_version="pol_6")),
     "activate_what_is_there": (APPROVED, _approve, "sarathi", lambda w, d: w.event("e1", d, policy_version="pol_7")),
     "activate_after_expiry": (f"{APPROVED}, 31 days ago", _both(_approve, _later), "sarathi", lambda w, d: w.event("e1", d)),
+    "activation_reported_after_expiry": (
+        f"{APPROVED}; the event says that it was in time, and comes 31 days later", _both(_approve, _later), "sarathi",
+        lambda w, d: w.event("e1", d, event_time=d["expires_at"].replace("-02-01T", "-01-03T"))),
+    "activate_over_a_policy_that_was_not_reviewed": (
+        f"{APPROVED}, then pol_9 is observed", _both(_approve, _drift), "sarathi",
+        lambda w, d: w.event("e1", d, prior_version="pol_9", policy_version="pol_10")),
+    "activate_before_it_is_reconciled": (
+        f"{APPROVED}, then the activation e0 is refused", _both(_approve, _refused), "sarathi", lambda w, d: w.event("e1", d)),
+    "roll_back_before_it_is_reconciled": (
+        f"{RUNS}, then the activation e0 is refused", _both(_run, lambda w, d: w.sarathi.receive(
+            w.event("e0", d, decision_record_id="d9", prior_version="pol_8", policy_version="pol_9"))), "sarathi",
+        lambda w, d: w.undo("e2", d)),
+    "retire_before_it_is_reconciled": (
+        f"{RUNS}, then the activation e0 is refused", _both(_run, lambda w, d: w.sarathi.receive(
+            w.event("e0", d, decision_record_id="d9", prior_version="pol_8", policy_version="pol_9"))), "sarathi",
+        lambda w, d: w.event("e2", d, "retired", prior_version="pol_8", policy_version="pol_10")),
     "activate_when_evidence_is_gone": (f"{APPROVED}, then inc_r1 is revoked", _both(_approve, _withdraw), "sarathi",
                                        lambda w, d: w.event("e1", d)),
     "activate_twice": (RUNS, _run, "sarathi", lambda w, d: w.event("e2", d, prior_version="pol_8", policy_version="pol_9")),
