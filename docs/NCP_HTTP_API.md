@@ -94,6 +94,7 @@ Capabilities:
 | `verify` | writing `src="user_verified"` (`ncp_write_memory`, `ncp_post_turn` memory chunks) and `ncp_verify_memo` |
 | `record_outcome` | calling `ncp_record_outcome` |
 | `admin` | acting as any `agent_id` (router/orchestrator processes, the bundled UI), recording outcomes that credit its own chunks, turn-only outcomes, and unscoped `GET /api/*` reads |
+| `decide_policy`, `report_policy` | no tool. They are for the Python API of [policy proposals](./intelligence/policy.md); one principal may not have both |
 
 An invalid `[principals]` table (unknown key or capability, malformed hash,
 unset `token_env` variable, two principals with the same token) stops the

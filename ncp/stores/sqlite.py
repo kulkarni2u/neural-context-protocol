@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
 import json
@@ -29,6 +29,7 @@ from ncp.stores.base import (
     turn_source_rows,
 )
 from ncp.stores.improvement_common import ATTEMPT_LIST_FIELDS, validate_attempt_fields
+from ncp.stores.policy_common import SQLITE_POLICY_SCHEMA, PolicyTables
 from ncp.stores.calibration import (
     EQUIVALENT_CONSOLIDATION,
     MAX_ALIAS_DEPTH,
@@ -479,7 +480,7 @@ CREATE TABLE IF NOT EXISTS improvement_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_improvement_attempts_problem ON improvement_attempts(problem_id);
 CREATE INDEX IF NOT EXISTS idx_improvement_attempts_candidate ON improvement_attempts(candidate_chunk_id);
-"""
+""" + SQLITE_POLICY_SCHEMA
 
 
 def _sqlite_vacuum_plan(cutoff: float) -> list[tuple[str, str, tuple[object, ...]]]:
@@ -637,6 +638,17 @@ class SQLiteStore(BaseStore):
         "chunk_aliases",
         "improvement_problems",
         "improvement_attempts",
+        "policy_incidents",
+        "policy_proposals",
+        "policy_versions",
+        "policy_records",
+        "policy_scopes",
+        "policy_activations",
+        "policy_violations",
+        "policy_suggestions",
+        "policy_notices",
+        "idx_policy_proposals_open",
+        "idx_policy_activations_decision",
         "idx_chunks_expiry",
         "idx_chunks_caused_by",
         "idx_turns_expires",
@@ -5470,6 +5482,18 @@ class SQLiteStore(BaseStore):
             if row is not None and row["pipeline_id"] == owner_pipeline:
                 targets.append((row, "raw_ref"))
         return targets
+
+    @contextmanager
+    def policy_transaction(self, workspace_id: str, project_id: str) -> Iterator[PolicyTables]:
+        with self._connect() as connection:
+            # NORMAL in WAL can lose the last commit on power loss.
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def execute(statement: str, values: tuple[Any, ...]) -> list[dict[str, Any]]:
+                return [dict(row) for row in connection.execute(statement.replace("{t}", ""), values)]
+
+            yield PolicyTables(execute, workspace_id, project_id)
 
     def get_sidecar_witness(self, project: str) -> str | None:
         with self._connect() as connection:

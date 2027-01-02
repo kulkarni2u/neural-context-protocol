@@ -216,7 +216,7 @@
         "payload": {
           "task_handle": "tsk_1",
           "record": {
-            "kind": "proposal",
+            "kind": "not_a_kind",
             "schema_version": 1,
             "record_id": "v1",
             "workspace_id": "w1",

@@ -1143,7 +1143,8 @@ def test_a_verification_is_about_the_files_as_they_were(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("change, expected", [
     ({"kind": "outcome"}, "invalid_request"), ({"kind": "finding"}, "invalid_request"),
-    ({"kind": "decision"}, "unsupported_record"), ({"schema_version": 2}, "unsupported_record"),
+    ({"kind": "decision"}, "invalid_request"), ({"kind": "not_a_kind"}, "unsupported_record"),
+    ({"schema_version": 2}, "unsupported_record"),
     ({"project_id": "x"}, "scope_conflict"), ({"task_id": "PAY-1"}, "scope_conflict"),
     ({"pipeline_id": "payments:PAY-1"}, "scope_conflict"), ({"occurred_at": "yesterday"}, "invalid_request")])
 def test_a_record_that_does_not_belong_here(

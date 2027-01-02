@@ -12,7 +12,7 @@ All notable changes to Neural Context Protocol will be documented in this file.
   timeout; restart running workers afterwards. Precision already lost in old
   rows is not recovered. Migration 023 adds an index on `chunks.caused_by`.
   Migration 024 adds `chunks.written_at_drift`. Migration 025 adds the table
-  `sidecar_witness`.
+  `sidecar_witness`. Migration 026 adds the tables `policy_*`.
 - `python -m ncp.consistency restore` and `Sidecar.restore` now leave the copy
   pending: protected reads pause and contracts are not `VALID` until a reviewer
   has run `ncp knowledge reopen`. Upgrade every process that uses a sidecar
@@ -90,6 +90,15 @@ All notable changes to Neural Context Protocol will be documented in this file.
   ledger gets four tables of its own when it is turned on; no version changes and no
   store is migrated. `docs/intelligence/findings.md` is the contract, with fixtures for
   clients (`tests/fixtures/intelligence_v1`, version 2, F04 and F05).
+- Experimental, off by default: `[policy]` and `ncp.policy`, for synthetic cohorts. Three
+  independent, confirmed incidents with one cause give one draft of a rule, also when two
+  workers race. NCP cannot approve or activate it: the owner (`decide_policy`) decides about
+  one exact version, and Sarathi (`report_policy`) reports what it activated and undid. An edit
+  needs a new approval and does not take away the rollback of what runs. An approval is for
+  one policy underneath. Lost evidence and a
+  refused report freeze execution in their scope. Python only.
+  `docs/intelligence/policy.md` is the contract, with the records `proposal.v1`, `decision.v1`
+  and `policy_event.v1` (`tests/fixtures/intelligence_v1`, version 3, F06).
 - `ncp lifecycle review revoke` also ends a finding that the reviewer may see, and
   `review publish` takes `--subject` and `--effective-at`.
 - `ncp_get_context` takes `query_text`: what to retrieve for, in plain words, as

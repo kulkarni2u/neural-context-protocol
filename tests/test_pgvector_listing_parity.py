@@ -314,7 +314,9 @@ def test_migrated_schema_matches_auto_created_and_accepts_writes(admin: Any, sch
 
     with psycopg.connect(LIVE_DSN) as connection:
         runner = MigrationRunner(connection, schema=migrated, prefix=PREFIX)
+        runner.rollback(26)
         runner.rollback(25)
         runner.rollback(24)
-    # 025 drops its own table again; 024 deliberately keeps its column.
-    assert columns(migrated) == {row for row in columns(auto) if row[0] != f"{PREFIX}sidecar_witness"}
+    # 026 and 025 drop their own tables again; 024 deliberately keeps its column.
+    assert columns(migrated) == {
+        row for row in columns(auto) if row[0] != f"{PREFIX}sidecar_witness" and not row[0].startswith(f"{PREFIX}policy_")}

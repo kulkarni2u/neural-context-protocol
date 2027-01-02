@@ -544,6 +544,34 @@ class LifecycleConfig(BaseModel):
         return self
 
 
+class PolicyConfig(BaseModel):
+    """``[policy]``: drafts of a policy from confirmed incidents. Off by default; see ``docs/intelligence/policy.md``.
+
+    The scope is that of ``[intelligence]``, which has to name it. ``generate``
+    allows new drafts; without it everything there is can still be read and
+    decided. ``owner`` is the principal who decides. ``cohorts`` are the only
+    ones a proposal may be for: in the pilot, synthetic ones. ``threshold`` is
+    how many independent incidents a draft needs.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    generate: bool = False
+    owner: str = Field(default="", max_length=256)
+    cohorts: tuple[str, ...] = ()
+    threshold: int = Field(default=3, ge=2, le=1000)
+    expires_days: int = Field(default=30, ge=1, le=365)
+
+    @model_validator(mode="after")
+    def _complete(self) -> PolicyConfig:
+        if self.enabled and not (self.owner.strip() and self.cohorts):
+            raise ValueError("[policy] needs owner and cohorts")
+        if self.generate and not self.enabled:
+            raise ValueError("[policy] generate needs enabled")
+        return self
+
+
 @dataclass(slots=True)
 class NCPConfig:
     """Normalized NCP configuration."""
@@ -572,6 +600,10 @@ class NCPConfig:
     @property
     def lifecycle(self) -> LifecycleConfig:
         return LifecycleConfig.model_validate(self.values.get("lifecycle", {}))
+
+    @property
+    def policy(self) -> PolicyConfig:
+        return PolicyConfig.model_validate(self.values.get("policy", {}))
 
     @property
     def store_type(self) -> str:
@@ -1237,6 +1269,9 @@ def config_from_values(
         config.intelligence
     if "lifecycle" in values:
         config.lifecycle
+    if "policy" in values and config.policy.enabled and not (
+            config.intelligence.workspace_id.strip() and config.intelligence.project_id.strip()):
+        raise ValueError("[policy] needs workspace_id and project_id in [intelligence]")
     return config
 
 

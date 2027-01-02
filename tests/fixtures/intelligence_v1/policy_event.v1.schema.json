@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "PolicyEvent": {
+      "description": "What Sarathi did with an approved version, or found to be in force. NCP mirrors it.",
+      "properties": {
+        "proposal_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Proposal Id",
+          "type": "string"
+        },
+        "version": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Version",
+          "type": "integer"
+        },
+        "content_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Content Digest",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/PolicyScope"
+        },
+        "event": {
+          "enum": [
+            "activated",
+            "rolled_back",
+            "retired",
+            "observed"
+          ],
+          "title": "Event",
+          "type": "string"
+        },
+        "decision_record_id": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Record Id"
+        },
+        "actor": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Actor"
+        },
+        "event_time": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+          "title": "Event Time",
+          "type": "string"
+        },
+        "prior_version": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Prior Version",
+          "type": "string"
+        },
+        "policy_version": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Policy Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "version",
+        "content_digest",
+        "scope",
+        "event",
+        "decision_record_id",
+        "actor",
+        "event_time",
+        "prior_version",
+        "policy_version"
+      ],
+      "title": "PolicyEvent",
+      "type": "object"
+    },
+    "PolicyScope": {
+      "description": "Where a policy applies. It repeats workspace and project: the digest covers the payload, not the envelope.",
+      "properties": {
+        "workspace_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Workspace Id",
+          "type": "string"
+        },
+        "project_id": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "workflow": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Workflow",
+          "type": "string"
+        },
+        "environment": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Environment",
+          "type": "string"
+        },
+        "cohort": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Cohort",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id",
+        "project_id",
+        "workflow",
+        "environment",
+        "cohort"
+      ],
+      "title": "PolicyScope",
+      "type": "object"
+    }
+  },
+  "description": "``policy_event.v1``: what became of it. Sarathi to NCP, with the token of the service.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "record_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Record Id",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Workspace Id",
+      "type": "string"
+    },
+    "project_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "pipeline_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Pipeline Id",
+      "type": "string"
+    },
+    "task_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "run_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{1,6})?Z$",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "kind": {
+      "const": "policy_event",
+      "title": "Kind",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/PolicyEvent"
+    }
+  },
+  "required": [
+    "schema_version",
+    "record_id",
+    "workspace_id",
+    "project_id",
+    "pipeline_id",
+    "task_id",
+    "run_id",
+    "occurred_at",
+    "kind",
+    "payload"
+  ],
+  "title": "PolicyEventRecord",
+  "type": "object"
+}

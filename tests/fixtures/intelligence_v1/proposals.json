@@ -1,0 +1,2362 @@
+{
+  "digest": {
+    "domain": "ncp-policy-proposal/1",
+    "about": "SHA-256 of canonical, which is ASCII. Two spellings of é in the second one stay two.",
+    "vectors": [
+      {
+        "name": "f06_version_1",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "base_policy_version": "pol_7",
+          "rule": {
+            "rule_id": "require_migration_evidence",
+            "text": "A staging schema change needs migration evidence before it is deployed.",
+            "applies_when": [
+              {
+                "field": "environment",
+                "equals": "staging"
+              },
+              {
+                "field": "change_kind",
+                "equals": "schema_change"
+              }
+            ],
+            "requires": [
+              "migration_evidence"
+            ]
+          },
+          "exceptions": [
+            {
+              "exception_id": "documentation_only",
+              "text": "A change to documentation alone needs none.",
+              "applies_when": [
+                {
+                  "field": "change_kind",
+                  "equals": "documentation_only"
+                }
+              ],
+              "evidence_refs": [
+                "ev_doc1"
+              ]
+            }
+          ],
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "incident_ids": [
+            "inc_r1",
+            "inc_r2",
+            "inc_r3"
+          ],
+          "evidence_refs": [
+            "ev_doc1",
+            "ev_inc_r1",
+            "ev_inc_r2",
+            "ev_inc_r3"
+          ],
+          "owner": "olivia",
+          "expires_at": "2027-02-01T10:00:00.000000Z",
+          "expected_impact": {
+            "metric": "migration_evidence_missing",
+            "direction": "decrease"
+          },
+          "rollback_version": "pol_7"
+        },
+        "canonical": "[\"ncp-policy-proposal/1\",{\"base_policy_version\":\"pol_7\",\"evidence_refs\":[\"ev_doc1\",\"ev_inc_r1\",\"ev_inc_r2\",\"ev_inc_r3\"],\"exceptions\":[{\"applies_when\":[{\"equals\":\"documentation_only\",\"field\":\"change_kind\"}],\"evidence_refs\":[\"ev_doc1\"],\"exception_id\":\"documentation_only\",\"text\":\"A change to documentation alone needs none.\"}],\"expected_impact\":{\"direction\":\"decrease\",\"metric\":\"migration_evidence_missing\"},\"expires_at\":\"2027-02-01T10:00:00.000000Z\",\"incident_ids\":[\"inc_r1\",\"inc_r2\",\"inc_r3\"],\"owner\":\"olivia\",\"proposal_id\":\"prop_002f9b61c47d737d437c1ecb\",\"rollback_version\":\"pol_7\",\"rule\":{\"applies_when\":[{\"equals\":\"staging\",\"field\":\"environment\"},{\"equals\":\"schema_change\",\"field\":\"change_kind\"}],\"requires\":[\"migration_evidence\"],\"rule_id\":\"require_migration_evidence\",\"text\":\"A staging schema change needs migration evidence before it is deployed.\"},\"scope\":{\"cohort\":\"synthetic-a\",\"environment\":\"staging\",\"project_id\":\"demo\",\"workflow\":\"deploy\",\"workspace_id\":\"w1\"},\"version\":1}]",
+        "sha256": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6"
+      },
+      {
+        "name": "escapes_and_unicode",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "base_policy_version": "pol_7",
+          "rule": {
+            "rule_id": "require_migration_evidence",
+            "text": "Évidence \"required\" \\ 10 MB 🚧 é \tend",
+            "applies_when": [
+              {
+                "field": "environment",
+                "equals": "staging"
+              },
+              {
+                "field": "change_kind",
+                "equals": "schema_change"
+              }
+            ],
+            "requires": [
+              "migration_evidence"
+            ]
+          },
+          "exceptions": [
+            {
+              "exception_id": "documentation_only",
+              "text": "A change to documentation alone needs none.",
+              "applies_when": [
+                {
+                  "field": "change_kind",
+                  "equals": "documentation_only"
+                }
+              ],
+              "evidence_refs": [
+                "ev_doc1"
+              ]
+            }
+          ],
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "incident_ids": [
+            "inc_r1",
+            "inc_r2",
+            "inc_r3"
+          ],
+          "evidence_refs": [
+            "ev_doc1",
+            "ev_inc_r1",
+            "ev_inc_r2",
+            "ev_inc_r3"
+          ],
+          "owner": "olivia",
+          "expires_at": "2027-02-01T10:00:00.000000Z",
+          "expected_impact": {
+            "metric": "migration_evidence_missing",
+            "direction": "decrease"
+          },
+          "rollback_version": "pol_7"
+        },
+        "canonical": "[\"ncp-policy-proposal/1\",{\"base_policy_version\":\"pol_7\",\"evidence_refs\":[\"ev_doc1\",\"ev_inc_r1\",\"ev_inc_r2\",\"ev_inc_r3\"],\"exceptions\":[{\"applies_when\":[{\"equals\":\"documentation_only\",\"field\":\"change_kind\"}],\"evidence_refs\":[\"ev_doc1\"],\"exception_id\":\"documentation_only\",\"text\":\"A change to documentation alone needs none.\"}],\"expected_impact\":{\"direction\":\"decrease\",\"metric\":\"migration_evidence_missing\"},\"expires_at\":\"2027-02-01T10:00:00.000000Z\",\"incident_ids\":[\"inc_r1\",\"inc_r2\",\"inc_r3\"],\"owner\":\"olivia\",\"proposal_id\":\"prop_002f9b61c47d737d437c1ecb\",\"rollback_version\":\"pol_7\",\"rule\":{\"applies_when\":[{\"equals\":\"staging\",\"field\":\"environment\"},{\"equals\":\"schema_change\",\"field\":\"change_kind\"}],\"requires\":[\"migration_evidence\"],\"rule_id\":\"require_migration_evidence\",\"text\":\"\\u00c9vidence \\\"required\\\" \\\\ 10\\u202fMB \\ud83d\\udea7 \\u00e9\\u2028\\tend\"},\"scope\":{\"cohort\":\"synthetic-a\",\"environment\":\"staging\",\"project_id\":\"demo\",\"workflow\":\"deploy\",\"workspace_id\":\"w1\"},\"version\":1}]",
+        "sha256": "aeccb4da8f6223038ad220e066e5f0f8e3e3f2fe0f8c901f7e00db2757bc913f"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "another_workspace",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w2",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "scope_conflict"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "another_pipeline",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "payments:PAY-1",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "scope_conflict"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "scope_in_payload_differs",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-b"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "scope_conflict"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "major_version_2",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 2,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "unsupported_major_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "proposal_handed_in",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "schema_version": 1,
+        "record_id": "prop_002f9b61c47d737d437c1ecb:1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "worker-1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "kind": "proposal",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "base_policy_version": "pol_7",
+          "rule": {
+            "rule_id": "require_migration_evidence",
+            "text": "A staging schema change needs migration evidence before it is deployed.",
+            "applies_when": [
+              {
+                "field": "environment",
+                "equals": "staging"
+              },
+              {
+                "field": "change_kind",
+                "equals": "schema_change"
+              }
+            ],
+            "requires": [
+              "migration_evidence"
+            ]
+          },
+          "exceptions": [
+            {
+              "exception_id": "documentation_only",
+              "text": "A change to documentation alone needs none.",
+              "applies_when": [
+                {
+                  "field": "change_kind",
+                  "equals": "documentation_only"
+                }
+              ],
+              "evidence_refs": [
+                "ev_doc1"
+              ]
+            }
+          ],
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "incident_ids": [
+            "inc_r1",
+            "inc_r2",
+            "inc_r3"
+          ],
+          "evidence_refs": [
+            "ev_doc1",
+            "ev_inc_r1",
+            "ev_inc_r2",
+            "ev_inc_r3"
+          ],
+          "owner": "olivia",
+          "expires_at": "2027-02-01T10:00:00.000000Z",
+          "expected_impact": {
+            "metric": "migration_evidence_missing",
+            "direction": "decrease"
+          },
+          "rollback_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_record"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "approve_without_replay",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": null,
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_record"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "activation_sent_as_decision",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "activated",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_record"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "decision_by_the_service",
+      "given": "a draft",
+      "principal": "sarathi",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "access_denied"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "decision_by_an_admin",
+      "given": "a draft",
+      "principal": "admin",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "access_denied"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "decision_by_another_owner",
+      "given": "a draft",
+      "principal": "mallory",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "mallory",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_unavailable"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "forged_actor",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "somebody",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "actor_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "repeat_by_another_owner",
+      "given": "version 1 is approved by d1",
+      "principal": "mallory",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_unavailable"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "repeat_by_the_service",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "access_denied"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "digest_of_something_else",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "digest_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "version_that_is_not_there",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 2,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "unknown_proposal",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_9",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_unavailable"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "too_late",
+      "given": "31 days later",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-02-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-02-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_expired"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "policy_moved_on",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_6"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_policy_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "evidence_revoked",
+      "given": "inc_r1 is revoked",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "evidence_ineligible"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "approve_after_reject",
+      "given": "version 1 is rejected by d0",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_transition"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "additive_field_is_no_authority",
+      "given": "a draft",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "approve",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "auto_activate": true
+        }
+      },
+      "answer": {
+        "status": "accepted",
+        "version": 1
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "activate_a_draft",
+      "given": "a draft",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "approval_missing"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activation_by_the_owner",
+      "given": "version 1 is approved by d1",
+      "principal": "olivia",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "access_denied"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "activation_names_another_actor",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "mallory",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "actor_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activation_names_the_service",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "sarathi",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "actor_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activate_with_another_approval",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d9",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "approval_missing"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activate_over_another_policy",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_6",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_policy_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activate_what_is_there",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "target_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_7"
+      }
+    },
+    {
+      "name": "activate_after_expiry",
+      "given": "version 1 is approved by d1, 31 days ago",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-02-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-02-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_expired"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activation_reported_after_expiry",
+      "given": "version 1 is approved by d1; the event says that it was in time, and comes 31 days later",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-02-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-03T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "proposal_expired"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activate_over_a_policy_that_was_not_reviewed",
+      "given": "version 1 is approved by d1, then pol_9 is observed",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_9",
+          "policy_version": "pol_10"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_policy_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_9",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_10"
+      }
+    },
+    {
+      "name": "activate_before_it_is_reconciled",
+      "given": "version 1 is approved by d1, then the activation e0 is refused",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "not_reconciled"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "roll_back_before_it_is_reconciled",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8, then the activation e0 is refused",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "rolled_back",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "accepted",
+        "version": 1
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "retire_before_it_is_reconciled",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8, then the activation e0 is refused",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "retired",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_10"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "not_reconciled"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_10"
+      }
+    },
+    {
+      "name": "activate_when_evidence_is_gone",
+      "given": "version 1 is approved by d1, then inc_r1 is revoked",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7",
+          "policy_version": "pol_8"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "evidence_ineligible"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_8"
+      }
+    },
+    {
+      "name": "activate_twice",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "activated",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_9"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_policy_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_9"
+      }
+    },
+    {
+      "name": "roll_back_what_does_not_run",
+      "given": "version 1 is approved by d1",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e1",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "rolled_back",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_transition"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_7",
+        "active": null,
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    },
+    {
+      "name": "roll_back_to_something_else",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "rolled_back",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_6"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "target_mismatch"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_6"
+      }
+    },
+    {
+      "name": "roll_back_from_something_else",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "rolled_back",
+          "decision_record_id": "d1",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_9",
+          "policy_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "stale_policy_version"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_7"
+      }
+    },
+    {
+      "name": "roll_back_with_another_approval",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8",
+      "principal": "sarathi",
+      "record": {
+        "kind": "policy_event",
+        "schema_version": 1,
+        "record_id": "e2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "event": "rolled_back",
+          "decision_record_id": "d9",
+          "actor": "olivia",
+          "event_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_8",
+          "policy_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "approval_missing"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": true,
+        "reasons": [
+          "not_reconciled"
+        ],
+        "reported_version": "pol_7"
+      }
+    },
+    {
+      "name": "reject_what_runs",
+      "given": "version 1 is approved by d1 and activated by e1 as pol_8",
+      "principal": "olivia",
+      "record": {
+        "kind": "decision",
+        "schema_version": 1,
+        "record_id": "d2",
+        "workspace_id": "w1",
+        "project_id": "demo",
+        "pipeline_id": "demo:policy",
+        "task_id": "policy",
+        "run_id": "s1",
+        "occurred_at": "2027-01-02T10:00:00.000000Z",
+        "payload": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "scope": {
+            "workspace_id": "w1",
+            "project_id": "demo",
+            "workflow": "deploy",
+            "environment": "staging",
+            "cohort": "synthetic-a"
+          },
+          "replay_id": "replay_1",
+          "actor": "olivia",
+          "decision": "reject",
+          "decision_time": "2027-01-02T10:00:00.000000Z",
+          "prior_version": "pol_7"
+        }
+      },
+      "answer": {
+        "status": "rejected",
+        "error": "invalid_transition"
+      },
+      "then": {
+        "scope": {
+          "cohort": "synthetic-a",
+          "environment": "staging",
+          "project_id": "demo",
+          "workflow": "deploy",
+          "workspace_id": "w1"
+        },
+        "policy_version": "pol_8",
+        "active": {
+          "proposal_id": "prop_002f9b61c47d737d437c1ecb",
+          "version": 1,
+          "content_digest": "f7f82286984dbadc8b70eae2b7d16f1e465ee1426642b9f5938cb80029c3b8a6",
+          "decision_record_id": "d1"
+        },
+        "frozen": false,
+        "reasons": [],
+        "reported_version": null
+      }
+    }
+  ]
+}

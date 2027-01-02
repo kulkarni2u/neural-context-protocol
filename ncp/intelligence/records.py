@@ -1,10 +1,11 @@
-"""``retrieval.v1``, ``outcome.v1``, ``finding.v1`` and ``verification.v1``: the shapes, and what makes a record valid.
+"""The records of ``intelligence_v1``: their shapes, and what makes one valid.
 
 A record names things and counts them. It has no field for text that somebody
-wrote: no excerpt, prompt, answer or note. The one exception is the claim of a
-finding, which NCP fills in for a reader it has authorized, at that moment.
+wrote: no excerpt, prompt, answer or note. The exceptions are the claim of a
+finding, which NCP fills in for a reader it has authorized, at that moment, and
+the wording of a proposed rule, which its owner has to read.
 Fields that are not known here are ignored and never kept, so a newer sender
-cannot put one in either.
+cannot put one in either. Only :mod:`ncp.policy` keeps them, beside the record.
 """
 
 from __future__ import annotations
@@ -255,6 +256,140 @@ class Verification(_Shape):
         return self
 
 
+# -- proposal, decision, policy event --------------------------------------
+
+
+Text = Annotated[str, Field(min_length=1, max_length=2000)]
+Version = Annotated[int, Field(ge=1, le=2**53 - 1)]
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+# Names the serialization that a content digest is made of.
+PROPOSAL_DIGEST = "ncp-policy-proposal/1"
+
+
+def _sorted_once(ids: tuple[str, ...]) -> tuple[str, ...]:
+    """A set has one spelling, so one content has one digest."""
+    if list(ids) != sorted(set(ids)):
+        raise ValueError("not sorted, or repeated")
+    return ids
+
+
+class Condition(_Shape):
+    field: Name
+    equals: Id
+
+
+class Rule(_Shape):
+    """``requires`` names the evidence there has to be where all of ``applies_when`` hold."""
+
+    rule_id: Name
+    text: Text
+    applies_when: Annotated[tuple[Condition, ...], Field(min_length=1, max_length=20)]
+    requires: Annotated[tuple[Name, ...], Field(min_length=1, max_length=20)]
+
+
+class PolicyException(_Shape):
+    """Where the rule does not apply. ``evidence_refs`` names the counterexample that shows why."""
+
+    exception_id: Name
+    text: Text
+    applies_when: Annotated[tuple[Condition, ...], Field(min_length=1, max_length=20)]
+    evidence_refs: Annotated[tuple[Id, ...], Field(min_length=1, max_length=50)]
+
+    _once = field_validator("evidence_refs")(_sorted_once)
+
+
+class PolicyScope(_Shape):
+    """Where a policy applies. It repeats workspace and project: the digest covers the payload, not the envelope."""
+
+    workspace_id: Id
+    project_id: Id
+    workflow: Name
+    environment: Name
+    cohort: Id
+
+
+class Impact(_Shape):
+    metric: Name
+    direction: Literal["decrease", "increase", "unchanged"]
+
+
+class Proposal(_Shape):
+    """One version of a proposed policy. :func:`content_digest` covers every field here, and no field that is not."""
+
+    proposal_id: Id
+    version: Version
+    base_policy_version: Id
+    rule: Rule
+    exceptions: Annotated[tuple[PolicyException, ...], Field(max_length=20)]
+    scope: PolicyScope
+    incident_ids: Annotated[tuple[Id, ...], Field(min_length=1, max_length=1000)]
+    # Opaque names. Whoever wants to read one has to be authorized where it is kept.
+    evidence_refs: Annotated[tuple[Id, ...], Field(min_length=1, max_length=1000)]
+    owner: Id
+    expires_at: Time
+    expected_impact: Impact
+    rollback_version: Id
+
+    _once = field_validator("incident_ids", "evidence_refs")(_sorted_once)
+    _time = field_validator("expires_at")(is_a_time)
+
+
+def content_digest(proposal: Proposal) -> str:
+    """What an approval is bound to: SHA-256 of ``[PROPOSAL_DIGEST, payload]`` as JSON.
+
+    Keys sorted, no whitespace, ``\\uXXXX`` for everything outside ASCII, and no Unicode normalization.
+    """
+    return digest(PROPOSAL_DIGEST, proposal.model_dump(mode="json"))
+
+
+class _AboutVersion(_Shape):
+    proposal_id: Id
+    version: Version
+    content_digest: Digest
+    scope: PolicyScope
+
+
+class Decision(_AboutVersion):
+    """What the owner decided about one exact version. It activates nothing."""
+
+    replay_id: Id | None
+    actor: Id
+    decision: Literal["approve", "request_revision", "reject"]
+    decision_time: Time
+    # The policy that was in force when the owner decided.
+    prior_version: Id
+
+    _time = field_validator("decision_time")(is_a_time)
+
+    @model_validator(mode="after")
+    def _approval_rests_on_a_replay(self) -> Self:
+        if self.decision == "approve" and self.replay_id is None:
+            raise ValueError("approve needs replay_id")
+        return self
+
+
+class PolicyEvent(_AboutVersion):
+    """What Sarathi did with an approved version, or found to be in force. NCP mirrors it."""
+
+    # ``observed``: nothing was done. ``policy_version`` is what Sarathi found in force when it looked.
+    event: Literal["activated", "rolled_back", "retired", "observed"]
+    # The approval the activation rested on, and the person who asked for this. Not who sent the record.
+    decision_record_id: Id | None
+    actor: Id | None
+    event_time: Time
+    prior_version: Id
+    # In force since.
+    policy_version: Id
+
+    _time = field_validator("event_time")(is_a_time)
+
+    @model_validator(mode="after")
+    def _somebody_asked_for_it(self) -> Self:
+        if self.event != "observed" and (self.decision_record_id is None or self.actor is None):
+            raise ValueError("decision_record_id and actor are missing")
+        return self
+
+
 # -- the envelope ---------------------------------------------------------
 
 
@@ -313,14 +448,37 @@ class VerificationRecord(_Envelope):
         return self
 
 
+class ProposalRecord(_Envelope):
+    """``proposal.v1``: one version of a proposed policy. NCP to Sarathi."""
+
+    kind: Literal["proposal"]
+    payload: Proposal
+
+
+class DecisionRecord(_Envelope):
+    """``decision.v1``: what the owner decided about it. Sarathi to NCP, with the owner's own token."""
+
+    kind: Literal["decision"]
+    payload: Decision
+
+
+class PolicyEventRecord(_Envelope):
+    """``policy_event.v1``: what became of it. Sarathi to NCP, with the token of the service."""
+
+    kind: Literal["policy_event"]
+    payload: PolicyEvent
+
+
 # What the ledger of ``[intelligence]`` keeps.
 Record = Union[RetrievalRecord, OutcomeRecord]
-AnyRecord = Union[RetrievalRecord, OutcomeRecord, FindingRecord, VerificationRecord]
-KINDS: dict[str, type[RetrievalRecord] | type[OutcomeRecord] | type[FindingRecord] | type[VerificationRecord]] = {
+AnyRecord = Union[RetrievalRecord, OutcomeRecord, FindingRecord, VerificationRecord, ProposalRecord, DecisionRecord,
+                  PolicyEventRecord]
+KINDS: dict[str, type[AnyRecord]] = {
     "retrieval": RetrievalRecord, "outcome": OutcomeRecord, "finding": FindingRecord,
-    "verification": VerificationRecord}
-# Named by the shared plan for phase 9. Refused until they have a schema.
-RESERVED_KINDS = ("proposal", "decision")
+    "verification": VerificationRecord, "proposal": ProposalRecord, "decision": DecisionRecord,
+    "policy_event": PolicyEventRecord}
+# Names for a later phase, refused until they have a schema. There are none now.
+RESERVED_KINDS: tuple[str, ...] = ()
 
 
 def parse_record(data: object) -> AnyRecord:

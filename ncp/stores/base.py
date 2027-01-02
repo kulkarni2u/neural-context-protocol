@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from functools import partial
 import time
 from typing import Any
 
 import anyio
 
+from ncp.stores.policy_common import PolicyTables
 from ncp.types import (
     CalibrationReport,
     ChunkEdge,
@@ -257,6 +259,13 @@ class BaseStore(ABC):
         ``new=None`` removes the record, which takes an ``old`` (else ``ValueError``).
         """
         raise NotImplementedError("swap_sidecar_witness not implemented for this backend")
+
+    def policy_transaction(self, workspace_id: str, project_id: str) -> AbstractContextManager[PolicyTables]:
+        """One transaction on the tables of :mod:`ncp.policy`, durable when it ends; nothing is kept if it raises.
+
+        Only one at a time is open for a workspace and project, in any process and on any host.
+        """
+        raise NotImplementedError("policy proposals require the sqlite or synchronous pgvector store")
 
     async def async_get_sidecar_witness(self, project: str) -> str | None:
         return await anyio.to_thread.run_sync(self.get_sidecar_witness, project)

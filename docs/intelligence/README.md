@@ -7,7 +7,8 @@ is phase 7A of the plan shared with Sarathi; the JSON schemas and scenarios both
 sides test against are in
 [`tests/fixtures/intelligence_v1`](../../tests/fixtures/intelligence_v1/README.md).
 The other two records of that contract, `finding.v1` and `verification.v1`, travel
-another way: see [Verified findings](./findings.md).
+another way: see [Verified findings](./findings.md). So do `proposal.v1`, `decision.v1` and
+`policy_event.v1`: see [Policy proposals](./policy.md).
 
 Nothing here changes trust or ranking, approves anything, or replaces a check:
 access rules, holds, claims and `contract_set_id` work as before.

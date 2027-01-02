@@ -202,8 +202,9 @@ def report(raw: object, *, pipeline_id: str, caller: Caller, ledger: Ledger) -> 
         record = parse_record(raw)
         caller.require(record, pipeline_id)
         if record.kind != "outcome":
-            raise RecordError("invalid_record", "kind: verify_finding of the lifecycle takes these"
-                              if record.kind == "verification" else "kind: only NCP writes these")
+            raise RecordError("invalid_record", "kind: " + {
+                "verification": "verify_finding of the lifecycle takes these", "decision": "ncp.policy takes these",
+                "policy_event": "ncp.policy takes these"}.get(record.kind, "only NCP writes these"))
         return {"status": ledger.add(record, caller)}
     except RecordError as exc:
         return {"status": "rejected", "error": exc.code, "detail": str(exc)}
