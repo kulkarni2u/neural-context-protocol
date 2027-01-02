@@ -42,6 +42,8 @@ MAX_RECORD = 64 * 1024
 UNREADABLE = "?"
 # May read what there is. Everybody else gets no answer.
 _READERS = (CAP_DECIDE_POLICY, CAP_REPORT_POLICY, CAP_VERIFY)
+# What a scope has lost, in its column ``evidence_lost``. An older version stops at either.
+_EVIDENCE, _AUTHORITY = 1, 2
 
 
 class PolicyRefused(ValueError):
@@ -133,6 +135,17 @@ class PolicyService:
         if found is None or found.agent_id is None or not found.pipeline_allowed(self.pipeline_id):
             raise PolicyRefused("access_denied")
         return found
+
+    def decides(self, name: str) -> bool:
+        """Whether the principal of this name may decide now. ``[principals]`` is the only place that says so.
+
+        While that cannot be read nobody gets in, and nobody has lost anything.
+        """
+        registry = self._directory.registry()
+        if registry is None:
+            raise PolicyRefused("access_denied")
+        return any(one.name == name and one.has(CAP_DECIDE_POLICY) and one.pipeline_allowed(self.pipeline_id)
+                   for one in registry.principals)
 
     def transaction(self) -> Any:
         return self._store.policy_transaction(*self.scope)
@@ -488,6 +501,9 @@ class PolicySession:
         # The person who asked for it, who is the owner, and not the service that says so.
         if told.actor != proposal["owner"] or told.actor == who.name:
             raise PolicyRefused("actor_mismatch")
+        if not self._service.decides(proposal["owner"]):
+            # Nothing is done in the name of somebody who may not decide any more, and nothing undone either.
+            raise PolicyRefused("authority_lost")
         key = _key(told.scope.model_dump())
         if told.event == "activated":
             draft = self._exact(tables, told, proposal["latest_version"])
@@ -723,7 +739,8 @@ class PolicySession:
 
     def _runs(self, tables: PolicyTables, runs: dict[str, Any]) -> dict[str, Any]:
         active = None if runs["activation_id"] is None else tables.one("activations", activation_id=runs["activation_id"])
-        reasons = [*(["evidence_lost"] if runs["evidence_lost"] else []),
+        reasons = [*(["evidence_lost"] if runs["evidence_lost"] & _EVIDENCE else []),
+                   *(["authority_lost"] if runs["evidence_lost"] & _AUTHORITY else []),
                    *(["not_reconciled"] if runs["reported_version"] is not None else [])]
         return {"scope": json.loads(runs["scope"]), "policy_version": runs["policy_version"],
                 "active": None if active is None else {key: active[key] for key in (
@@ -760,7 +777,7 @@ class PolicySession:
         return len(origins) >= proposal["threshold"]
 
     def _recheck(self, tables: PolicyTables) -> bool:
-        """Mark what has lost its evidence. This changes no policy; it freezes the scopes that run on one.
+        """Mark what has lost its evidence or its owner. This changes no policy; it freezes the scopes that run on one.
 
         False, and nothing is marked, if the evidence cannot be looked up now.
         """
@@ -768,6 +785,7 @@ class PolicySession:
         scopes = [scope for scope in tables.find("scopes") if scope["activation_id"] is not None]
         if not scopes and not any(row["is_open"] for row in proposals.values()):
             return True
+        self._recheck_owners(tables, proposals, scopes)
         standing = self._standing(tables)
         if not standing.asked:
             return False
@@ -780,16 +798,38 @@ class PolicySession:
                         for audience in ("owner", "service"):
                             self._notify(tables, audience, "evidence_lost", name, row["latest_version"])
         for scope in scopes:
-            if scope["evidence_lost"]:
+            if scope["evidence_lost"] & _EVIDENCE:
                 continue  # Evidence that comes back does not start anything again.
             lost = [one for one in self._in_force(tables, scope) if not self._eligible(
                 standing, proposals[one["proposal_id"]], self._version(tables, one["proposal_id"], one["version"]))]
             if lost:
-                tables.change("scopes", {"scope_key": scope["scope_key"]}, evidence_lost=1)
+                tables.change("scopes", {"scope_key": scope["scope_key"]},
+                              evidence_lost=scope["evidence_lost"] | _EVIDENCE)
                 for audience in ("owner", "service"):
                     self._notify(tables, audience, "execution_frozen", lost[0]["proposal_id"], lost[0]["version"],
                                  scope["policy_version"])
         return True
+
+    def _recheck_owners(self, tables: PolicyTables, proposals: Mapping[str, dict[str, Any]],
+                        scopes: Iterable[dict[str, Any]]) -> None:
+        """An approval is worth what its owner may do now. Neither it nor what runs on it comes back with the owner."""
+        gone = {owner for owner in {row["owner"] for row in proposals.values()} if not self._service.decides(owner)}
+        if not gone:
+            return
+        for name, row in proposals.items():
+            if row["owner"] in gone and row["status"] == "approved" and row["is_open"] and (
+                    tables.one("activations", proposal_id=name, version=row["latest_version"]) is None):
+                tables.change("proposals", {"proposal_id": name}, status="draft")
+                for audience in ("owner", "service"):
+                    self._notify(tables, audience, "approval_void", name, row["latest_version"], "authority_lost")
+        for scope in scopes:
+            lost = [one for one in self._in_force(tables, scope) if proposals[one["proposal_id"]]["owner"] in gone]
+            if lost and not scope["evidence_lost"] & _AUTHORITY:
+                scope["evidence_lost"] |= _AUTHORITY
+                tables.change("scopes", {"scope_key": scope["scope_key"]}, evidence_lost=scope["evidence_lost"])
+                for audience in ("owner", "service"):
+                    self._notify(tables, audience, "execution_frozen", lost[0]["proposal_id"], lost[0]["version"],
+                                 scope["policy_version"])
 
     def _in_force(self, tables: PolicyTables, scope: dict[str, Any]) -> list[dict[str, Any]]:
         """The activation in a scope and those it was put on top of, each proposal once: their rules are in there too."""
