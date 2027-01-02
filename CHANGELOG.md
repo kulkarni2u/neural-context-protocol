@@ -95,8 +95,9 @@ All notable changes to Neural Context Protocol will be documented in this file.
   workers race. NCP cannot approve or activate it: the owner (`decide_policy`) decides about
   one exact version, and Sarathi (`report_policy`) reports what it activated and undid. An edit
   needs a new approval and does not take away the rollback of what runs. An approval is for
-  one policy underneath. Lost evidence and a
-  refused report freeze execution in their scope. Python only.
+  one policy underneath, and ends when its owner may not decide any more: `[principals]`
+  says so, on every call. Lost evidence, an owner who lost that authority and a refused report
+  freeze execution in their scope. Python only.
   `docs/intelligence/policy.md` is the contract, with the records `proposal.v1`, `decision.v1`
   and `policy_event.v1` (`tests/fixtures/intelligence_v1`, version 3, F06).
 - `ncp lifecycle review revoke` also ends a finding that the reviewer may see, and

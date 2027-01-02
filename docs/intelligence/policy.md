@@ -123,6 +123,21 @@ sent again. Send events in the order they happened.
 So an edit does not take away the rollback of the version that runs. Rolling back works
 once, also after a restart, and leaves the newer draft unapproved.
 
+**An approval lasts as long as the authority of its owner.** `[principals]` of NCP is the one place that
+says who may decide, and it is read again on every call. Remove
+the owner there, or take `decide_policy` or the pipeline away, and from the next call on:
+
+- an approval that was not used is void (notice `approval_void`, detail `authority_lost`);
+- what runs on an approval of theirs is frozen (`authority_lost`, below);
+- an event in their name is refused as `authority_lost`, also a rollback. Like one that comes after
+  expiry, an activation that did happen before is not taken for its own time. A rollback can be sent
+  again once the owner may decide again.
+
+None of this comes back with the owner. While the configuration cannot be read, nobody gets in and
+nothing is marked as lost. Sarathi may have a directory of its own: it can refuse more, and never
+allow what this one does not. If it has gone back to the policy before by itself, it says so with
+`observed` and that policy. That names no actor, and freezes the scope until the owner has rolled back.
+
 ## What may run
 
 Ask `execution(scope)` right before running something under a policy. `frozen: true`, or any
@@ -132,6 +147,8 @@ accepted, and is never changed by a freeze.
 - **`evidence_lost`**: too few of the incidents that the approval was for still count. It
   stays until the policy is rolled back, retired or replaced. Evidence that comes back does
   not start anything.
+- **`authority_lost`**: the owner whose approval it runs on may not decide any more. It ends like
+  `evidence_lost`, and not with the return of the owner.
 - **`not_reconciled`**: NCP has refused a report of Sarathi, or could not read it. It may have
   happened all the same. Look at what is in force and send `observed`; if it is what NCP knew,
   the scope is free again. If it is not, put the right policy back first. Only `observed` or the
@@ -161,7 +178,7 @@ do not read them. Rolling back migration 026 drops them, and the history with th
 `access_denied`, `scope_conflict`, `actor_mismatch`, `proposal_unavailable` (also: of another
 owner), `record_conflict`, `stale_version`, `digest_mismatch`, `invalid_transition`,
 `proposal_expired`, `evidence_ineligible`, `evidence_unavailable`, `stale_policy_version`,
-`replay_mismatch`, `approval_missing`, `target_mismatch`, `not_reconciled`, `scope_unknown`, `cohort_not_allowed`,
+`replay_mismatch`, `approval_missing`, `authority_lost`, `target_mismatch`, `not_reconciled`, `scope_unknown`, `cohort_not_allowed`,
 `generation_disabled`, `policy_disabled`, `incident_unavailable`, `invalid_request`, and those
 of every record: `invalid_record`, `unknown_kind`, `unsupported_major_version`.
 
@@ -175,6 +192,7 @@ a link, put the `attempt_id` or `problem_id` in the `evidence_refs` of an incide
 
 ## Limits
 
+- An owner who loses `decide_policy` and gets it back before anybody has called NCP was never seen without it.
 - NCP knows a token, not a person. Whoever has the owner's token is the owner. Do not give it to Sarathi.
 - NCP knows of a deployment what Sarathi reports. If a report never arrives, it does not know.
 - The first `base_policy_version` of a scope is what the first worker says. Send `observed`

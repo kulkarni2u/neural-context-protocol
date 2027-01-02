@@ -523,6 +523,85 @@ def test_a_report_that_was_taken_in_time_is_still_known_after_expiry(world: Worl
     assert accepted(world.sarathi.receive(world.undo("e2", draft)))
 
 
+# -- an approval is worth what its owner may do now -----------------------
+
+
+def test_an_approval_ends_with_the_authority_of_its_owner(world: World) -> None:
+    draft = world.drafted()
+    world.olivia.receive(world.decision("d1", draft))
+    world.configure(without=("olivia",))
+    told = world.sarathi.proposal(draft["proposal_id"])
+    assert (told["status"], told["open"]) == ("draft", True)
+    assert ("approval_void", "authority_lost") in {(n["kind"], n["detail"]) for n in world.sarathi.notices()}
+    world.configure()
+    assert world.sarathi.proposal(draft["proposal_id"])["status"] == "draft"
+    assert error(world.sarathi.receive(world.event("e1", draft))) == "approval_missing"
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_7")))
+    assert accepted(world.olivia.receive(world.decision("d2", draft)))
+    assert accepted(world.sarathi.receive(world.event("e2", draft, decision_record_id="d2")))
+
+
+@pytest.mark.parametrize("olivia", ['capabilities = ["record_outcome"]', 'capabilities = []',
+                                    'capabilities = ["decide_policy"]\npipelines = ["other"]'])
+def test_an_activation_for_an_owner_who_may_not_decide_is_refused(world: World, olivia: str) -> None:
+    """Nobody has asked NCP anything between the loss and the report."""
+    draft = world.drafted()
+    world.olivia.receive(world.decision("d1", draft))
+    world.people["olivia"] = olivia
+    world.configure()
+    activated = world.event("e1", draft)
+    assert error(world.sarathi.receive(activated)) == "authority_lost"
+    assert runs(world) == ("pol_7", None, ["not_reconciled"])
+    world.people["olivia"] = PEOPLE["olivia"]
+    world.configure()
+    assert error(world.sarathi.receive(activated)) == "authority_lost"  # its first answer
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_7")))
+    assert runs(world) == ("pol_7", None, [])
+    assert [one["code"] for one in world.olivia.history(draft["proposal_id"])["violations"]] == ["authority_lost"]
+
+
+def test_what_runs_is_frozen_until_the_owner_is_back_and_has_undone_it(world: World) -> None:
+    draft = world.active()
+    world.configure(without=("olivia",))
+    world.restart()
+    assert runs(world) == ("pol_8", 1, ["authority_lost"])
+    undone = world.undo("e2", draft)
+    assert error(world.sarathi.receive(undone)) == "authority_lost"
+    world.configure()
+    assert "authority_lost" in runs(world)[2]
+    assert [n["kind"] for n in world.olivia.notices()].count("execution_frozen") == 1
+    assert accepted(world.sarathi.receive(undone))
+    assert runs(world) == ("pol_7", None, [])
+
+
+def test_evidence_and_authority_are_lost_apart_from_each_other(world: World) -> None:
+    world.active()
+    world.rita.review_incident("inc_r1", "revoke")
+    assert runs(world) == ("pol_8", 1, ["evidence_lost"])
+    world.configure(without=("olivia",))
+    assert runs(world) == ("pol_8", 1, ["evidence_lost", "authority_lost"])
+
+
+def test_a_configuration_that_cannot_be_read_takes_nothing_away(world: World) -> None:
+    draft = world.active()
+    sarathi = world.sarathi
+    (world.root / ".ncp" / "config.toml").write_text("not toml [")
+    assert refused(sarathi.execution, scope()) == "access_denied"
+    world.configure()
+    assert runs(world) == ("pol_8", 1, [])
+    assert world.olivia.proposal(draft["proposal_id"])["status"] == "approved"
+
+
+def test_a_recovery_that_sarathi_reports_freezes_until_the_owner_undoes_it(world: World) -> None:
+    """Its own directory has lost the owner, and the one here has not."""
+    draft = world.active()
+    assert accepted(world.sarathi.receive(world.observed("o1", draft, "pol_7")))
+    assert runs(world) == ("pol_8", 1, ["not_reconciled"])
+    assert "unknown_policy_in_force" in {n["kind"] for n in world.olivia.notices()}
+    assert accepted(world.sarathi.receive(world.undo("e2", draft)))
+    assert runs(world) == ("pol_7", None, [])
+
+
 # -- evidence, and reports that are refused -------------------------------
 
 
